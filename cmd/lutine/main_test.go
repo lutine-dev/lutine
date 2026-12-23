@@ -208,3 +208,62 @@ func TestRunScrubStdin(t *testing.T) {
 		t.Fatalf("expected scrub summary on stderr, got: %s", errBuf.String())
 	}
 }
+
+func TestRunRenderMasksUnmarkedSecretsAcrossAllFormats(t *testing.T) {
+	rawPlan := `{
+		"format_version": "1.2",
+		"terraform_version": "1.9.0",
+		"resource_changes": [
+			{
+				"address": "example_service.api",
+				"type": "example_service",
+				"name": "api",
+				"change": {
+					"actions": ["update"],
+					"before": {
+						"nested": {"password": "probe-map-pass-old"},
+						"payload": "{\"password\":\"probe-json-pass-old\"}",
+						"env": "API_TOKEN=probe-api-token-old\nDATABASE_URL=postgres://app:probe-dsn-pass-old@db.internal:5432/prod\n"
+					},
+					"after": {
+						"nested": {"password": "probe-map-pass-new"},
+						"payload": "{\"password\":\"probe-json-pass-new\"}",
+						"env": "API_TOKEN=probe-api-token-new\nDATABASE_URL=postgres://app:probe-dsn-pass-new@db.internal:5432/prod\n"
+					},
+					"before_sensitive": {},
+					"after_sensitive": {}
+				}
+			}
+		]
+	}`
+
+	tmpDir := t.TempDir()
+	planPath := filepath.Join(tmpDir, "prod-eu-west-1.json")
+	if err := os.WriteFile(planPath, []byte(rawPlan), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	probes := []string{
+		"probe-map-pass-old", "probe-map-pass-new",
+		"probe-json-pass-old", "probe-json-pass-new",
+		"probe-api-token-old", "probe-api-token-new",
+		"probe-dsn-pass-old", "probe-dsn-pass-new",
+	}
+
+	for _, format := range []string{"markdown", "html", "json"} {
+		var out, errBuf bytes.Buffer
+		code := run([]string{"render", "--format", format, planPath}, strings.NewReader(""), &out, &errBuf)
+		if code != 0 {
+			t.Fatalf("render --format %s exited %d: %s", format, code, errBuf.String())
+		}
+		rendered := out.String()
+		for _, probe := range probes {
+			if strings.Contains(rendered, probe) {
+				t.Errorf("format %s leaked unmarked secret %q", format, probe)
+			}
+		}
+		if !strings.Contains(rendered, "[REDACTED:") {
+			t.Errorf("format %s missing redaction marker", format)
+		}
+	}
+}

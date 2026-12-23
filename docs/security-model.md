@@ -25,12 +25,24 @@ Any hosted or shared review UI therefore faces an immediate adoption blocker unl
    - Before wiping a sensitive subtree, the scrubber computes `changed = !deepEqual(before, after)` in memory.
    - It emits only `[SENSITIVE]` (unchanged) or `[SENSITIVE:changed]` (rotated).
    - We deliberately **never export unsalted hashes** of sensitive values, preventing offline dictionary/rainbow attacks on short passwords or tokens.
-5. **Secondary inline secret scanner:**
-   - Scans surviving non-sensitive string attributes for common secret formats (PEM private keys, AWS keys, GitHub tokens, Vault tokens, GCP API keys, Slack tokens, JWTs, and high-entropy `*_PASSWORD` / `*_SECRET` / `*_TOKEN` / `*_API_KEY` assignments).
-   - Preserves obvious template references (`${...}`, `{{...}}`, `var.*`, `local.*`) to avoid noisy false positives.
-   - Replaces matches inline with `[REDACTED:<rule-id>]` so surrounding diff context remains reviewable.
+5. **Secondary inline & key-aware secret scanner:**
+   - Applies key-aware redaction to structured attributes (nested maps, root outputs) and decoded JSON/YAML string blobs when keys match common credential names (`password`, `passwd`, `passphrase`, `*_secret`, `*_token`, `api_key`, `private_key`, `credentials`, etc.), while avoiding common non-secret metadata suffixes (`*_arn`, `*_id`, `*_name`, `*_ttl`, `*_length`, `*_policy`, `public_key`).
+   - Scans surviving non-sensitive string attributes for common secret formats (PEM private keys, AWS keys, GitHub tokens, Vault tokens, GCP API keys, Slack tokens, JWTs), connection-string credentials (`scheme://user:password@host`), HTTP `Authorization` headers, and quoted/escaped/unquoted inline secret assignments (`API_TOKEN=...`, `"password": "..."`, `Pwd=...;`).
+   - Preserves obvious template references (`${...}`, `{{...}}`, `var.*`, `local.*`, `$ENV_VAR`, `$(...)`) to avoid noisy false positives.
+   - Replaces matches inline with `[REDACTED:<rule-id>]` (and `[REDACTED:<rule-id>:changed]` on rotation) so surrounding diff context remains reviewable.
 6. **Paranoid mode (`--paranoid`):**
    - For ultra-regulated environments, replaces every remaining non-sensitive scalar leaf with `[string:<len>]`, `[number]`, or `[bool]`. Zero raw configuration values leave the runner while structural keys, resource actions, and risk findings remain intact.
+
+## Limits of Unmarked Secret Detection
+
+The secondary scanner is a **defense-in-depth heuristic**, not a complete substitute for Terraform/OpenTofu sensitivity metadata:
+
+- Arbitrary opaque credentials stored under generic non-secret keys (for example `note`, `value`, `description`, or `custom_field`) without a recognizable token prefix or assignment syntax cannot be reliably distinguished from normal configuration text.
+- Custom encodings (such as base64-wrapped secrets, split/concatenated credentials, or proprietary non-URI connection formats) can evade pattern matching when unmarked.
+- **Recommendations:**
+  1. Always mark secret variables, outputs, and provider attributes `sensitive = true` in Terraform/OpenTofu so union sensitivity masking applies deterministically.
+  2. Keep external publishing (`--github-comment`, `lutine push`, workflow artifact uploads) explicitly opt-in and review local output before enabling it on sensitive repos.
+  3. Use `--paranoid` whenever raw non-sensitive configuration values cannot leave the runner boundary.
 
 ## Plan Integrity (`plan_hash`)
 

@@ -636,3 +636,288 @@ func TestShannonEntropyUnicodeRunes(t *testing.T) {
 		t.Errorf("shannonEntropy(αβγδ) = %v, want 2.0", ent)
 	}
 }
+
+func TestScrubUnmarkedStructuredAndDecodedBlobs(t *testing.T) {
+	raw := `{
+		"format_version": "1.2",
+		"resource_changes": [
+			{
+				"address": "example_app.config",
+				"type": "example_app",
+				"name": "config",
+				"change": {
+					"actions": ["update"],
+					"before": {
+						"nested": {
+							"password": "old-map-password",
+							"removed_token": "removed-map-tok",
+							"unchanged_api_key": "same-api-key",
+							"apiToken": "old-camel-token",
+							"secret_arn": "arn:aws:secretsmanager:eu-west-1:123456789012:secret:app",
+							"password_length": 24,
+							"token_ttl": "24h",
+							"http_tokens": "required",
+							"kms_key_id": "alias/app-kms",
+							"public_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExample",
+							"pwd": "/srv/app"
+						},
+						"json_blob": "{\"host\":\"db1.internal\",\"password\":\"old-json-\\\"escaped\\\"-pass\",\"removed_secret\":\"gone-json-secret\",\"same_token\":\"stay-tok\"}",
+						"yaml_blob": "database:\n  host: db1.internal\n  password: old-yaml-password\n  url: postgres://app:old-yaml-url-pass@db1.internal:5432/prod\n",
+						"env_blob": "API_TOKEN=old-plain-api-token\nDB_PASS=old-short\nDATABASE_URL=postgres://user:old-conn-pass@db.internal:5432/app\nREDIS_URL=redis://:old-redis-pass@redis.internal:6379/0\nODBC=Server=db;Uid=sa;Pwd=old-odbc-pass;\nQUERY=https://api.example.com/v1?api_key=old-query-key&region=eu\nAUTH=Authorization: Bearer old-bearer-tok-99\nSCRIPT=curl -d '{\"password\": \"old-inline-\\\"escaped\\\"-pass\"}'\nESCAPED=echo \"{\\\"password\\\":\\\"old-double-escaped-pass\\\"}\"\nSAFE_URL=http://example.com:8080/foo@bar\nSAFE_SSH=ssh://git@github.com/acme/infra\nSAFE_ENV=API_TOKEN=$API_TOKEN\nSAFE_CMD=API_TOKEN=$(cat /run/secrets/token)\n"
+					},
+					"after": {
+						"nested": {
+							"password": "new-map-password",
+							"added_secret": "added-map-secret",
+							"unchanged_api_key": "same-api-key",
+							"apiToken": "new-camel-token",
+							"secret_arn": "arn:aws:secretsmanager:eu-west-1:123456789012:secret:app",
+							"password_length": 32,
+							"token_ttl": "12h",
+							"http_tokens": "required",
+							"kms_key_id": "alias/app-kms",
+							"public_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExample",
+							"pwd": "/srv/app-v2"
+						},
+						"json_blob": "{\"host\":\"db2.internal\",\"password\":\"new-json-\\\"escaped\\\"-pass\",\"added_token\":\"new-json-token\",\"same_token\":\"stay-tok\"}",
+						"yaml_blob": "database:\n  host: db2.internal\n  password: new-yaml-password\n  url: postgres://app:new-yaml-url-pass@db2.internal:5432/prod\n",
+						"env_blob": "API_TOKEN=new-plain-api-token\nDB_PASS=new-short\nDATABASE_URL=postgres://user:new-conn-pass@db.internal:5432/app\nREDIS_URL=redis://:new-redis-pass@redis.internal:6379/0\nODBC=Server=db;Uid=sa;Pwd=new-odbc-pass;\nQUERY=https://api.example.com/v1?api_key=new-query-key&region=eu\nAUTH=Authorization: Bearer new-bearer-tok-99\nSCRIPT=curl -d '{\"password\": \"new-inline-\\\"escaped\\\"-pass\"}'\nESCAPED=echo \"{\\\"password\\\":\\\"new-double-escaped-pass\\\"}\"\nSAFE_URL=http://example.com:8080/foo@bar\nSAFE_SSH=ssh://git@github.com/acme/infra\nSAFE_ENV=API_TOKEN=$API_TOKEN\nSAFE_CMD=API_TOKEN=$(cat /run/secrets/token)\n"
+					},
+					"before_sensitive": {},
+					"after_sensitive": {}
+				}
+			}
+		],
+		"output_changes": {
+			"db_password": {
+				"actions": ["update"],
+				"before": "old-unmarked-output-pass",
+				"after": "new-unmarked-output-pass"
+			}
+		}
+	}`
+
+	p, _, err := plan.LoadReader(strings.NewReader(raw))
+	if err != nil {
+		t.Fatalf("LoadReader: %v", err)
+	}
+	res := Plan(p, Options{})
+	serialized, err := json.Marshal(res.Plan)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	s := string(serialized)
+
+	leaks := []string{
+		"old-map-password", "new-map-password",
+		"removed-map-tok", "added-map-secret", "same-api-key",
+		"old-camel-token", "new-camel-token",
+		"old-json-", "new-json-", "gone-json-secret", "new-json-token", "stay-tok",
+		"old-yaml-password", "new-yaml-password", "old-yaml-url-pass", "new-yaml-url-pass",
+		"old-plain-api-token", "new-plain-api-token",
+		"old-short", "new-short",
+		"old-conn-pass", "new-conn-pass",
+		"old-redis-pass", "new-redis-pass",
+		"old-odbc-pass", "new-odbc-pass",
+		"old-query-key", "new-query-key",
+		"old-bearer-tok-99", "new-bearer-tok-99",
+		"old-inline-", "new-inline-",
+		"old-double-escaped-pass", "new-double-escaped-pass",
+		"old-unmarked-output-pass", "new-unmarked-output-pass",
+	}
+	for _, secret := range leaks {
+		if strings.Contains(s, secret) {
+			t.Errorf("unmarked secret %q leaked into scrubbed plan:\n%s", secret, s)
+		}
+	}
+
+	// Non-secret metadata and placeholders must remain intact.
+	preserved := []string{
+		"arn:aws:secretsmanager:eu-west-1:123456789012:secret:app",
+		"alias/app-kms",
+		"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExample",
+		"/srv/app-v2",
+		"db1.internal",
+		"db2.internal",
+		"http://example.com:8080/foo@bar",
+		"ssh://git@github.com/acme/infra",
+		"API_TOKEN=$API_TOKEN",
+		"API_TOKEN=$(cat /run/secrets/token)",
+		"postgres://user:[REDACTED:connection-string-credential]@db.internal:5432/app",
+		"postgres://user:[REDACTED:connection-string-credential:changed]@db.internal:5432/app",
+		"redis://:[REDACTED:connection-string-credential]@redis.internal:6379/0",
+		"redis://:[REDACTED:connection-string-credential:changed]@redis.internal:6379/0",
+	}
+	for _, want := range preserved {
+		if !strings.Contains(s, want) {
+			t.Errorf("expected preserved text %q not found in scrubbed plan:\n%s", want, s)
+		}
+	}
+
+	bMap := res.Plan.ResourceChanges[0].Change.Before.(map[string]any)
+	aMap := res.Plan.ResourceChanges[0].Change.After.(map[string]any)
+	bNested := bMap["nested"].(map[string]any)
+	aNested := aMap["nested"].(map[string]any)
+
+	// Map rotations, unchanged, additions, removals.
+	if bNested["password"] != "[REDACTED:secret-key]" || aNested["password"] != "[REDACTED:secret-key:changed]" {
+		t.Errorf("nested.password = (%v -> %v)", bNested["password"], aNested["password"])
+	}
+	if bNested["unchanged_api_key"] != "[REDACTED:secret-key]" || aNested["unchanged_api_key"] != "[REDACTED:secret-key]" {
+		t.Errorf("nested.unchanged_api_key = (%v -> %v)", bNested["unchanged_api_key"], aNested["unchanged_api_key"])
+	}
+	if bNested["removed_token"] != "[REDACTED:secret-key]" {
+		t.Errorf("nested.removed_token = %v, want [REDACTED:secret-key]", bNested["removed_token"])
+	}
+	if aNested["added_secret"] != "[REDACTED:secret-key]" {
+		t.Errorf("nested.added_secret = %v, want [REDACTED:secret-key]", aNested["added_secret"])
+	}
+
+	// Decoded JSON blob preserves rotation signal, unchanged, add, remove.
+	var bJSON, aJSON map[string]any
+	if err := json.Unmarshal([]byte(bMap["json_blob"].(string)), &bJSON); err != nil {
+		t.Fatalf("scrubbed before json_blob invalid JSON: %v (%s)", err, bMap["json_blob"])
+	}
+	if err := json.Unmarshal([]byte(aMap["json_blob"].(string)), &aJSON); err != nil {
+		t.Fatalf("scrubbed after json_blob invalid JSON: %v (%s)", err, aMap["json_blob"])
+	}
+	if bJSON["password"] != "[REDACTED:secret-key]" || aJSON["password"] != "[REDACTED:secret-key:changed]" {
+		t.Errorf("json_blob.password = (%v -> %v)", bJSON["password"], aJSON["password"])
+	}
+	if bJSON["same_token"] != "[REDACTED:secret-key]" || aJSON["same_token"] != "[REDACTED:secret-key]" {
+		t.Errorf("json_blob.same_token = (%v -> %v)", bJSON["same_token"], aJSON["same_token"])
+	}
+	if bJSON["removed_secret"] != "[REDACTED:secret-key]" || aJSON["added_token"] != "[REDACTED:secret-key]" {
+		t.Errorf("json_blob add/remove = (removed=%v, added=%v)", bJSON["removed_secret"], aJSON["added_token"])
+	}
+
+	// Unmarked root output named db_password gets key-aware redaction + rotation signal.
+	outCh := res.Plan.OutputChanges["db_password"]
+	if outCh.Before != "[REDACTED:secret-key]" || outCh.After != "[REDACTED:secret-key:changed]" {
+		t.Errorf("output.db_password = (%v -> %v)", outCh.Before, outCh.After)
+	}
+}
+
+func TestScrubUnmarkedCreateAndDeleteAdditionsRemovals(t *testing.T) {
+	raw := `{
+		"format_version": "1.2",
+		"resource_changes": [
+			{
+				"address": "example_app.created",
+				"type": "example_app",
+				"name": "created",
+				"change": {
+					"actions": ["create"],
+					"before": null,
+					"after": {
+						"password": "created-pass-123",
+						"config_json": "{\"password\":\"created-json-pass\"}",
+						"dsn": "postgres://app:created-dsn-pass@db.internal/app"
+					}
+				}
+			},
+			{
+				"address": "example_app.deleted",
+				"type": "example_app",
+				"name": "deleted",
+				"change": {
+					"actions": ["delete"],
+					"before": {
+						"api_token": "deleted-tok-456",
+						"config_yaml": "auth:\n  client_secret: deleted-yaml-secret\n",
+						"env": "API_TOKEN=deleted-env-tok"
+					},
+					"after": null
+				}
+			}
+		]
+	}`
+
+	p, _, err := plan.LoadReader(strings.NewReader(raw))
+	if err != nil {
+		t.Fatalf("LoadReader: %v", err)
+	}
+	res := Plan(p, Options{})
+	serialized, _ := json.Marshal(res.Plan)
+	s := string(serialized)
+
+	for _, secret := range []string{
+		"created-pass-123", "created-json-pass", "created-dsn-pass",
+		"deleted-tok-456", "deleted-yaml-secret", "deleted-env-tok",
+	} {
+		if strings.Contains(s, secret) {
+			t.Errorf("secret %q leaked on create/delete: %s", secret, s)
+		}
+	}
+	if res.Plan.ResourceChanges[0].Change.Before != nil {
+		t.Errorf("create before should stay nil")
+	}
+	if res.Plan.ResourceChanges[1].Change.After != nil {
+		t.Errorf("delete after should stay nil")
+	}
+}
+
+func TestScrubPreservesFormattingOnlyJSONWithoutSecrets(t *testing.T) {
+	raw := `{
+		"format_version": "1.2",
+		"resource_changes": [
+			{
+				"address": "grafana_dashboard.overview",
+				"type": "grafana_dashboard",
+				"name": "overview",
+				"change": {
+					"actions": ["update"],
+					"before": {"config_json": "{\"b\":2,\"a\":1}"},
+					"after":  {"config_json": "{\"a\":1,\"b\":2}"}
+				}
+			}
+		]
+	}`
+
+	p, _, err := plan.LoadReader(strings.NewReader(raw))
+	if err != nil {
+		t.Fatalf("LoadReader: %v", err)
+	}
+	res := Plan(p, Options{})
+	bStr := res.Plan.ResourceChanges[0].Change.Before.(map[string]any)["config_json"].(string)
+	aStr := res.Plan.ResourceChanges[0].Change.After.(map[string]any)["config_json"].(string)
+	if bStr == aStr {
+		t.Fatalf("non-secret JSON was unexpectedly canonicalized, erasing formatting-only diff: %q", bStr)
+	}
+	if res.Report.SecondaryRedactions != 0 {
+		t.Fatalf("expected 0 secondary redactions, got %d", res.Report.SecondaryRedactions)
+	}
+}
+
+func TestIsSecretKeyClassification(t *testing.T) {
+	shouldMatch := []string{
+		"password", "PASSWORD", "db_password", "dbPassword", "master_password",
+		"passwd", "passphrase", "db_pass", "admin_pass", "pwd", "db_pwd",
+		"secret", "client_secret", "clientSecret", "secret_string", "secret_value",
+		"token", "api_token", "apiToken", "API_TOKEN", "bearer_token", "refresh_token",
+		"api_key", "apikey", "apiKey", "x-api-key", "private_key", "private_key_pem",
+		"secret_access_key", "signing_key", "encryption_key", "master_key",
+		"credentials", "basic_auth", "authorization", "db.password",
+	}
+	for _, k := range shouldMatch {
+		if !isSecretKey(k) {
+			t.Errorf("isSecretKey(%q) = false, want true", k)
+		}
+	}
+
+	shouldNotMatch := []string{
+		"name", "host", "username", "path", "policy", "jobspec", "config_json",
+		"key", "key_name", "key_id", "kms_key_id", "kms_key_arn", "public_key",
+		"sort_key", "hash_key", "bucket_key_enabled",
+		"secret_arn", "secret_id", "secret_name", "secret_path", "secret_version",
+		"password_length", "password_policy", "require_password", "manage_master_user_password",
+		"token_ttl", "token_type", "token_policies", "http_tokens", "token_url",
+		"api_key_id", "api_key_header", "private_key_algorithm", "credentials_file",
+		"bypass", "compass", "passport", "enable_password", "use_token",
+	}
+	for _, k := range shouldNotMatch {
+		if isSecretKey(k) {
+			t.Errorf("isSecretKey(%q) = true, want false", k)
+		}
+	}
+}

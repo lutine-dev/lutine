@@ -1,20 +1,27 @@
 package scrub
 
 import (
+	"bytes"
+	"encoding/json"
 	"fmt"
+	"io"
 	"math"
 	"reflect"
 	"regexp"
 	"sort"
 	"strings"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/lutine-dev/lutine/pkg/plan"
+	"gopkg.in/yaml.v3"
 )
 
 const (
 	SensitiveSentinel        = "[SENSITIVE]"
 	SensitiveChangedSentinel = "[SENSITIVE:changed]"
+
+	maxBlobDepth = 4
 )
 
 // Options controls local secret scrubbing behavior.
@@ -52,41 +59,64 @@ type secretRule struct {
 	id         string
 	re         *regexp.Regexp
 	valueGroup int // 0 means replace full match; >0 means replace only that capture group
+	find       func(string) []rawReplacement
+	fullToken  bool // true for self-identifying secret token formats (AWS, GitHub, Vault, PEM, etc.)
 }
+
+var (
+	envVarPlaceholderRe = regexp.MustCompile(`^\$[A-Z][A-Z0-9_]{1,}$`)
+	connStringCredRe    = regexp.MustCompile(`([A-Za-z][A-Za-z0-9+.-]{1,20}://)([^:@/\s"'<>\\]*):([^@/\s"'<>\\]+)@`)
+	httpAuthHeaderRe    = regexp.MustCompile(`(?i)\b(?:authorization|proxy-authorization)(?:\\["']|["'])?\s*[:=]\s*(?:\\["']|["'])?(?:bearer|basic|token)\s+([^\s"',;}{\\<>]{4,})`)
+	inlineSecretKeyRe   = regexp.MustCompile(`(?i)(?:^|[^A-Za-z0-9_:])(?:\\["']|["'])?([A-Za-z0-9_.-]*?(?:password|passwd|passphrase|pwd|pass|secret|token|key|credentials?|creds)(?:[_-]?(?:value|val|string|str|data|text|plain|plaintext|raw|body|content|payload|hash|digest|b64|base64|hex|bytes|binary|pem|pkcs8|openssh))?)(?:\\["']|["'])?\s*[:=]\s*`)
+)
 
 var defaultSecretRules = []secretRule{
 	{
-		id: "pem-private-key",
-		re: regexp.MustCompile(`(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----`),
+		id:        "pem-private-key",
+		re:        regexp.MustCompile(`(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----`),
+		fullToken: true,
 	},
 	{
-		id: "aws-access-key",
-		re: regexp.MustCompile(`\b(AKIA|ASIA)[0-9A-Z]{16}\b`),
+		id:        "aws-access-key",
+		re:        regexp.MustCompile(`\b(AKIA|ASIA)[0-9A-Z]{16}\b`),
+		fullToken: true,
 	},
 	{
-		id: "github-token",
-		re: regexp.MustCompile(`\b(gh[pousr]_[A-Za-z0-9_]{36,}|github_pat_[A-Za-z0-9_]{22,})\b`),
+		id:        "github-token",
+		re:        regexp.MustCompile(`\b(gh[pousr]_[A-Za-z0-9_]{36,}|github_pat_[A-Za-z0-9_]{22,})\b`),
+		fullToken: true,
 	},
 	{
-		id: "vault-token",
-		re: regexp.MustCompile(`\b(hvs\.[A-Za-z0-9_-]{24,}|s\.[A-Za-z0-9]{24,})\b`),
+		id:        "vault-token",
+		re:        regexp.MustCompile(`\b(hvs\.[A-Za-z0-9_-]{24,}|s\.[A-Za-z0-9]{24,})\b`),
+		fullToken: true,
 	},
 	{
-		id: "gcp-api-key",
-		re: regexp.MustCompile(`\bAIza[0-9A-Za-z_-]{35}\b`),
+		id:        "gcp-api-key",
+		re:        regexp.MustCompile(`\bAIza[0-9A-Za-z_-]{35}\b`),
+		fullToken: true,
 	},
 	{
-		id: "slack-token",
-		re: regexp.MustCompile(`\bxox[baprs]-[0-9A-Za-z-]{10,}\b`),
+		id:        "slack-token",
+		re:        regexp.MustCompile(`\bxox[baprs]-[0-9A-Za-z-]{10,}\b`),
+		fullToken: true,
 	},
 	{
-		id: "jwt-token",
-		re: regexp.MustCompile(`\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b`),
+		id:        "jwt-token",
+		re:        regexp.MustCompile(`\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b`),
+		fullToken: true,
 	},
 	{
-		id:         "inline-secret-assignment",
-		re:         regexp.MustCompile(`(?i)[A-Za-z0-9_-]*(?:password|passwd|secret|api_key|apikey|access_token|auth_token|private_key|client_secret)\b\s*[:=]\s*["']?([^\s"',;}{]{8,})["']?`),
-		valueGroup: 1,
+		id:   "connection-string-credential",
+		find: findConnectionStringCredentials,
+	},
+	{
+		id:   "http-auth-header",
+		find: findHTTPAuthHeaders,
+	},
+	{
+		id:   "inline-secret-assignment",
+		find: findInlineSecretAssignments,
 	},
 }
 
@@ -156,6 +186,10 @@ func scrubChange(resource string, ch plan.Change, opts Options, rep *Report) pla
 }
 
 func scrubPair(resource, path string, before, after, beforeSens, afterSens any, opts Options, rep *Report) (any, any) {
+	return scrubPairDepth(resource, path, before, after, beforeSens, afterSens, opts, rep, 0)
+}
+
+func scrubPairDepth(resource, path string, before, after, beforeSens, afterSens any, opts Options, rep *Report, depth int) (any, any) {
 	// Union masking invariant: if sensitive on EITHER before or after, mask BOTH sides.
 	if isTrueBool(beforeSens) || isTrueBool(afterSens) {
 		rep.SensitiveFieldsMasked++
@@ -213,7 +247,7 @@ func scrubPair(resource, path string, before, after, beforeSens, afterSens any, 
 				asv = asMap[k]
 			}
 			childPath := joinPath(path, k)
-			sb, sa := scrubPair(resource, childPath, bv, av, bsv, asv, opts, rep)
+			sb, sa := scrubPairDepth(resource, childPath, bv, av, bsv, asv, opts, rep, depth)
 			if hasB {
 				outB[k] = sb
 			}
@@ -221,7 +255,14 @@ func scrubPair(resource, path string, before, after, beforeSens, afterSens any, 
 				outA[k] = sa
 			}
 		}
-		return outB, outA
+		var retB, retA any
+		if bIsMap {
+			retB = outB
+		}
+		if aIsMap {
+			retA = outA
+		}
+		return retB, retA
 	}
 
 	// Slice recursion
@@ -276,7 +317,7 @@ func scrubPair(resource, path string, before, after, beforeSens, afterSens any, 
 				rep.Findings = append(rep.Findings, Finding{Resource: resource, Path: childPath, RuleID: "fail-closed-shape-mismatch"})
 				sb, sa = redactPair(bv, av)
 			} else {
-				sb, sa = scrubPair(resource, childPath, bv, av, bsv, asv, opts, rep)
+				sb, sa = scrubPairDepth(resource, childPath, bv, av, bsv, asv, opts, rep, depth)
 			}
 			if i < len(bs) {
 				outB[i] = sb
@@ -285,7 +326,14 @@ func scrubPair(resource, path string, before, after, beforeSens, afterSens any, 
 				outA[i] = sa
 			}
 		}
-		return outB, outA
+		var retB, retA any
+		if bIsSlice {
+			retB = outB
+		}
+		if aIsSlice {
+			retA = outA
+		}
+		return retB, retA
 	}
 
 	// Scalar or mismatched container types: if either sensitivity mask is non-nil/non-false, fail closed.
@@ -297,8 +345,8 @@ func scrubPair(resource, path string, before, after, beforeSens, afterSens any, 
 
 	// Paranoid mode: preserve diff visibility when two distinct scalars collapse to identical placeholders.
 	if opts.Paranoid {
-		sb := scrubLeaf(resource, path, before, opts, rep)
-		sa := scrubLeaf(resource, path, after, opts, rep)
+		sb := scrubLeafDepth(resource, path, before, opts, rep, depth)
+		sa := scrubLeafDepth(resource, path, after, opts, rep, depth)
 		if isScalar(before) && isScalar(after) && !reflect.DeepEqual(before, after) {
 			if sbStr, okB := sb.(string); okB {
 				if saStr, okA := sa.(string); okA && sbStr == saStr && strings.HasSuffix(saStr, "]") {
@@ -313,15 +361,15 @@ func scrubPair(resource, path string, before, after, beforeSens, afterSens any, 
 	if !opts.DisableSecondaryScanner {
 		if bStr, okB := before.(string); okB {
 			if aStr, okA := after.(string); okA {
-				return scrubStringPair(resource, path, bStr, aStr, rep)
+				return scrubStringPairDepth(resource, path, bStr, aStr, opts, rep, depth)
 			}
 		}
 	}
 
-	return scrubLeaf(resource, path, before, opts, rep), scrubLeaf(resource, path, after, opts, rep)
+	return scrubLeafDepth(resource, path, before, opts, rep, depth), scrubLeafDepth(resource, path, after, opts, rep, depth)
 }
 
-func scrubLeaf(resource, path string, val any, opts Options, rep *Report) any {
+func scrubLeafDepth(resource, path string, val any, opts Options, rep *Report, depth int) any {
 	if val == nil {
 		return nil
 	}
@@ -334,13 +382,13 @@ func scrubLeaf(resource, path string, val any, opts Options, rep *Report) any {
 		}
 		sort.Strings(keys)
 		for _, k := range keys {
-			out[k] = scrubLeaf(resource, joinPath(path, k), v[k], opts, rep)
+			out[k] = scrubLeafDepth(resource, joinPath(path, k), v[k], opts, rep, depth)
 		}
 		return out
 	case []any:
 		out := make([]any, len(v))
 		for i, cv := range v {
-			out[i] = scrubLeaf(resource, fmt.Sprintf("%s[%d]", path, i), cv, opts, rep)
+			out[i] = scrubLeafDepth(resource, fmt.Sprintf("%s[%d]", path, i), cv, opts, rep, depth)
 		}
 		return out
 	}
@@ -349,7 +397,7 @@ func scrubLeaf(resource, path string, val any, opts Options, rep *Report) any {
 		switch v := val.(type) {
 		case string:
 			return fmt.Sprintf("[string:%d]", len(v))
-		case float64:
+		case float64, json.Number:
 			return "[number]"
 		case bool:
 			return "[bool]"
@@ -362,6 +410,53 @@ func scrubLeaf(resource, path string, val any, opts Options, rep *Report) any {
 	if !ok || opts.DisableSecondaryScanner || s == "" {
 		return val
 	}
+	return scrubSingleStringDepth(resource, path, s, opts, rep, depth)
+}
+
+func scrubSingleStringDepth(resource, path, s string, opts Options, rep *Report, depth int) string {
+	if s == "" {
+		return ""
+	}
+	key := keyFromContext(resource, path)
+	if key != "" && isSecretKey(key) {
+		if redacted, ok := redactSecretKeyValue(resource, path, key, s, rep); ok {
+			return redacted
+		}
+		return s
+	}
+
+	if depth < maxBlobDepth {
+		if obj, ok := tryParseJSONBlob(s); ok {
+			beforeCount := rep.SecondaryRedactions
+			beforeFailClosed := rep.FailClosedRedactions
+			scrubbed := scrubLeafDepth(resource, path, obj, opts, rep, depth+1)
+			if rep.SecondaryRedactions > beforeCount || rep.FailClosedRedactions > beforeFailClosed {
+				if encoded, err := marshalJSONNoEscape(scrubbed); err == nil {
+					return encoded
+				}
+			}
+			return s
+		}
+		if docs, ok := tryParseYAMLBlob(s); ok {
+			beforeCount := rep.SecondaryRedactions
+			beforeFailClosed := rep.FailClosedRedactions
+			var scrubbedDocs []any
+			if len(docs) == 1 {
+				scrubbedDocs = []any{scrubLeafDepth(resource, path, docs[0], opts, rep, depth+1)}
+			} else {
+				scrubbedDocs = make([]any, len(docs))
+				for i, doc := range docs {
+					scrubbedDocs[i] = scrubLeafDepth(resource, fmt.Sprintf("%s[%d]", path, i), doc, opts, rep, depth+1)
+				}
+			}
+			if rep.SecondaryRedactions > beforeCount || rep.FailClosedRedactions > beforeFailClosed {
+				if encoded, err := marshalYAMLDocs(scrubbedDocs); err == nil {
+					return encoded
+				}
+			}
+		}
+	}
+
 	redacted, _ := scanAndRedactStringSlots(resource, path, s, rep)
 	return redacted
 }
@@ -379,7 +474,111 @@ type rawReplacement struct {
 	rawValue string
 }
 
-func scrubStringPair(resource, path, before, after string, rep *Report) (string, string) {
+func scrubStringPairDepth(resource, path, before, after string, opts Options, rep *Report, depth int) (string, string) {
+	key := keyFromContext(resource, path)
+	if key != "" && isSecretKey(key) {
+		return scrubSecretKeyPair(resource, path, key, before, after, rep)
+	}
+
+	if depth < maxBlobDepth {
+		bJSON, okBJ := tryParseJSONBlob(before)
+		aJSON, okAJ := tryParseJSONBlob(after)
+		if okBJ && okAJ {
+			beforeCount := rep.SecondaryRedactions
+			beforeFailClosed := rep.FailClosedRedactions
+			sbObj, saObj := scrubPairDepth(resource, path, bJSON, aJSON, nil, nil, opts, rep, depth+1)
+			if rep.SecondaryRedactions > beforeCount || rep.FailClosedRedactions > beforeFailClosed {
+				sbStr, errB := marshalJSONNoEscape(sbObj)
+				saStr, errA := marshalJSONNoEscape(saObj)
+				if errB == nil && errA == nil {
+					return sbStr, saStr
+				}
+			}
+			return before, after
+		}
+		if okBJ != okAJ {
+			return scrubSingleStringDepth(resource, path, before, opts, rep, depth),
+				scrubSingleStringDepth(resource, path, after, opts, rep, depth)
+		}
+
+		bYAML, okBY := tryParseYAMLBlob(before)
+		aYAML, okAY := tryParseYAMLBlob(after)
+		if okBY && okAY {
+			beforeCount := rep.SecondaryRedactions
+			beforeFailClosed := rep.FailClosedRedactions
+			var sbDocs, saDocs []any
+			if len(bYAML) == 1 && len(aYAML) == 1 {
+				sb, sa := scrubPairDepth(resource, path, bYAML[0], aYAML[0], nil, nil, opts, rep, depth+1)
+				sbDocs = []any{sb}
+				saDocs = []any{sa}
+			} else {
+				sbRaw, saRaw := scrubPairDepth(resource, path, bYAML, aYAML, nil, nil, opts, rep, depth+1)
+				sbDocs, _ = sbRaw.([]any)
+				saDocs, _ = saRaw.([]any)
+			}
+			if rep.SecondaryRedactions > beforeCount || rep.FailClosedRedactions > beforeFailClosed {
+				sbStr, errB := marshalYAMLDocs(sbDocs)
+				saStr, errA := marshalYAMLDocs(saDocs)
+				if errB == nil && errA == nil {
+					return sbStr, saStr
+				}
+			}
+		} else if okBY != okAY {
+			return scrubSingleStringDepth(resource, path, before, opts, rep, depth),
+				scrubSingleStringDepth(resource, path, after, opts, rep, depth)
+		}
+	}
+
+	return scrubTextStringPair(resource, path, before, after, rep)
+}
+
+func scrubSecretKeyPair(resource, path, key, before, after string, rep *Report) (string, string) {
+	bOut, bRedacted, bRule := redactSecretKeyValueWithRule(resource, path, key, before, rep)
+	aOut, aRedacted, aRule := redactSecretKeyValueWithRule(resource, path, key, after, rep)
+
+	if !aRedacted || before == after {
+		return bOut, aOut
+	}
+	if bRedacted || aOut == bOut {
+		_ = bRule
+		aOut = fmt.Sprintf("[REDACTED:%s:changed]", aRule)
+	}
+	return bOut, aOut
+}
+
+func redactSecretKeyValue(resource, path, key, val string, rep *Report) (string, bool) {
+	out, ok, _ := redactSecretKeyValueWithRule(resource, path, key, val, rep)
+	return out, ok
+}
+
+func redactSecretKeyValueWithRule(resource, path, key, val string, rep *Report) (string, bool, string) {
+	if !isSecretKeyValueCandidate(key, val) {
+		return val, false, ""
+	}
+	ruleID := matchFullTokenRuleID(val)
+	if ruleID == "" {
+		ruleID = "secret-key"
+	}
+	rep.SecondaryRedactions++
+	rep.Findings = append(rep.Findings, Finding{Resource: resource, Path: path, RuleID: ruleID})
+	return fmt.Sprintf("[REDACTED:%s]", ruleID), true, ruleID
+}
+
+func matchFullTokenRuleID(val string) string {
+	trimmed := strings.TrimSpace(val)
+	for _, rule := range defaultSecretRules {
+		if !rule.fullToken || rule.re == nil {
+			continue
+		}
+		loc := rule.re.FindStringIndex(trimmed)
+		if loc != nil && loc[0] == 0 && loc[1] == len(trimmed) {
+			return rule.id
+		}
+	}
+	return ""
+}
+
+func scrubTextStringPair(resource, path, before, after string, rep *Report) (string, string) {
 	bRedacted, bSpans := scanAndRedactStringSlots(resource, path, before, rep)
 	aRedacted, aSpans := scanAndRedactStringSlots(resource, path, after, rep)
 
@@ -459,7 +658,10 @@ func scanAndRedactStringSlots(resource, path, input string, rep *Report) (string
 
 	for _, rule := range defaultSecretRules {
 		var repls []rawReplacement
-		if rule.valueGroup == 0 {
+		switch {
+		case rule.find != nil:
+			repls = rule.find(out)
+		case rule.valueGroup == 0:
 			matches := rule.re.FindAllStringIndex(out, -1)
 			for _, loc := range matches {
 				repls = append(repls, rawReplacement{
@@ -468,7 +670,7 @@ func scanAndRedactStringSlots(resource, path, input string, rep *Report) (string
 					rawValue: out[loc[0]:loc[1]],
 				})
 			}
-		} else {
+		default:
 			indices := rule.re.FindAllStringSubmatchIndex(out, -1)
 			for _, loc := range indices {
 				gStart, gEnd := loc[rule.valueGroup*2], loc[rule.valueGroup*2+1]
@@ -544,15 +746,398 @@ func scanAndRedactStringSlots(resource, path, input string, rep *Report) (string
 	return out, spans
 }
 
+func findConnectionStringCredentials(input string) []rawReplacement {
+	indices := connStringCredRe.FindAllStringSubmatchIndex(input, -1)
+	var repls []rawReplacement
+	for _, loc := range indices {
+		pStart, pEnd := loc[6], loc[7]
+		if pStart < 0 || pEnd <= pStart {
+			continue
+		}
+		candidate := input[pStart:pEnd]
+		if isPlaceholder(candidate) {
+			continue
+		}
+		repls = append(repls, rawReplacement{
+			start:    pStart,
+			end:      pEnd,
+			rawValue: candidate,
+		})
+	}
+	return repls
+}
+
+func findHTTPAuthHeaders(input string) []rawReplacement {
+	indices := httpAuthHeaderRe.FindAllStringSubmatchIndex(input, -1)
+	var repls []rawReplacement
+	for _, loc := range indices {
+		vStart, vEnd := loc[2], loc[3]
+		if vStart < 0 || vEnd <= vStart {
+			continue
+		}
+		candidate := input[vStart:vEnd]
+		if isPlaceholder(candidate) {
+			continue
+		}
+		repls = append(repls, rawReplacement{
+			start:    vStart,
+			end:      vEnd,
+			rawValue: candidate,
+		})
+	}
+	return repls
+}
+
+func findInlineSecretAssignments(input string) []rawReplacement {
+	indices := inlineSecretKeyRe.FindAllStringSubmatchIndex(input, -1)
+	var repls []rawReplacement
+	minStart := 0
+
+	for _, loc := range indices {
+		matchStart, sepEnd := loc[0], loc[1]
+		keyStart, keyEnd := loc[2], loc[3]
+		if matchStart < minStart || keyStart < 0 || keyEnd <= keyStart || sepEnd >= len(input) {
+			continue
+		}
+		keyName := input[keyStart:keyEnd]
+		if !isSecretKey(keyName) {
+			continue
+		}
+		valStart, valEnd, ok := parseAssignedValueSpan(input, sepEnd)
+		if !ok || valEnd <= valStart {
+			continue
+		}
+		candidate := input[valStart:valEnd]
+		if !isSecretKeyValueCandidate(keyName, candidate) {
+			continue
+		}
+		repls = append(repls, rawReplacement{
+			start:    valStart,
+			end:      valEnd,
+			rawValue: candidate,
+		})
+		minStart = valEnd
+	}
+	return repls
+}
+
+func parseAssignedValueSpan(input string, pos int) (int, int, bool) {
+	if pos >= len(input) {
+		return 0, 0, false
+	}
+
+	// Escaped quote value: \"...\" or \'...\'
+	if pos+1 < len(input) && input[pos] == '\\' && (input[pos+1] == '"' || input[pos+1] == '\'') {
+		q := input[pos+1]
+		valStart := pos + 2
+		for i := valStart; i < len(input); {
+			if input[i] == '\n' || input[i] == '\r' {
+				return 0, 0, false
+			}
+			if input[i] == '\\' {
+				nBS := 0
+				for i+nBS < len(input) && input[i+nBS] == '\\' {
+					nBS++
+				}
+				if i+nBS < len(input) && input[i+nBS] == q {
+					if nBS == 1 {
+						return valStart, i, i > valStart
+					}
+					i += nBS
+					if nBS%2 == 1 {
+						i++ // skip escaped quote inside escaped string (e.g. \\\")
+					}
+					continue
+				}
+				i += nBS
+				continue
+			}
+			i++
+		}
+		return 0, 0, false
+	}
+
+	// Quoted value: "..." or '...'
+	if input[pos] == '"' || input[pos] == '\'' {
+		q := input[pos]
+		valStart := pos + 1
+		for i := valStart; i < len(input); {
+			if input[i] == '\n' || input[i] == '\r' {
+				return 0, 0, false
+			}
+			if q == '"' && input[i] == '\\' && i+1 < len(input) {
+				i += 2
+				continue
+			}
+			if input[i] == q {
+				return valStart, i, i > valStart
+			}
+			i++
+		}
+		return 0, 0, false
+	}
+
+	// Do not treat nested objects/arrays as scalar values.
+	if input[pos] == '{' || input[pos] == '[' {
+		return 0, 0, false
+	}
+
+	// Unquoted value: stop at whitespace or common delimiters.
+	valStart := pos
+	i := valStart
+	for i < len(input) {
+		c := input[i]
+		if c == ' ' || c == '\t' || c == '\r' || c == '\n' ||
+			c == ',' || c == ';' || c == '}' || c == ']' || c == ')' ||
+			c == '&' || c == '#' || c == '"' || c == '\'' || c == '<' || c == '>' {
+			break
+		}
+		i++
+	}
+	return valStart, i, i > valStart
+}
+
+func keyFromContext(resource, path string) string {
+	if path == "" {
+		if strings.HasPrefix(resource, "output.") {
+			return strings.TrimPrefix(resource, "output.")
+		}
+		return ""
+	}
+	if strings.HasSuffix(path, "]") {
+		return ""
+	}
+	if idx := strings.LastIndexByte(path, '.'); idx >= 0 {
+		return path[idx+1:]
+	}
+	return path
+}
+
+func splitKeyTokens(key string) []string {
+	var tokens []string
+	var cur []rune
+	runes := []rune(key)
+	flush := func() {
+		if len(cur) > 0 {
+			tokens = append(tokens, strings.ToLower(string(cur)))
+			cur = cur[:0]
+		}
+	}
+	for i, r := range runes {
+		if !unicode.IsLetter(r) && !unicode.IsDigit(r) {
+			flush()
+			continue
+		}
+		if len(cur) > 0 && unicode.IsUpper(r) {
+			prev := runes[i-1]
+			nextIsLower := i+1 < len(runes) && unicode.IsLower(runes[i+1])
+			if unicode.IsLower(prev) || unicode.IsDigit(prev) || (unicode.IsUpper(prev) && nextIsLower) {
+				flush()
+			}
+		}
+		cur = append(cur, r)
+	}
+	flush()
+	return tokens
+}
+
+var (
+	nonSecretKeyPrefixes = map[string]struct{}{
+		"is": {}, "has": {}, "use": {}, "enable": {}, "enabled": {},
+		"disable": {}, "disabled": {}, "allow": {}, "require": {}, "required": {},
+		"show": {}, "skip": {}, "check": {}, "validate": {}, "verify": {},
+		"force": {}, "rotate": {}, "manage": {}, "min": {}, "max": {},
+	}
+	secretValueSuffixes = map[string]struct{}{
+		"value": {}, "val": {}, "string": {}, "str": {}, "data": {},
+		"text": {}, "plain": {}, "plaintext": {}, "raw": {}, "body": {},
+		"content": {}, "payload": {}, "hash": {}, "digest": {},
+		"b64": {}, "base64": {}, "hex": {}, "bytes": {}, "binary": {},
+		"pem": {}, "pkcs8": {}, "openssh": {},
+	}
+	directSecretTailTokens = map[string]struct{}{
+		"password": {}, "passwd": {}, "passphrase": {}, "pwd": {},
+		"dbpass": {}, "userpass": {}, "adminpass": {}, "pgpass": {},
+		"secret": {}, "token": {},
+		"apikey": {}, "privatekey": {}, "secretkey": {}, "accesskey": {}, "authkey": {},
+		"apitoken": {}, "authtoken": {}, "accesstoken": {}, "clientsecret": {},
+		"sharedsecret": {}, "signingkey": {}, "encryptionkey": {}, "masterkey": {},
+		"passkey": {}, "credential": {}, "credentials": {}, "creds": {},
+		"authorization": {},
+	}
+	secretKeyCompoundPrefixes = map[string]struct{}{
+		"api": {}, "private": {}, "secret": {}, "access": {}, "signing": {},
+		"encryption": {}, "decryption": {}, "master": {}, "auth": {}, "client": {},
+		"hmac": {}, "aes": {}, "license": {}, "webhook": {}, "session": {},
+		"account": {}, "pass": {},
+	}
+	secretPassCompoundPrefixes = map[string]struct{}{
+		"db": {}, "database": {}, "user": {}, "admin": {}, "root": {},
+		"master": {}, "redis": {}, "smtp": {}, "proxy": {}, "auth": {},
+		"ldap": {}, "bind": {}, "mysql": {}, "postgres": {}, "pg": {},
+		"sql": {}, "mongo": {}, "ftp": {}, "ssh": {}, "http": {},
+		"basic": {}, "app": {}, "service": {}, "client": {}, "vault": {},
+	}
+)
+
+func isSecretKey(key string) bool {
+	tokens := splitKeyTokens(key)
+	if len(tokens) == 0 {
+		return false
+	}
+	if _, skip := nonSecretKeyPrefixes[tokens[0]]; skip {
+		return false
+	}
+	if len(tokens) >= 2 {
+		if _, isValSuffix := secretValueSuffixes[tokens[len(tokens)-1]]; isValSuffix {
+			tokens = tokens[:len(tokens)-1]
+		}
+	}
+	n := len(tokens)
+	last := tokens[n-1]
+	if _, ok := directSecretTailTokens[last]; ok {
+		return true
+	}
+	if n >= 2 {
+		prev := tokens[n-2]
+		if last == "key" {
+			_, ok := secretKeyCompoundPrefixes[prev]
+			return ok
+		}
+		if last == "pass" {
+			_, ok := secretPassCompoundPrefixes[prev]
+			return ok
+		}
+		if last == "auth" && prev == "basic" {
+			return true
+		}
+	}
+	return false
+}
+
+func isSecretKeyValueCandidate(key, val string) bool {
+	trimmed := strings.TrimSpace(val)
+	if trimmed == "" || isPlaceholder(trimmed) {
+		return false
+	}
+	if strings.Contains(trimmed, "[REDACTED:") {
+		return false
+	}
+	switch strings.ToLower(trimmed) {
+	case "true", "false", "null", "nil", "none":
+		return false
+	}
+	lower := strings.ToLower(trimmed)
+	if strings.HasPrefix(lower, "arn:aws:") ||
+		strings.HasPrefix(lower, "vault:") ||
+		strings.HasPrefix(lower, "sm://") {
+		return false
+	}
+	if strings.EqualFold(strings.TrimSpace(key), "pwd") && strings.HasPrefix(trimmed, "/") {
+		return false
+	}
+	return true
+}
+
+func tryParseJSONBlob(s string) (any, bool) {
+	trimmed := strings.TrimSpace(s)
+	if len(trimmed) < 2 {
+		return nil, false
+	}
+	if (trimmed[0] != '{' || trimmed[len(trimmed)-1] != '}') &&
+		(trimmed[0] != '[' || trimmed[len(trimmed)-1] != ']') {
+		return nil, false
+	}
+	dec := json.NewDecoder(strings.NewReader(trimmed))
+	dec.UseNumber()
+	var v any
+	if err := dec.Decode(&v); err != nil {
+		return nil, false
+	}
+	var trailing any
+	if err := dec.Decode(&trailing); err != io.EOF {
+		return nil, false
+	}
+	switch v.(type) {
+	case map[string]any, []any:
+		return v, true
+	default:
+		return nil, false
+	}
+}
+
+func marshalJSONNoEscape(v any) (string, error) {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(v); err != nil {
+		return "", err
+	}
+	return strings.TrimSuffix(buf.String(), "\n"), nil
+}
+
+func tryParseYAMLBlob(s string) ([]any, bool) {
+	if !strings.Contains(s, "\n") || !strings.Contains(s, ":") {
+		return nil, false
+	}
+	dec := yaml.NewDecoder(strings.NewReader(s))
+	var docs []any
+	hasStructured := false
+	for {
+		var doc any
+		err := dec.Decode(&doc)
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return nil, false
+		}
+		if doc == nil {
+			continue
+		}
+		switch doc.(type) {
+		case map[string]any, []any:
+			hasStructured = true
+		default:
+			return nil, false
+		}
+		docs = append(docs, doc)
+	}
+	if !hasStructured || len(docs) == 0 {
+		return nil, false
+	}
+	return docs, true
+}
+
+func marshalYAMLDocs(docs []any) (string, error) {
+	var buf bytes.Buffer
+	enc := yaml.NewEncoder(&buf)
+	enc.SetIndent(2)
+	for _, doc := range docs {
+		if err := enc.Encode(doc); err != nil {
+			_ = enc.Close()
+			return "", err
+		}
+	}
+	if err := enc.Close(); err != nil {
+		return "", err
+	}
+	return buf.String(), nil
+}
+
 func isPlaceholder(s string) bool {
 	return strings.HasPrefix(s, "[REDACTED:") ||
 		strings.HasPrefix(s, "[SENSITIVE") ||
 		strings.HasPrefix(s, "${") ||
+		strings.HasPrefix(s, "$(") ||
 		strings.HasPrefix(s, "{{") ||
 		strings.HasPrefix(s, "var.") ||
 		strings.HasPrefix(s, "local.") ||
 		strings.HasPrefix(s, "env.") ||
-		strings.HasPrefix(s, "<")
+		strings.HasPrefix(s, "data.") ||
+		strings.HasPrefix(s, "module.") ||
+		strings.HasPrefix(s, "<") ||
+		envVarPlaceholderRe.MatchString(s)
 }
 
 func shannonEntropy(s string) float64 {
