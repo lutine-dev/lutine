@@ -1,20 +1,28 @@
 package main
 
 import (
+	"archive/tar"
+	"bytes"
+	"compress/gzip"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
+	"github.com/lutine-dev/lutine/pkg/bundle"
 	"gopkg.in/yaml.v3"
 )
 
-func loadActionReviewScript(t *testing.T) string {
+func loadActionStepScript(t *testing.T, stepID string) string {
 	t.Helper()
 	actionPath := filepath.Join("..", "..", "action.yml")
 	raw, err := os.ReadFile(actionPath)
@@ -33,12 +41,16 @@ func loadActionReviewScript(t *testing.T) string {
 		t.Fatalf("parse action.yml: %v", err)
 	}
 	for _, step := range doc.Runs.Steps {
-		if step.ID == "review" {
+		if step.ID == stepID {
 			return step.Run
 		}
 	}
-	t.Fatalf("review step not found in action.yml")
+	t.Fatalf("%s step not found in action.yml", stepID)
 	return ""
+}
+
+func loadActionReviewScript(t *testing.T) string {
+	return loadActionStepScript(t, "review")
 }
 
 func buildTestBinary(t *testing.T) string {
@@ -88,6 +100,7 @@ func runActionReviewStep(t *testing.T, binPath, script string, envOverrides map[
 		"GITHUB_REPOSITORY":    "acme/infra",
 		"GITHUB_SHA":           "deadbeef1234",
 		"PR_NUMBER":            "",
+		"PR_AUTHOR":            "",
 		"INPUT_PLANS":          "",
 		"INPUT_CONFIG":         "",
 		"INPUT_FAIL_ON":        "",
@@ -283,6 +296,234 @@ func TestCompositeActionReviewStepCriticalPlanAndOverrides(t *testing.T) {
 		}
 		if res.summary != "" {
 			t.Errorf("expected empty step summary on operational error, got %q", res.summary)
+		}
+	})
+
+	t.Run("records PR author and pushes prebuilt validated bundle", func(t *testing.T) {
+		var pushed bundle.Bundle
+		pushCount := 0
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodPost && r.URL.Path == "/api/v1/bundles" {
+				pushCount++
+				if err := json.NewDecoder(r.Body).Decode(&pushed); err != nil {
+					t.Errorf("decode pushed bundle: %v", err)
+				}
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusCreated)
+				_, _ = w.Write([]byte(`{"bundle_id":"bnd_42","view_url":"https://review.example.com/b/bnd_42","status":"accepted"}`))
+				return
+			}
+			http.NotFound(w, r)
+		}))
+		defer srv.Close()
+
+		res := runActionReviewStep(t, binPath, script, map[string]string{
+			"INPUT_PLANS":      "testdata/prod-eu-west-1.json",
+			"PR_AUTHOR":        "octocat",
+			"INPUT_PUSH_URL":   srv.URL,
+			"INPUT_PUSH_TOKEN": "tok-123",
+		})
+		if res.exitCode != 0 {
+			t.Fatalf("expected exit 0, got %d (stderr: %s)", res.exitCode, res.stderr)
+		}
+		if pushCount != 1 {
+			t.Fatalf("expected 1 push request, got %d", pushCount)
+		}
+		if pushed.Context.Author != "octocat" {
+			t.Errorf("pushed Context.Author = %q, want octocat", pushed.Context.Author)
+		}
+		if err := pushed.Validate(); err != nil {
+			t.Errorf("pushed bundle failed validation: %v", err)
+		}
+		if !strings.Contains(res.summary, "https://review.example.com/b/bnd_42") {
+			t.Errorf("expected view_url from push response in step summary")
+		}
+	})
+}
+
+func makeTarGzBinary(t *testing.T, binPath string) []byte {
+	t.Helper()
+	binBytes, err := os.ReadFile(binPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var buf bytes.Buffer
+	gz := gzip.NewWriter(&buf)
+	tw := tar.NewWriter(gz)
+	hdr := &tar.Header{
+		Name: "lutine",
+		Mode: 0o755,
+		Size: int64(len(binBytes)),
+	}
+	if err := tw.WriteHeader(hdr); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tw.Write(binBytes); err != nil {
+		t.Fatal(err)
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := gz.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
+}
+
+func runActionDetectStep(t *testing.T, script string, envOverrides map[string]string) (int, map[string]string, string, string) {
+	t.Helper()
+	workDir := t.TempDir()
+	runnerTemp := filepath.Join(workDir, "runner-temp")
+	if err := os.MkdirAll(runnerTemp, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	ghOutput := filepath.Join(workDir, "github_output.txt")
+	ghPath := filepath.Join(workDir, "github_path.txt")
+	if err := os.WriteFile(ghOutput, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(ghPath, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	envMap := map[string]string{
+		"RUNNER_TEMP":   runnerTemp,
+		"GITHUB_OUTPUT": ghOutput,
+		"GITHUB_PATH":   ghPath,
+		"INPUT_VERSION": "",
+		"ACTION_REF":    "",
+		"ACTION_REPO":   "lutine-dev/lutine",
+	}
+	for k, v := range envOverrides {
+		envMap[k] = v
+	}
+
+	cmd := exec.Command("bash", "-c", script)
+	cmd.Env = append([]string(nil), os.Environ()...)
+	for k, v := range envMap {
+		cmd.Env = append(cmd.Env, k+"="+v)
+	}
+
+	var stdoutBuf, stderrBuf strings.Builder
+	cmd.Stdout = &stdoutBuf
+	cmd.Stderr = &stderrBuf
+
+	exitCode := 0
+	if err := cmd.Run(); err != nil {
+		var ee *exec.ExitError
+		if errors.As(err, &ee) {
+			exitCode = ee.ExitCode()
+		} else {
+			t.Fatalf("exec bash: %v", err)
+		}
+	}
+
+	outBytes, _ := os.ReadFile(ghOutput)
+	outputs := make(map[string]string)
+	for _, line := range strings.Split(strings.TrimSpace(string(outBytes)), "\n") {
+		if k, v, ok := strings.Cut(line, "="); ok {
+			outputs[k] = v
+		}
+	}
+	return exitCode, outputs, stdoutBuf.String(), stderrBuf.String()
+}
+
+func TestCompositeActionDetectReleaseBinaryDownload(t *testing.T) {
+	if _, err := exec.LookPath("bash"); err != nil {
+		t.Skip("bash not available")
+	}
+	if _, err := exec.LookPath("curl"); err != nil {
+		t.Skip("curl not available")
+	}
+	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
+		t.Skip("detect download test targets linux/darwin")
+	}
+
+	script := loadActionStepScript(t, "detect")
+	binPath := buildTestBinary(t)
+	archiveBytes := makeTarGzBinary(t, binPath)
+	archiveName := fmt.Sprintf("lutine_0.1.0_%s_%s.tar.gz", runtime.GOOS, runtime.GOARCH)
+	sum := sha256.Sum256(archiveBytes)
+	validChecksums := fmt.Sprintf("%s  %s\n", hex.EncodeToString(sum[:]), archiveName)
+
+	serveTampered := false
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v0.1.0/" + archiveName:
+			if serveTampered {
+				_, _ = w.Write([]byte("tampered-archive-payload"))
+				return
+			}
+			_, _ = w.Write(archiveBytes)
+		case "/v0.1.0/checksums.txt":
+			_, _ = w.Write([]byte(validChecksums))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	t.Run("tagged action_ref downloads and verifies release binary without building Go", func(t *testing.T) {
+		serveTampered = false
+		code, outputs, _, stderr := runActionDetectStep(t, script, map[string]string{
+			"ACTION_REF":              "v0.1.0",
+			"LUTINE_RELEASE_BASE_URL": srv.URL,
+		})
+		if code != 0 {
+			t.Fatalf("detect exited %d (stderr: %s)", code, stderr)
+		}
+		if outputs["need_build"] != "false" || outputs["need_go"] != "false" {
+			t.Fatalf("expected need_build=false need_go=false, got %+v", outputs)
+		}
+		gotBin := outputs["bin"]
+		if gotBin == "" {
+			t.Fatalf("expected bin output to be set")
+		}
+		out, err := exec.Command(gotBin, "version").CombinedOutput()
+		if err != nil || !strings.Contains(string(out), "lutine") {
+			t.Fatalf("downloaded binary failed version check: err=%v out=%q", err, string(out))
+		}
+	})
+
+	t.Run("explicit version input downloads verified release binary even on untagged ref", func(t *testing.T) {
+		serveTampered = false
+		code, outputs, _, stderr := runActionDetectStep(t, script, map[string]string{
+			"ACTION_REF":              "main",
+			"INPUT_VERSION":           "0.1.0",
+			"LUTINE_RELEASE_BASE_URL": srv.URL,
+		})
+		if code != 0 {
+			t.Fatalf("detect exited %d (stderr: %s)", code, stderr)
+		}
+		if outputs["need_build"] != "false" || outputs["bin"] == "" {
+			t.Fatalf("expected downloaded binary, got %+v", outputs)
+		}
+	})
+
+	t.Run("tampered archive fails SHA-256 verification immediately", func(t *testing.T) {
+		serveTampered = true
+		code, outputs, _, _ := runActionDetectStep(t, script, map[string]string{
+			"ACTION_REF":              "v0.1.0",
+			"LUTINE_RELEASE_BASE_URL": srv.URL,
+		})
+		if code == 0 {
+			t.Fatalf("expected non-zero exit on checksum mismatch")
+		}
+		if outputs["bin"] != "" || outputs["need_build"] == "true" {
+			t.Fatalf("checksum failure must not output bin or fall back to build: %+v", outputs)
+		}
+	})
+
+	t.Run("untagged ref falls back to building from action repository", func(t *testing.T) {
+		serveTampered = false
+		code, outputs, _, stderr := runActionDetectStep(t, script, map[string]string{
+			"ACTION_REF": "main",
+		})
+		if code != 0 {
+			t.Fatalf("detect exited %d (stderr: %s)", code, stderr)
+		}
+		if outputs["need_build"] != "true" {
+			t.Fatalf("expected need_build=true for untagged ref, got %+v", outputs)
 		}
 	})
 }

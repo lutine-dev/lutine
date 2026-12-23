@@ -127,9 +127,10 @@ jobs:
 
       - name: Generate unified plan review & upsert sticky PR comment
         id: lutine
-        uses: ./
+        uses: lutine-dev/lutine@v0.1.0
         with:
           plans: "scrubbed-plans/*.scrubbed.json"
+          # Protect .lutine.yaml via CODEOWNERS or load it from the base branch in untrusted PR workflows.
           config: ".lutine.yaml"
           format: "markdown"
           github-comment: "true"

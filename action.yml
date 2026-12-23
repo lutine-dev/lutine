@@ -63,7 +63,7 @@ inputs:
     required: false
     default: ""
   version:
-    description: "Optional binary version override. When empty, uses a preinstalled lutine binary or builds from the action repository."
+    description: "Optional release version to download (e.g. '0.1.0' or 'v0.1.0'). When empty, downloads the verified release binary for a tagged action ref (e.g. @v0.1.0), uses a preinstalled lutine binary, or builds from the action repository."
     required: false
     default: ""
 
@@ -84,19 +84,112 @@ outputs:
 runs:
   using: "composite"
   steps:
-    - name: Detect lutine binary and Go toolchain
+    - name: Resolve or download verified lutine binary
       id: detect
       shell: bash
       env:
         INPUT_VERSION: ${{ inputs.version }}
+        ACTION_REF: ${{ github.action_ref }}
+        ACTION_REPO: ${{ github.action_repository || 'lutine-dev/lutine' }}
       run: |
         set -euo pipefail
-        if [[ -z "${INPUT_VERSION}" ]] && command -v lutine >/dev/null 2>&1; then
-          echo "bin=$(command -v lutine)" >> "$GITHUB_OUTPUT"
+
+        SEMVER_RE='^v?([0-9]+\.[0-9]+\.[0-9]+([+-][0-9A-Za-z.-]+)?)$'
+        TAG_RE='^v([0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?)$'
+
+        TARGET_VERSION=""
+        if [[ -n "${INPUT_VERSION}" ]]; then
+          if [[ "${INPUT_VERSION}" =~ ${SEMVER_RE} ]]; then
+            TARGET_VERSION="${BASH_REMATCH[1]}"
+          else
+            echo "::error::Invalid version input '${INPUT_VERSION}' (expected semver such as '0.1.0' or 'v0.1.0')."
+            exit 1
+          fi
+        elif [[ "${ACTION_REF}" =~ ${TAG_RE} ]]; then
+          TARGET_VERSION="${BASH_REMATCH[1]}"
+        fi
+
+        # 1. Reuse a preinstalled lutine binary when untagged or already matching the target version.
+        if command -v lutine >/dev/null 2>&1; then
+          EXISTING_BIN="$(command -v lutine)"
+          if [[ -z "${TARGET_VERSION}" ]]; then
+            echo "bin=${EXISTING_BIN}" >> "$GITHUB_OUTPUT"
+            echo "need_build=false" >> "$GITHUB_OUTPUT"
+            echo "need_go=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          EXISTING_VER="$("${EXISTING_BIN}" version 2>/dev/null | awk '{print $2}' | sed 's/^v//' || true)"
+          if [[ "${EXISTING_VER}" == "${TARGET_VERSION}" ]]; then
+            echo "bin=${EXISTING_BIN}" >> "$GITHUB_OUTPUT"
+            echo "need_build=false" >> "$GITHUB_OUTPUT"
+            echo "need_go=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+        fi
+
+        # 2. Download and SHA-256 verify the release binary when tagged or version-pinned.
+        if [[ -n "${TARGET_VERSION}" ]]; then
+          OS_RAW="$(uname -s | tr '[:upper:]' '[:lower:]')"
+          case "${OS_RAW}" in
+            linux)  GOOS="linux" ;;
+            darwin) GOOS="darwin" ;;
+            *)
+              echo "::error::Unsupported OS '${OS_RAW}' for prebuilt release download."
+              exit 1
+              ;;
+          esac
+
+          ARCH_RAW="$(uname -m)"
+          case "${ARCH_RAW}" in
+            x86_64|amd64)  GOARCH="amd64" ;;
+            aarch64|arm64) GOARCH="arm64" ;;
+            *)
+              echo "::error::Unsupported architecture '${ARCH_RAW}' for prebuilt release download."
+              exit 1
+              ;;
+          esac
+
+          ARCHIVE="lutine_${TARGET_VERSION}_${GOOS}_${GOARCH}.tar.gz"
+          REPO="${ACTION_REPO:-lutine-dev/lutine}"
+          BASE_URL="${LUTINE_RELEASE_BASE_URL:-https://github.com/${REPO}/releases/download}/v${TARGET_VERSION}"
+          DL_DIR="$(mktemp -d "${RUNNER_TEMP}/lutine-dl.XXXXXX")"
+          trap 'rm -rf "${DL_DIR}"' EXIT
+
+          echo "Downloading verified Lutine release v${TARGET_VERSION} (${GOOS}/${GOARCH})..."
+          curl -fsSL -o "${DL_DIR}/${ARCHIVE}" "${BASE_URL}/${ARCHIVE}"
+          curl -fsSL -o "${DL_DIR}/checksums.txt" "${BASE_URL}/checksums.txt"
+
+          EXPECTED_LINE="$(awk -v target="${ARCHIVE}" '$2 == target && $1 ~ /^[0-9a-f]{64}$/ { print $1 "  " $2 }' "${DL_DIR}/checksums.txt")"
+          if [[ -z "${EXPECTED_LINE}" ]]; then
+            echo "::error::Archive '${ARCHIVE}' not found in checksums.txt for v${TARGET_VERSION}."
+            exit 1
+          fi
+
+          (
+            cd "${DL_DIR}"
+            if command -v sha256sum >/dev/null 2>&1; then
+              printf '%s\n' "${EXPECTED_LINE}" | sha256sum -c -
+            elif command -v shasum >/dev/null 2>&1; then
+              printf '%s\n' "${EXPECTED_LINE}" | shasum -a 256 -c -
+            else
+              echo "::error::Neither sha256sum nor shasum is available to verify release checksum."
+              exit 1
+            fi
+            tar -xzf "${ARCHIVE}" lutine
+          )
+
+          BIN_PATH="${RUNNER_TEMP}/lutine"
+          mv "${DL_DIR}/lutine" "${BIN_PATH}"
+          chmod +x "${BIN_PATH}"
+
+          echo "${RUNNER_TEMP}" >> "$GITHUB_PATH"
+          echo "bin=${BIN_PATH}" >> "$GITHUB_OUTPUT"
           echo "need_build=false" >> "$GITHUB_OUTPUT"
           echo "need_go=false" >> "$GITHUB_OUTPUT"
           exit 0
         fi
+
+        # 3. Untagged ref (e.g. @main, commit SHA, or local ./): build from the action repository.
         echo "need_build=true" >> "$GITHUB_OUTPUT"
         if command -v go >/dev/null 2>&1; then
           echo "need_go=false" >> "$GITHUB_OUTPUT"
@@ -152,6 +245,7 @@ runs:
         INPUT_PUSH_TOKEN: ${{ inputs.push-token }}
         INPUT_VIEW_URL: ${{ inputs.view-url }}
         PR_NUMBER: ${{ github.event.pull_request.number || github.event.issue.number || '' }}
+        PR_AUTHOR: ${{ github.event.pull_request.user.login || github.actor || '' }}
       run: |
         set -euo pipefail
         shopt -s nullglob globstar
@@ -176,6 +270,9 @@ runs:
         )
         if [[ -n "${PR_NUMBER}" ]]; then
           COMMON_ARGS+=( --pr "${PR_NUMBER}" )
+        fi
+        if [[ -n "${PR_AUTHOR}" ]]; then
+          COMMON_ARGS+=( --author "${PR_AUTHOR}" )
         fi
         if [[ -n "${INPUT_CONFIG}" ]]; then
           COMMON_ARGS+=( --config "${INPUT_CONFIG}" )
@@ -211,13 +308,13 @@ runs:
 
         VIEW_URL="${INPUT_VIEW_URL}"
         if [[ -n "${INPUT_PUSH_URL}" ]]; then
-          PUSH_ARGS=( --server "${INPUT_PUSH_URL}" )
+          PUSH_ARGS=( --server "${INPUT_PUSH_URL}" --bundle "${JSON_OUT}" --fail-on none )
           if [[ "${INPUT_PUSH_OIDC}" == "true" ]]; then
             PUSH_ARGS+=( --oidc )
           elif [[ -n "${INPUT_PUSH_TOKEN}" ]]; then
             PUSH_ARGS+=( --token "${INPUT_PUSH_TOKEN}" )
           fi
-          PUSH_OUT="$("${BIN}" push "${PUSH_ARGS[@]}" "${COMMON_ARGS[@]}" --fail-on none "${PLAN_FILES[@]}")"
+          PUSH_OUT="$("${BIN}" push "${PUSH_ARGS[@]}")"
           echo "${PUSH_OUT}"
           if [[ -z "${VIEW_URL}" ]] && command -v jq >/dev/null 2>&1; then
             PUSH_VIEW_URL="$(printf '%s' "${PUSH_OUT}" | jq -r '.view_url // empty' 2>/dev/null || true)"
