@@ -30,7 +30,7 @@ The core architectural split is a **Zero-Secret-Egress trust boundary**:
    └── 7. pkg/render   Budget-capped (<55 KB) Markdown PR comment OR offline single-file HTML preview
    │
    ├──▶ Compact PR Comment (works 100% standalone, no server required)
-   └──▶ HTTPS POST /api/v1/bundles (Phase 2 ELv2 Server: Hosted SaaS or Self-Hosted)
+   └──▶ HTTPS POST /api/v1/bundles (Optional Lutine Review Server: Hosted or Self-Hosted)
            ├── Unified multi-project PR diff viewer
            ├── GitHub/GitLab Check Run risk gate
            ├── Immutable plan_hash approval & compliance audit log
@@ -75,7 +75,7 @@ lutine render \
 ### Spacelift / Stategraph / HCP Terraform / Custom CI
 Any runner capable of invoking `tofu show -json` or `terraform show -json` in a post-plan hook can pipe directly to `lutine render` or `lutine push`.
 
-## Phase 2 Server Architecture (Planned)
+## Companion Review Server Architecture (In Development)
 
 - **Backend:** Single Go binary (`ELv2`), SQLite (zero-ops single-container self-host) or Postgres (multi-tenant SaaS / HA self-host).
 - **Auth:** GitHub OIDC token verification (zero static CI secrets for GitHub Actions) + scoped repo ingest tokens for Atlantis/other runners; GitHub/GitLab OAuth & SAML/OIDC SSO for browser users.

@@ -1,34 +1,34 @@
 # Lutine
 
-Runner-agnostic OpenTofu/Terraform **Plan Review & Risk Platform** (Phase 1 CLI).
+Runner-agnostic OpenTofu and Terraform **plan review & risk CLI** *(early beta, `v0.x`)*.
 
-Turns multi-megabyte Terraform/OpenTofu plans into scrubbed, semantically diffed, cross-project deduplicated PR reviews—working with **Atlantis, GitHub Actions, Spacelift, Stategraph, or HCP Terraform** with zero runner migration.
+Lutine turns multi-megabyte Terraform/OpenTofu plans into scrubbed, semantically diffed, cross-project deduplicated pull-request reviews — working alongside **Atlantis, GitHub Actions, Spacelift, Stategraph, or HCP Terraform** with zero runner migration.
 
 The name comes from the Lutine bell at Lloyd's of London, rung in the underwriting room when news arrived of an overdue ship.
 
-## What Phase 1 Does
+## What It Does
 
 1. **Local Secret Firewall (`pkg/scrub`)**:
    - Fail-closed recursive masking across the union of `before_sensitive` and `after_sensitive`.
-   - Computes whether a sensitive value rotated in memory *before* wiping it (no secret bytes or hashes leave the runner).
+   - Detects sensitive value rotation in memory *before* wiping values (no secret bytes or hashes leave the runner).
    - Secondary regex + entropy scanner for hardcoded credentials inside non-sensitive blobs (`jobspec`, `user_data`, KV).
-   - Optional `--paranoid` mode replacing all leaf values with `<type:len>` placeholders.
+   - Optional `--paranoid` mode replacing all remaining leaf values with type/length placeholders.
 2. **Semantic Embedded-Blob Differ (`pkg/semantic`)**:
-   - Auto-detects **JSON** (IAM, Grafana, Tailscale), **HCL** (Nomad jobspecs, with enclosing block path headers), and **YAML** (Helm, K8s, cloud-init).
-   - Canonicalizes key order/formatting before diffing—eliminating formatting-only noise.
+   - Auto-detects **JSON** (IAM, Grafana, Tailscale), **HCL** (Nomad jobspecs, with enclosing block path headers), and **YAML** (Helm, Kubernetes, cloud-init).
+   - Canonicalizes key order and formatting before diffing so formatting-only churn disappears.
 3. **Cross-Project / Multi-Region Deduplication (`pkg/dedup`)**:
    - Normalizes region/project tokens and collapses identical changes across N workspaces into one reviewable `DiffGroup`.
 4. **Deterministic Risk Classification (`pkg/risk`)**:
    - Flags stateful destroys/replaces, IAM/Vault/firewall boundary edits, in-place workload restarts, and simultaneous multi-region production rollouts.
-   - Emits a deterministic `plan_hash` inside `bundle.v1.json` for approval/compliance audit binding.
+   - Supports CI exit gating via `--fail-on <low|medium|high|critical>` and emits a deterministic `plan_hash` inside `bundle.v1.json`.
 5. **Renderers (`pkg/render`)**:
-   - Budget-capped (`<55 KB`) Markdown for guaranteed single-comment GitHub PRs (with `--atlantis-markers`).
+   - Budget-capped (`<55 KB`) Markdown for single-comment GitHub PRs (with `--atlantis-markers`).
    - Zero-dependency interactive single-file HTML preview (`--format html`).
 
 ## Quick Start
 
 ```bash
-go test ./...
+go test -race ./...
 
 # Render Markdown PR review across multiple regional plans
 go run ./cmd/lutine render --repo acme/infra --pr 42 testdata/prod-eu-west-1.json testdata/prod-us-east-1.json
@@ -39,7 +39,7 @@ go run ./cmd/lutine render --github-comment --repo acme/infra --pr 42 --fail-on 
 # Generate self-contained interactive HTML preview
 go run ./cmd/lutine render --format html --out preview.html --repo acme/infra --pr 42 testdata/prod-eu-west-1.json testdata/prod-us-east-1.json
 
-# Emit scrubbed bundle.v1.json (or push directly to a Phase 2 ELv2 review server)
+# Emit scrubbed bundle.v1.json (or push directly to a companion Lutine review server)
 go run ./cmd/lutine render --format json testdata/prod-eu-west-1.json testdata/prod-us-east-1.json
 go run ./cmd/lutine push --server https://review.example.com --oidc --repo acme/infra --pr 42 testdata/*.json
 ```
@@ -50,12 +50,15 @@ go run ./cmd/lutine push --server https://review.example.com --oidc --repo acme/
 - **GitHub Actions**: Use the composite [action.yml](action.yml) or see [examples/github-actions/terraform-plan-review.yml](examples/github-actions/terraform-plan-review.yml).
 - **Atlantis (Zero Fork)**: See [examples/atlantis/repos.yaml](examples/atlantis/repos.yaml) and [examples/atlantis/README.md](examples/atlantis/README.md).
 
-## Documentation
+## Documentation & Community
 
 - [Architecture](docs/architecture.md) — Zero-secret-egress pipeline, `bundle.v1.json` contract, and runner integrations.
 - [Security & Trust Model](docs/security-model.md) — Fail-closed sensitive masking, inline secret scanning, paranoid mode, and `plan_hash`.
+- [Security Policy](SECURITY.md) — How to report vulnerabilities privately.
+- [Contributing](CONTRIBUTING.md) — Local development, testing, and DCO sign-off.
 
-## Planned Licensing Split
+## License
 
-- **CLI / Scrubber / Diff Engine (`pkg/*`, `cmd/*`)**: Apache-2.0 (permissive OSS for trust & viral adoption inside CI/Atlantis).
-- **Review Server / Hosted SaaS & BYOC UI (Phase 2)**: ELv2 (free to self-host internally, no competing managed SaaS).
+This CLI (`lutine-dev/lutine`) is licensed under the [Apache License 2.0](LICENSE).
+
+The companion review server (`lutine-dev/server`, in development) is distributed separately under Elastic License 2.0 (source-available, free to self-host internally).
