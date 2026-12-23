@@ -10,10 +10,10 @@ Add a single `COPY --from` line to your custom Atlantis `Dockerfile`:
 FROM ghcr.io/runatlantis/atlantis:v0.31.0@sha256:f9e0b6ff14b1313b169e4ca128a578fc719745f61114e468afab0d4cbcda575e
 
 # Copy the static lutine binary into PATH
-COPY --from=ghcr.io/lutine-dev/lutine:0.1.0 /lutine /usr/local/bin/lutine
+COPY --from=ghcr.io/lutine-dev/lutine:0.1.1@sha256:9fc92078e608c498085cddcf70e3aea46477d5be12186d752d59994e65500c54 /lutine /usr/local/bin/lutine
 ```
 
-Pin `lutine` by digest too (`:0.1.0@sha256:...`), since this image sees raw plan JSON. `docker buildx imagetools inspect ghcr.io/lutine-dev/lutine:0.1.0` prints it.
+Keep `lutine` pinned by digest, since this image sees raw plan JSON. For another version, `docker buildx imagetools inspect ghcr.io/lutine-dev/lutine:<version>` prints the digest.
 
 Alternatively, install a release binary from GitHub Releases into `/usr/local/bin/lutine`.
 

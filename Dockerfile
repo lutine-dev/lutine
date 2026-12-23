@@ -12,8 +12,9 @@ RUN go mod download
 
 COPY . .
 
+# Releases pass the tag name; drop its "v" so the image and the archives print the same version.
 RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} \
-    go build -trimpath -ldflags="-s -w -X main.version=${VERSION}" \
+    go build -trimpath -ldflags="-s -w -X main.version=${VERSION#v}" \
     -o /out/lutine ./cmd/lutine
 
 FROM gcr.io/distroless/static-debian12:nonroot@sha256:afa5c872c891853ca7fcf1f12c3edb23f7eeef36189728842dd51042ff57f7ab
