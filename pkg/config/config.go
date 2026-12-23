@@ -1,0 +1,134 @@
+package config
+
+import (
+	"errors"
+	"fmt"
+	"os"
+	"regexp"
+	"strings"
+
+	"gopkg.in/yaml.v3"
+)
+
+// DefaultConfigFile is the default config filename auto-discovered in the working directory.
+const DefaultConfigFile = ".lutine.yaml"
+
+// Config controls custom environment/region matching, risk rules, and CLI defaults.
+type Config struct {
+	Environments []EnvironmentRule `yaml:"environments"`
+	Regions      RegionConfig      `yaml:"regions"`
+	Risk         RiskConfig        `yaml:"risk"`
+	Defaults     DefaultsConfig    `yaml:"defaults"`
+}
+
+// EnvironmentRule maps project/workspace name substrings or regexes to an environment name.
+type EnvironmentRule struct {
+	Name  string   `yaml:"name"`
+	Match []string `yaml:"match"`
+}
+
+// RegionConfig customizes region detection and explicit per-project metadata overrides.
+type RegionConfig struct {
+	Patterns  []string                   `yaml:"patterns"`
+	Overrides map[string]ProjectOverride `yaml:"overrides"`
+}
+
+// ProjectOverride assigns explicit region and/or environment metadata to a named project.
+type ProjectOverride struct {
+	Region      string `yaml:"region"`
+	Environment string `yaml:"environment"`
+}
+
+// RiskConfig extends built-in risk classifications and supports per-resource overrides.
+type RiskConfig struct {
+	StatefulResources []string       `yaml:"stateful_resources"`
+	SecurityResources []string       `yaml:"security_resources"`
+	WorkloadResources []string       `yaml:"workload_resources"`
+	Overrides         []RiskOverride `yaml:"overrides"`
+}
+
+// RiskOverride overrides the evaluated risk level for matching resource types and actions.
+type RiskOverride struct {
+	ResourceType string   `yaml:"resource_type"`
+	Actions      []string `yaml:"actions"` // empty matches all actions
+	Risk         string   `yaml:"risk"`    // low, medium, high, critical
+	Reason       string   `yaml:"reason"`
+}
+
+// DefaultsConfig supplies optional CLI default values.
+type DefaultsConfig struct {
+	FailOn   string `yaml:"fail_on"`
+	MaxBytes int    `yaml:"max_bytes"`
+}
+
+// LoadFile reads and validates a YAML config file.
+func LoadFile(path string) (*Config, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("read config %s: %w", path, err)
+	}
+	return Parse(raw)
+}
+
+// LoadOptional loads path if explicitly provided, or auto-discovers DefaultConfigFile
+// if present in the current directory. Returns (nil, nil) if no config file exists.
+func LoadOptional(path string) (*Config, error) {
+	if path != "" {
+		return LoadFile(path)
+	}
+	if _, err := os.Stat(DefaultConfigFile); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("stat %s: %w", DefaultConfigFile, err)
+	}
+	return LoadFile(DefaultConfigFile)
+}
+
+// Parse unmarshals and validates YAML configuration bytes.
+func Parse(raw []byte) (*Config, error) {
+	var cfg Config
+	if err := yaml.Unmarshal(raw, &cfg); err != nil {
+		return nil, fmt.Errorf("parse config YAML: %w", err)
+	}
+	if err := cfg.Validate(); err != nil {
+		return nil, err
+	}
+	return &cfg, nil
+}
+
+// Validate checks regex patterns and risk level strings in the config.
+func (c *Config) Validate() error {
+	if c == nil {
+		return nil
+	}
+	for _, pat := range c.Regions.Patterns {
+		if _, err := regexp.Compile(pat); err != nil {
+			return fmt.Errorf("invalid region pattern %q: %w", pat, err)
+		}
+	}
+	for i, ov := range c.Risk.Overrides {
+		if strings.TrimSpace(ov.ResourceType) == "" {
+			return fmt.Errorf("risk.overrides[%d]: resource_type is required", i)
+		}
+		if !isValidRiskLevel(strings.ToLower(ov.Risk)) {
+			return fmt.Errorf("risk.overrides[%d]: invalid risk level %q (use low, medium, high, or critical)", i, ov.Risk)
+		}
+	}
+	if c.Defaults.FailOn != "" && !isValidRiskLevel(strings.ToLower(c.Defaults.FailOn)) {
+		return fmt.Errorf("defaults.fail_on: invalid risk level %q (use low, medium, high, or critical)", c.Defaults.FailOn)
+	}
+	if c.Defaults.MaxBytes < 0 {
+		return fmt.Errorf("defaults.max_bytes must be >= 0")
+	}
+	return nil
+}
+
+func isValidRiskLevel(level string) bool {
+	switch level {
+	case "low", "medium", "high", "critical":
+		return true
+	default:
+		return false
+	}
+}

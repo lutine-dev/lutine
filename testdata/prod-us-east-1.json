@@ -1,0 +1,38 @@
+{
+  "format_version": "1.2",
+  "terraform_version": "1.9.0",
+  "resource_changes": [
+    {
+      "address": "nomad_job.api_gateway",
+      "type": "nomad_job",
+      "name": "api_gateway",
+      "change": {
+        "actions": ["update"],
+        "before": {
+          "jobspec": "job \"api-gateway\" {\n  datacenters = [\"us-east-1\"]\n  type        = \"service\"\n\n  group \"gateway\" {\n    count = 4\n\n    network {\n      port \"http\" {\n        to = 8080\n      }\n    }\n\n    task \"server\" {\n      driver = \"docker\"\n      config {\n        image = \"ghcr.io/acme/api-gateway:v2.4.0\"\n        ports = [\"http\"]\n      }\n      env {\n        REGION = \"us-east-1\"\n        FALLBACK_KEY = \"AKIAIOSFODNN7EXAMPLE\"\n      }\n      resources {\n        cpu    = 1500\n        memory = 2048\n      }\n    }\n  }\n}\n"
+        },
+        "after": {
+          "jobspec": "job \"api-gateway\" {\n  datacenters = [\"us-east-1\"]\n  type        = \"service\"\n\n  group \"gateway\" {\n    count = 4\n\n    network {\n      port \"http\" {\n        to = 8080\n      }\n    }\n\n    task \"server\" {\n      driver = \"docker\"\n      config {\n        image = \"ghcr.io/acme/api-gateway:v2.5.0\"\n        ports = [\"http\"]\n      }\n      env {\n        REGION = \"us-east-1\"\n        FALLBACK_KEY = \"AKIAIOSFODNN7EXAMPLE\"\n      }\n      resources {\n        cpu    = 1500\n        memory = 2048\n      }\n    }\n  }\n}\n"
+        },
+        "before_sensitive": {},
+        "after_sensitive": {}
+      }
+    },
+    {
+      "address": "grafana_dashboard.overview",
+      "type": "grafana_dashboard",
+      "name": "overview",
+      "change": {
+        "actions": ["update"],
+        "before": {
+          "config_json": "{\"title\":\"Overview\",\"panels\":[{\"id\":1,\"type\":\"stat\"}]}"
+        },
+        "after": {
+          "config_json": "{\"panels\":[{\"type\":\"stat\",\"id\":1}],\"title\":\"Overview\"}"
+        },
+        "before_sensitive": {},
+        "after_sensitive": {}
+      }
+    }
+  ]
+}

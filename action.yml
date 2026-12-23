@@ -1,0 +1,256 @@
+name: "Lutine Plan Review"
+description: "Scrub, semantically diff, deduplicate across projects/regions, risk-score, and post a single sticky PR review for OpenTofu/Terraform plans."
+author: "lutine-dev"
+
+branding:
+  icon: "shield"
+  color: "blue"
+
+inputs:
+  plans:
+    description: "Glob pattern(s) or space-separated paths to OpenTofu/Terraform JSON plan files (e.g. 'plans/*.json')."
+    required: true
+  config:
+    description: "Optional path to a .lutine.yaml configuration file."
+    required: false
+    default: ""
+  fail-on:
+    description: "Fail the workflow (exit code 2) if max risk >= threshold (low, medium, high, critical)."
+    required: false
+    default: ""
+  paranoid:
+    description: "Replace all scalar leaf values with type/length placeholders before diffing."
+    required: false
+    default: "false"
+  format:
+    description: "Primary output format written to stdout/summary (markdown, json, html)."
+    required: false
+    default: "markdown"
+  github-comment:
+    description: "Post or update a sticky pull request comment with the Markdown review."
+    required: false
+    default: "true"
+  github-token:
+    description: "GitHub token used to upsert the sticky PR comment (needs pull-requests: write)."
+    required: false
+    default: ${{ github.token }}
+  comment-key:
+    description: "Unique sticky comment marker key so multiple matrix/environment reviews do not overwrite each other."
+    required: false
+    default: "default"
+  html-out:
+    description: "Output path for the self-contained interactive HTML review file (set empty to skip)."
+    required: false
+    default: "plan-review.html"
+  json-out:
+    description: "Output path for the scrubbed bundle.v1.json artifact."
+    required: false
+    default: "bundle.v1.json"
+  push-url:
+    description: "Optional Lutine review server base URL to push the scrubbed bundle.v1.json."
+    required: false
+    default: ""
+  push-oidc:
+    description: "Authenticate bundle push using GitHub Actions OIDC (requires permissions: id-token: write)."
+    required: false
+    default: "false"
+  push-token:
+    description: "Static bearer token for pushing bundles when not using OIDC."
+    required: false
+    default: ""
+  view-url:
+    description: "Optional URL linking PR reviewers to a full interactive diff UI."
+    required: false
+    default: ""
+  version:
+    description: "Optional binary version override. When empty, uses a preinstalled lutine binary or builds from the action repository."
+    required: false
+    default: ""
+
+outputs:
+  max-risk:
+    description: "Highest evaluated risk level across all plans (low, medium, high, critical)."
+    value: ${{ steps.review.outputs.max-risk }}
+  plan-hash:
+    description: "Deterministic SHA-256 plan_hash of the canonical scrubbed diff bundle."
+    value: ${{ steps.review.outputs.plan-hash }}
+  html-file:
+    description: "Path to the generated interactive HTML review file."
+    value: ${{ steps.review.outputs.html-file }}
+  json-file:
+    description: "Path to the generated scrubbed bundle.v1.json file."
+    value: ${{ steps.review.outputs.json-file }}
+
+runs:
+  using: "composite"
+  steps:
+    - name: Detect lutine binary and Go toolchain
+      id: detect
+      shell: bash
+      env:
+        INPUT_VERSION: ${{ inputs.version }}
+      run: |
+        set -euo pipefail
+        if [[ -z "${INPUT_VERSION}" ]] && command -v lutine >/dev/null 2>&1; then
+          echo "bin=$(command -v lutine)" >> "$GITHUB_OUTPUT"
+          echo "need_build=false" >> "$GITHUB_OUTPUT"
+          echo "need_go=false" >> "$GITHUB_OUTPUT"
+          exit 0
+        fi
+        echo "need_build=true" >> "$GITHUB_OUTPUT"
+        if command -v go >/dev/null 2>&1; then
+          echo "need_go=false" >> "$GITHUB_OUTPUT"
+        else
+          echo "need_go=true" >> "$GITHUB_OUTPUT"
+        fi
+
+    - name: Setup Go 1.25
+      if: steps.detect.outputs.need_go == 'true'
+      uses: actions/setup-go@v5
+      with:
+        go-version: "1.25"
+
+    - name: Build lutine from action repository
+      if: steps.detect.outputs.need_build == 'true'
+      id: build
+      shell: bash
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+        INPUT_VERSION: ${{ inputs.version }}
+      run: |
+        set -euo pipefail
+        BIN_PATH="${RUNNER_TEMP}/lutine"
+        LDFLAGS="-s -w"
+        if [[ -n "${INPUT_VERSION}" ]]; then
+          LDFLAGS="${LDFLAGS} -X main.version=${INPUT_VERSION}"
+        fi
+        (
+          cd "${ACTION_PATH}"
+          go build -trimpath -ldflags="${LDFLAGS}" -o "${BIN_PATH}" ./cmd/lutine
+        )
+        chmod +x "${BIN_PATH}"
+        echo "${RUNNER_TEMP}" >> "$GITHUB_PATH"
+        echo "bin=${BIN_PATH}" >> "$GITHUB_OUTPUT"
+
+    - name: Run Lutine review
+      id: review
+      shell: bash
+      env:
+        BIN: ${{ steps.detect.outputs.bin || steps.build.outputs.bin }}
+        INPUT_PLANS: ${{ inputs.plans }}
+        INPUT_CONFIG: ${{ inputs.config }}
+        INPUT_FAIL_ON: ${{ inputs.fail-on }}
+        INPUT_PARANOID: ${{ inputs.paranoid }}
+        INPUT_FORMAT: ${{ inputs.format }}
+        INPUT_GITHUB_COMMENT: ${{ inputs.github-comment }}
+        INPUT_GITHUB_TOKEN: ${{ inputs.github-token }}
+        INPUT_COMMENT_KEY: ${{ inputs.comment-key }}
+        INPUT_HTML_OUT: ${{ inputs.html-out }}
+        INPUT_JSON_OUT: ${{ inputs.json-out }}
+        INPUT_PUSH_URL: ${{ inputs.push-url }}
+        INPUT_PUSH_OIDC: ${{ inputs.push-oidc }}
+        INPUT_PUSH_TOKEN: ${{ inputs.push-token }}
+        INPUT_VIEW_URL: ${{ inputs.view-url }}
+        PR_NUMBER: ${{ github.event.pull_request.number || github.event.issue.number || '' }}
+      run: |
+        set -euo pipefail
+        shopt -s nullglob globstar
+
+        # Expand space-separated paths and globs into PLAN_FILES array.
+        PLAN_FILES=()
+        read -r -a PATTERNS <<< "${INPUT_PLANS}"
+        for pat in "${PATTERNS[@]}"; do
+          # shellcheck disable=SC2206
+          matches=( $pat )
+          if [[ ${#matches[@]} -eq 0 ]]; then
+            echo "::error::Plan pattern '${pat}' matched no files."
+            exit 1
+          fi
+          PLAN_FILES+=( "${matches[@]}" )
+        done
+
+        COMMON_ARGS=(
+          --repo "${GITHUB_REPOSITORY}"
+          --commit "${GITHUB_SHA}"
+          --runner "github-actions"
+        )
+        if [[ -n "${PR_NUMBER}" ]]; then
+          COMMON_ARGS+=( --pr "${PR_NUMBER}" )
+        fi
+        if [[ -n "${INPUT_CONFIG}" ]]; then
+          COMMON_ARGS+=( --config "${INPUT_CONFIG}" )
+        fi
+        if [[ "${INPUT_PARANOID}" == "true" ]]; then
+          COMMON_ARGS+=( --paranoid )
+        fi
+
+        JSON_OUT="${INPUT_JSON_OUT:-bundle.v1.json}"
+        mkdir -p "$(dirname "${JSON_OUT}")"
+        "${BIN}" render "${COMMON_ARGS[@]}" --format json --out "${JSON_OUT}" "${PLAN_FILES[@]}"
+
+        if command -v jq >/dev/null 2>&1; then
+          MAX_RISK="$(jq -r '.summary.max_risk // "low"' "${JSON_OUT}")"
+          PLAN_HASH="$(jq -r '.plan_hash // ""' "${JSON_OUT}")"
+        else
+          MAX_RISK="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d.get("summary",{}).get("max_risk","low"))' "${JSON_OUT}")"
+          PLAN_HASH="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d.get("plan_hash",""))' "${JSON_OUT}")"
+        fi
+
+        echo "max-risk=${MAX_RISK}" >> "$GITHUB_OUTPUT"
+        echo "plan-hash=${PLAN_HASH}" >> "$GITHUB_OUTPUT"
+        echo "json-file=${JSON_OUT}" >> "$GITHUB_OUTPUT"
+
+        HTML_OUT="${INPUT_HTML_OUT}"
+        if [[ -n "${HTML_OUT}" ]]; then
+          mkdir -p "$(dirname "${HTML_OUT}")"
+          "${BIN}" render "${COMMON_ARGS[@]}" --format html --out "${HTML_OUT}" "${PLAN_FILES[@]}"
+          echo "html-file=${HTML_OUT}" >> "$GITHUB_OUTPUT"
+        else
+          echo "html-file=" >> "$GITHUB_OUTPUT"
+        fi
+
+        VIEW_URL="${INPUT_VIEW_URL}"
+        if [[ -n "${INPUT_PUSH_URL}" ]]; then
+          PUSH_ARGS=( --server "${INPUT_PUSH_URL}" )
+          if [[ "${INPUT_PUSH_OIDC}" == "true" ]]; then
+            PUSH_ARGS+=( --oidc )
+          elif [[ -n "${INPUT_PUSH_TOKEN}" ]]; then
+            PUSH_ARGS+=( --token "${INPUT_PUSH_TOKEN}" )
+          fi
+          PUSH_OUT="$("${BIN}" push "${PUSH_ARGS[@]}" "${COMMON_ARGS[@]}" "${PLAN_FILES[@]}")"
+          echo "${PUSH_OUT}"
+          if [[ -z "${VIEW_URL}" ]] && command -v jq >/dev/null 2>&1; then
+            PUSH_VIEW_URL="$(printf '%s' "${PUSH_OUT}" | jq -r '.view_url // empty' 2>/dev/null || true)"
+            if [[ -n "${PUSH_VIEW_URL}" ]]; then
+              VIEW_URL="${PUSH_VIEW_URL}"
+            fi
+          fi
+        fi
+
+        FINAL_ARGS=( "${COMMON_ARGS[@]}" --format "${INPUT_FORMAT}" )
+        if [[ -n "${VIEW_URL}" ]]; then
+          FINAL_ARGS+=( --view-url "${VIEW_URL}" )
+        fi
+        if [[ "${INPUT_GITHUB_COMMENT}" == "true" && -n "${PR_NUMBER}" && -n "${INPUT_GITHUB_TOKEN}" ]]; then
+          FINAL_ARGS+=(
+            --github-comment
+            --github-token "${INPUT_GITHUB_TOKEN}"
+            --comment-key "${INPUT_COMMENT_KEY}"
+          )
+        fi
+        if [[ -n "${INPUT_FAIL_ON}" ]]; then
+          FINAL_ARGS+=( --fail-on "${INPUT_FAIL_ON}" )
+        fi
+
+        MD_TMP="${RUNNER_TEMP}/lutine-summary.out"
+        set +e
+        "${BIN}" render "${FINAL_ARGS[@]}" "${PLAN_FILES[@]}" > "${MD_TMP}"
+        EXIT_CODE=$?
+        set -e
+
+        cat "${MD_TMP}"
+        if [[ "${INPUT_FORMAT}" == "markdown" || "${INPUT_FORMAT}" == "md" ]]; then
+          cat "${MD_TMP}" >> "$GITHUB_STEP_SUMMARY"
+        fi
+
+        exit "${EXIT_CODE}"

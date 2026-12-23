@@ -1,0 +1,556 @@
+package dedup
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"regexp"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/lutine-dev/lutine/pkg/bundle"
+	"github.com/lutine-dev/lutine/pkg/config"
+	"github.com/lutine-dev/lutine/pkg/plan"
+	"github.com/lutine-dev/lutine/pkg/risk"
+	"github.com/lutine-dev/lutine/pkg/scrub"
+	"github.com/lutine-dev/lutine/pkg/semantic"
+)
+
+// ProjectInput represents one scrubbed Terraform/OpenTofu plan for a project/workspace.
+type ProjectInput struct {
+	Name        string
+	Region      string
+	Environment string
+	Scrubbed    *scrub.ScrubbedPlan
+	RawBytes    int
+}
+
+var (
+	regionRe = regexp.MustCompile(`(?i)\b(us-(?:east|west|central)-\d+|eu-(?:west|central|north|south)-\d+|ap-(?:south|southeast|northeast|east)-\d+|ams\d+|fra\d+|ewr\d+|iad\d+|sjc\d+|sin\d+|tyo\d+|eu|us|ap)\b`)
+)
+
+type groupEntry struct {
+	group      *bundle.DiffGroup
+	repProject string
+	repRegion  string
+}
+
+// Build merges 1..N scrubbed project plans into a single deduplicated, risk-scored Bundle.
+func Build(inputs []ProjectInput, ctx bundle.Context) *bundle.Bundle {
+	return BuildWithConfig(inputs, ctx, nil)
+}
+
+// BuildWithConfig merges 1..N scrubbed project plans into a single deduplicated, risk-scored Bundle,
+// applying optional custom region/environment matching and risk rules from cfg.
+func BuildWithConfig(inputs []ProjectInput, ctx bundle.Context, cfg *config.Config) *bundle.Bundle {
+	b := &bundle.Bundle{
+		SchemaVersion: bundle.SchemaVersion,
+		GeneratedAt:   time.Now().UTC(),
+		Context:       ctx,
+		Summary: bundle.Summary{
+			ProjectsTotal: len(inputs),
+			MaxRisk:       risk.Low,
+		},
+		Projects: make([]bundle.ProjectSummary, 0, len(inputs)),
+	}
+
+	var customRegionRes []*regexp.Regexp
+	if cfg != nil {
+		for _, pat := range cfg.Regions.Patterns {
+			if re, err := regexp.Compile(pat); err == nil {
+				customRegionRes = append(customRegionRes, re)
+			}
+		}
+	}
+
+	groupMap := make(map[string]*groupEntry)
+	driftGroupMap := make(map[string]*groupEntry)
+
+	for _, in := range inputs {
+		reg := in.Region
+		env := in.Environment
+		if cfg != nil {
+			if ov, ok := cfg.Regions.Overrides[in.Name]; ok {
+				if reg == "" && ov.Region != "" {
+					reg = ov.Region
+				}
+				if env == "" && ov.Environment != "" {
+					env = ov.Environment
+				}
+			}
+		}
+		if reg == "" {
+			reg = inferRegionWithConfig(in.Name, customRegionRes)
+		}
+		if env == "" {
+			env = inferEnvironmentWithConfig(in.Name, cfg)
+		}
+
+		ps := bundle.ProjectSummary{
+			Name:             in.Name,
+			Region:           reg,
+			Environment:      env,
+			TerraformVersion: in.Scrubbed.Plan.TerraformVersion,
+			RawBytes:         in.RawBytes,
+		}
+		b.Summary.RawBytes += in.RawBytes
+		b.Summary.SensitiveChanges += in.Scrubbed.Report.SensitiveChanges
+		b.Summary.SecondaryRedactions += in.Scrubbed.Report.SecondaryRedactions
+
+		b.ScrubReport.SensitiveFieldsMasked += in.Scrubbed.Report.SensitiveFieldsMasked
+		b.ScrubReport.SensitiveChanges += in.Scrubbed.Report.SensitiveChanges
+		b.ScrubReport.SecondaryRedactions += in.Scrubbed.Report.SecondaryRedactions
+		b.ScrubReport.FailClosedRedactions += in.Scrubbed.Report.FailClosedRedactions
+		b.ScrubReport.Findings = append(b.ScrubReport.Findings, in.Scrubbed.Report.Findings...)
+
+		projectMutated := false
+		for _, rc := range in.Scrubbed.Plan.ResourceChanges {
+			act := plan.ActionKind(rc.Change.Actions)
+			if !plan.IsMutating(act) {
+				continue
+			}
+			projectMutated = true
+
+			switch act {
+			case "create":
+				ps.Add++
+				b.Summary.Add++
+			case "update":
+				ps.Change++
+				b.Summary.Change++
+			case "delete", "forget":
+				ps.Destroy++
+				b.Summary.Destroy++
+			case "replace":
+				ps.Replace++
+				b.Summary.Replace++
+			}
+
+			rLevel := addResourceToGroupMap(groupMap, rc, act, in.Name, reg, env, cfg)
+			b.Summary.MaxRisk = risk.Max(b.Summary.MaxRisk, rLevel)
+		}
+
+		// Process root module output changes in deterministic key order.
+		if len(in.Scrubbed.Plan.OutputChanges) > 0 {
+			outKeys := make([]string, 0, len(in.Scrubbed.Plan.OutputChanges))
+			for k := range in.Scrubbed.Plan.OutputChanges {
+				outKeys = append(outKeys, k)
+			}
+			sort.Strings(outKeys)
+			for _, k := range outKeys {
+				ch := in.Scrubbed.Plan.OutputChanges[k]
+				act := plan.ActionKind(ch.Actions)
+				if !plan.IsMutating(act) {
+					continue
+				}
+				d := buildOutputDiff(k, act, ch)
+				sens := d.Sensitive || hasSensitiveFlag(ch.BeforeSensitive) || hasSensitiveFlag(ch.AfterSensitive)
+				if sens {
+					d.Sensitive = true
+				}
+				b.OutputChanges = append(b.OutputChanges, bundle.OutputChange{
+					Project:   in.Name,
+					Region:    reg,
+					Name:      k,
+					Action:    act,
+					Sensitive: sens,
+					Diff:      d,
+				})
+				ps.OutputsChanged++
+				b.Summary.OutputsChanged++
+				projectMutated = true
+			}
+		}
+
+		// Process detected resource drift separately from planned mutations.
+		for _, rc := range in.Scrubbed.Plan.ResourceDrift {
+			act := plan.ActionKind(rc.Change.Actions)
+			if !plan.IsMutating(act) {
+				continue
+			}
+			ps.Drift++
+			b.Summary.Drift++
+			addResourceToGroupMap(driftGroupMap, rc, act, in.Name, reg, env, cfg)
+		}
+
+		if projectMutated {
+			b.Summary.ProjectsChanged++
+		}
+		b.Projects = append(b.Projects, ps)
+	}
+
+	b.DiffGroups = finalizeGroups(groupMap)
+	if len(driftGroupMap) > 0 {
+		b.DriftGroups = finalizeGroups(driftGroupMap)
+	}
+
+	if len(b.OutputChanges) > 1 {
+		sort.Slice(b.OutputChanges, func(i, j int) bool {
+			if b.OutputChanges[i].Project != b.OutputChanges[j].Project {
+				return b.OutputChanges[i].Project < b.OutputChanges[j].Project
+			}
+			return b.OutputChanges[i].Name < b.OutputChanges[j].Name
+		})
+	}
+
+	sort.Slice(b.Projects, func(i, j int) bool {
+		return b.Projects[i].Name < b.Projects[j].Name
+	})
+
+	b.RiskFindings = risk.EvaluatePRWithConfig(b.DiffGroups, cfg)
+	for _, rf := range b.RiskFindings {
+		b.Summary.MaxRisk = risk.Max(b.Summary.MaxRisk, rf.Severity)
+	}
+
+	b.PlanHash = bundle.ComputePlanHash(b)
+	if compactRaw, err := json.Marshal(b); err == nil {
+		b.Summary.CompactBytes = len(compactRaw)
+	}
+	return b
+}
+
+func addResourceToGroupMap(
+	groupMap map[string]*groupEntry,
+	rc plan.ResourceChange,
+	act, project, reg, env string,
+	cfg *config.Config,
+) string {
+	attrDiffs := semantic.DiffChange(rc.Change)
+	rLevel, rReasons := risk.EvaluateResourceWithConfig(rc.Type, act, attrDiffs, cfg)
+	replacePaths := plan.FormatReplacePaths(rc.Change.ReplacePaths)
+
+	fp := fingerprintChange(rc.Type, act, attrDiffs, project, reg)
+	member := bundle.Member{
+		Project:      project,
+		Region:       reg,
+		Environment:  env,
+		Address:      rc.Address,
+		ActionReason: rc.ActionReason,
+	}
+
+	if entry, ok := groupMap[fp]; ok {
+		entry.group.Members = append(entry.group.Members, member)
+		if risk.Rank(rLevel) > risk.Rank(entry.group.Risk) {
+			entry.group.Risk = rLevel
+			entry.group.RiskReasons = rReasons
+		}
+		if len(replacePaths) > 0 {
+			entry.group.ReplacePaths = mergeUniqueSorted(entry.group.ReplacePaths, replacePaths)
+		}
+	} else {
+		allFmt := len(attrDiffs) > 0
+		for _, d := range attrDiffs {
+			if !d.FormattingOnly {
+				allFmt = false
+				break
+			}
+		}
+		groupMap[fp] = &groupEntry{
+			group: &bundle.DiffGroup{
+				Fingerprint:    fp,
+				ResourceType:   rc.Type,
+				Action:         act,
+				Risk:           rLevel,
+				RiskReasons:    rReasons,
+				FormattingOnly: allFmt,
+				ReplacePaths:   replacePaths,
+				AttrDiffs:      attrDiffs,
+				Members:        []bundle.Member{member},
+			},
+			repProject: project,
+			repRegion:  reg,
+		}
+	}
+	return rLevel
+}
+
+func finalizeGroups(groupMap map[string]*groupEntry) []bundle.DiffGroup {
+	groups := make([]bundle.DiffGroup, 0, len(groupMap))
+	for _, entry := range groupMap {
+		g := entry.group
+		sort.Slice(g.Members, func(i, j int) bool {
+			if g.Members[i].Project != g.Members[j].Project {
+				return g.Members[i].Project < g.Members[j].Project
+			}
+			return g.Members[i].Address < g.Members[j].Address
+		})
+
+		distinctRegions := make(map[string]struct{})
+		distinctProjects := make(map[string]struct{})
+		for _, m := range g.Members {
+			if m.Region != "" {
+				distinctRegions[m.Region] = struct{}{}
+			}
+			if m.Project != "" {
+				distinctProjects[m.Project] = struct{}{}
+			}
+		}
+
+		normRegion := ""
+		if len(distinctRegions) > 1 {
+			normRegion = entry.repRegion
+		}
+		normProject := ""
+		if len(distinctProjects) > 1 {
+			normProject = entry.repProject
+		}
+		if normRegion != "" || normProject != "" {
+			for i := range g.AttrDiffs {
+				d := &g.AttrDiffs[i]
+				nb := normalizeTokens(d.Before, normProject, normRegion)
+				na := normalizeTokens(d.After, normProject, normRegion)
+				nu := normalizeTokens(d.UnifiedDiff, normProject, normRegion)
+				if nb != d.Before || na != d.After || nu != d.UnifiedDiff {
+					d.Before = nb
+					d.After = na
+					d.UnifiedDiff = nu
+					g.Parameterized = true
+				}
+			}
+		}
+
+		groups = append(groups, *g)
+	}
+
+	sort.Slice(groups, func(i, j int) bool {
+		gi, gj := groups[i], groups[j]
+		if ri, rj := risk.Rank(gi.Risk), risk.Rank(gj.Risk); ri != rj {
+			return ri > rj
+		}
+		if ai, aj := actionPriority(gi.Action), actionPriority(gj.Action); ai != aj {
+			return ai > aj
+		}
+		if len(gi.Members) != len(gj.Members) {
+			return len(gi.Members) > len(gj.Members)
+		}
+		return gi.Fingerprint < gj.Fingerprint
+	})
+	return groups
+}
+
+func buildOutputDiff(name, act string, ch plan.Change) semantic.AttrDiff {
+	diffs := semantic.DiffChange(ch)
+	if len(diffs) == 1 {
+		d := diffs[0]
+		if d.Path == "" {
+			d.Path = name
+		}
+		return d
+	}
+	if len(diffs) > 1 {
+		d := semantic.DiffBlob(formatOutputBlob(ch.Before, nil), formatOutputBlob(ch.After, ch.AfterUnknown))
+		d.Path = name
+		d.Action = mapOutputAction(act)
+		for _, sub := range diffs {
+			if sub.Sensitive {
+				d.Sensitive = true
+				break
+			}
+		}
+		return d
+	}
+	d := semantic.AttrDiff{
+		Path:   name,
+		Action: mapOutputAction(act),
+		Format: "scalar",
+	}
+	if ch.Before != nil {
+		d.Before = formatOutputScalar(ch.Before)
+	}
+	if isTrueBool(ch.AfterUnknown) {
+		d.After = "(known after apply)"
+	} else if ch.After != nil {
+		d.After = formatOutputScalar(ch.After)
+	}
+	return d
+}
+
+func mapOutputAction(act string) string {
+	switch act {
+	case "create":
+		return "add"
+	case "delete", "forget":
+		return "remove"
+	case "update", "replace":
+		return "update"
+	default:
+		return act
+	}
+}
+
+func formatOutputBlob(v, unknown any) string {
+	if isTrueBool(unknown) {
+		return "(known after apply)"
+	}
+	if v == nil {
+		return ""
+	}
+	if s, ok := v.(string); ok {
+		return s
+	}
+	raw, err := json.MarshalIndent(v, "", "  ")
+	if err != nil {
+		return ""
+	}
+	return string(raw)
+}
+
+func formatOutputScalar(v any) string {
+	if s, ok := v.(string); ok {
+		return s
+	}
+	raw, err := json.Marshal(v)
+	if err != nil {
+		return ""
+	}
+	return string(raw)
+}
+
+func isTrueBool(v any) bool {
+	b, ok := v.(bool)
+	return ok && b
+}
+
+func hasSensitiveFlag(v any) bool {
+	switch x := v.(type) {
+	case bool:
+		return x
+	case map[string]any:
+		for _, cv := range x {
+			if hasSensitiveFlag(cv) {
+				return true
+			}
+		}
+	case []any:
+		for _, cv := range x {
+			if hasSensitiveFlag(cv) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func mergeUniqueSorted(existing, add []string) []string {
+	if len(add) == 0 {
+		return existing
+	}
+	seen := make(map[string]struct{}, len(existing)+len(add))
+	out := make([]string, 0, len(existing)+len(add))
+	for _, v := range existing {
+		if _, ok := seen[v]; !ok {
+			seen[v] = struct{}{}
+			out = append(out, v)
+		}
+	}
+	for _, v := range add {
+		if _, ok := seen[v]; !ok {
+			seen[v] = struct{}{}
+			out = append(out, v)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+func fingerprintChange(resourceType, action string, diffs []semantic.AttrDiff, project, region string) string {
+	type normAttr struct {
+		Path   string
+		Action string
+		Format string
+		Before string
+		After  string
+		Diff   string
+	}
+	norm := make([]normAttr, 0, len(diffs))
+	for _, d := range diffs {
+		norm = append(norm, normAttr{
+			Path:   d.Path,
+			Action: d.Action,
+			Format: d.Format,
+			Before: normalizeTokens(d.Before, project, region),
+			After:  normalizeTokens(d.After, project, region),
+			Diff:   normalizeTokens(d.UnifiedDiff, project, region),
+		})
+	}
+	raw, _ := json.Marshal(struct {
+		T string
+		A string
+		D []normAttr
+	}{T: resourceType, A: action, D: norm})
+	sum := sha256.Sum256(raw)
+	return hex.EncodeToString(sum[:12])
+}
+
+func normalizeTokens(s, project, region string) string {
+	if s == "" {
+		return ""
+	}
+	out := s
+	if region != "" {
+		out = strings.ReplaceAll(out, region, "<REGION>")
+	}
+	if project != "" {
+		out = strings.ReplaceAll(out, project, "<PROJECT>")
+	}
+	return out
+}
+
+func actionPriority(act string) int {
+	switch act {
+	case "delete", "forget":
+		return 4
+	case "replace":
+		return 3
+	case "update":
+		return 2
+	case "create":
+		return 1
+	default:
+		return 0
+	}
+}
+
+func inferRegionWithConfig(name string, customPatterns []*regexp.Regexp) string {
+	for _, re := range customPatterns {
+		if m := re.FindString(name); m != "" {
+			return strings.ToLower(m)
+		}
+	}
+	return inferRegion(name)
+}
+
+func inferRegion(name string) string {
+	m := regionRe.FindString(name)
+	return strings.ToLower(m)
+}
+
+func inferEnvironmentWithConfig(name string, cfg *config.Config) string {
+	if cfg != nil && len(cfg.Environments) > 0 {
+		lower := strings.ToLower(name)
+		for _, rule := range cfg.Environments {
+			for _, sub := range rule.Match {
+				s := strings.ToLower(strings.TrimSpace(sub))
+				if s != "" && strings.Contains(lower, s) {
+					return rule.Name
+				}
+			}
+		}
+	}
+	return inferEnvironment(name)
+}
+
+func inferEnvironment(name string) string {
+	lower := strings.ToLower(name)
+	switch {
+	case strings.Contains(lower, "prod") || strings.Contains(lower, "mainnet"):
+		return "production"
+	case strings.Contains(lower, "stag") || strings.Contains(lower, "testnet"):
+		return "staging"
+	case strings.Contains(lower, "dev"):
+		return "development"
+	default:
+		return ""
+	}
+}

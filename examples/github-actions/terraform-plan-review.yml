@@ -1,0 +1,115 @@
+# Multi-region OpenTofu/Terraform plan matrix + single fan-in Lutine review.
+#
+# Why fan-in? Running `lutine` once across all regional plans enables:
+#   1. Cross-region diff deduplication (N identical regional changes -> 1 DiffGroup)
+#   2. Multi-region production blast-radius detection (`multi-region-prod-change`)
+#   3. A single sticky PR comment (no comment spam across matrix jobs)
+
+name: Terraform Plan Review
+
+on:
+  pull_request:
+    paths:
+      - "infra/**"
+      - ".lutine.yaml"
+
+concurrency:
+  group: tf-plan-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  plan:
+    name: Plan (${{ matrix.project }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - project: prod-eu-west-1
+            dir: infra/prod/eu-west-1
+          - project: prod-us-east-1
+            dir: infra/prod/us-east-1
+          - project: staging-eu-west-1
+            dir: infra/staging/eu-west-1
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup OpenTofu
+        uses: opentofu/setup-opentofu@v1
+        with:
+          tofu_version: 1.9.0
+
+      - name: Configure cloud credentials
+        run: |
+          echo "Configure OIDC / cloud auth for ${{ matrix.project }} here"
+
+      - name: Run OpenTofu init and plan
+        working-directory: ${{ matrix.dir }}
+        run: |
+          tofu init -input=false
+          tofu plan -input=false -no-color -out=plan.tfplan
+          tofu show -json plan.tfplan > "${{ runner.temp }}/${{ matrix.project }}.json"
+
+      - name: Upload regional plan JSON
+        uses: actions/upload-artifact@v4
+        with:
+          name: tfplan-${{ matrix.project }}
+          path: ${{ runner.temp }}/${{ matrix.project }}.json
+          retention-days: 1
+
+  review:
+    name: Lutine Unified Review
+    needs: plan
+    if: ${{ always() && needs.plan.result == 'success' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write
+      id-token: write # Needed only if push-oidc: true is enabled
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download all regional plan JSON files
+        uses: actions/download-artifact@v4
+        with:
+          pattern: tfplan-*
+          path: plans
+          merge-multiple: true
+
+      - name: Generate unified plan review & upsert sticky PR comment
+        id: lutine
+        uses: ./
+        with:
+          plans: "plans/*.json"
+          config: ".lutine.yaml"
+          format: "markdown"
+          github-comment: "true"
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          comment-key: "infra-multi-region"
+          html-out: "artifacts/plan-review.html"
+          json-out: "artifacts/bundle.v1.json"
+          fail-on: "critical"
+          # Optional Phase 2 review server push (using GitHub Actions OIDC):
+          # push-url: "https://lutine.internal.example.com"
+          # push-oidc: "true"
+
+      - name: Upload interactive HTML review and scrubbed bundle
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: lutine-review
+          path: |
+            artifacts/plan-review.html
+            artifacts/bundle.v1.json
+          retention-days: 7
+
+      - name: Print review metadata
+        if: always()
+        run: |
+          echo "Max risk:  ${{ steps.lutine.outputs.max-risk }}"
+          echo "Plan hash: ${{ steps.lutine.outputs.plan-hash }}"

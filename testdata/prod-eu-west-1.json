@@ -1,0 +1,58 @@
+{
+  "format_version": "1.2",
+  "terraform_version": "1.9.0",
+  "resource_changes": [
+    {
+      "address": "nomad_job.api_gateway",
+      "type": "nomad_job",
+      "name": "api_gateway",
+      "change": {
+        "actions": ["update"],
+        "before": {
+          "jobspec": "job \"api-gateway\" {\n  datacenters = [\"eu-west-1\"]\n  type        = \"service\"\n\n  group \"gateway\" {\n    count = 4\n\n    network {\n      port \"http\" {\n        to = 8080\n      }\n    }\n\n    task \"server\" {\n      driver = \"docker\"\n      config {\n        image = \"ghcr.io/acme/api-gateway:v2.4.0\"\n        ports = [\"http\"]\n      }\n      env {\n        REGION = \"eu-west-1\"\n        FALLBACK_KEY = \"AKIAIOSFODNN7EXAMPLE\"\n      }\n      resources {\n        cpu    = 1500\n        memory = 2048\n      }\n    }\n  }\n}\n"
+        },
+        "after": {
+          "jobspec": "job \"api-gateway\" {\n  datacenters = [\"eu-west-1\"]\n  type        = \"service\"\n\n  group \"gateway\" {\n    count = 4\n\n    network {\n      port \"http\" {\n        to = 8080\n      }\n    }\n\n    task \"server\" {\n      driver = \"docker\"\n      config {\n        image = \"ghcr.io/acme/api-gateway:v2.5.0\"\n        ports = [\"http\"]\n      }\n      env {\n        REGION = \"eu-west-1\"\n        FALLBACK_KEY = \"AKIAIOSFODNN7EXAMPLE\"\n      }\n      resources {\n        cpu    = 1500\n        memory = 2048\n      }\n    }\n  }\n}\n"
+        },
+        "before_sensitive": {},
+        "after_sensitive": {}
+      }
+    },
+    {
+      "address": "aws_iam_policy.reader",
+      "type": "aws_iam_policy",
+      "name": "reader",
+      "change": {
+        "actions": ["update"],
+        "before": {
+          "name": "eu-west-1-reader",
+          "policy": "{\"Version\":\"2012-10-17\",\"Statement\":[{\"Effect\":\"Allow\",\"Action\":[\"s3:GetObject\"],\"Resource\":\"arn:aws:s3:::acme-artifacts/*\"}]}"
+        },
+        "after": {
+          "name": "eu-west-1-reader",
+          "policy": "{\"Statement\":[{\"Resource\":\"arn:aws:s3:::acme-artifacts/*\",\"Action\":[\"s3:GetObject\",\"s3:ListBucket\"],\"Effect\":\"Allow\"}],\"Version\":\"2012-10-17\"}"
+        },
+        "before_sensitive": {},
+        "after_sensitive": {}
+      }
+    },
+    {
+      "address": "vault_generic_secret.webhook",
+      "type": "vault_generic_secret",
+      "name": "webhook",
+      "change": {
+        "actions": ["update"],
+        "before": {
+          "path": "secret/eu-west-1/webhook",
+          "data_json": "{\"token\":\"old-super-secret-prod-token\"}"
+        },
+        "after": {
+          "path": "secret/eu-west-1/webhook",
+          "data_json": "{\"token\":\"new-super-secret-prod-token\"}"
+        },
+        "before_sensitive": { "data_json": true },
+        "after_sensitive": { "data_json": true }
+      }
+    }
+  ]
+}

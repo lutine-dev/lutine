@@ -1,0 +1,81 @@
+# .lutine.yaml — Project-specific environment, region, risk, and CLI defaults
+# Auto-discovered from the current working directory, or passed via `--config <path>`.
+
+# Map project/workspace names to canonical environment names.
+# Substrings or Go regular expressions in `match` are checked in order.
+environments:
+  - name: production
+    match:
+      - prod
+      - mainnet
+      - live
+  - name: staging
+    match:
+      - stag
+      - preprod
+      - testnet
+  - name: development
+    match:
+      - dev
+      - sandbox
+
+# Region detection patterns (Go regexes) and explicit per-project overrides.
+regions:
+  patterns:
+    # Cloud regions and custom POP/datacenter codes
+    - '(?i)\b(us-(?:east|west|central)-\d+|eu-(?:west|central|north|south)-\d+|ap-(?:south|southeast|northeast|east)-\d+)\b'
+    - '(?i)\b(ams\d+|fra\d+|iad\d+|ewr\d+|sjc\d+|sin\d+|tyo\d+)\b'
+  overrides:
+    core-global-iam:
+      region: global
+      environment: production
+    payments-eu-primary:
+      region: eu-west-1
+      environment: production
+    payments-us-primary:
+      region: us-east-1
+      environment: production
+
+# Deterministic risk rule extensions and per-resource overrides.
+risk:
+  # Additional resource type substrings treated as stateful (critical on delete/replace).
+  stateful_resources:
+    - aws_dynamodb_table
+    - aws_elasticache_replication_group
+    - google_bigtable_instance
+    - cockroach_cluster
+
+  # Additional resource type substrings treated as security/access boundaries (high on change).
+  security_resources:
+    - cloudflare_access_policy
+    - okta_app_group_assignment
+    - aws_wafv2_web_acl
+
+  # Additional resource type substrings treated as workloads (medium on in-place update;
+  # critical when modified simultaneously across multiple production regions).
+  workload_resources:
+    - aws_eks_node_group
+    - google_container_node_pool
+
+  # Explicit per-resource risk overrides evaluated for matching resource types and actions.
+  # Omit `actions` (or leave empty) to match all actions (create, update, delete, replace, forget).
+  overrides:
+    - resource_type: aws_route53_record
+      actions: [delete, replace]
+      risk: critical
+      reason: "DNS record deletion or replacement can immediately break production traffic"
+    - resource_type: nomad_job
+      actions: [delete]
+      risk: critical
+      reason: "Deleting a Nomad job stops all allocations immediately"
+    - resource_type: null_resource
+      actions: [create, update, replace]
+      risk: low
+      reason: "Ephemeral trigger resource with no stateful data impact"
+
+# Optional CLI defaults (explicit CLI flags always take precedence).
+defaults:
+  # Exit with code 2 when max risk >= threshold (low | medium | high | critical).
+  fail_on: critical
+  # Maximum Markdown comment byte budget (safely under GitHub's 65,536-byte limit).
+  max_bytes: 55000

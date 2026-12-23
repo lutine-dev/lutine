@@ -1,0 +1,51 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test-and-smoke:
+    name: Vet, Test, Build & Smoke Test
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Go 1.25
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.25"
+          cache: true
+
+      - name: Run go vet
+        run: go vet ./...
+
+      - name: Run unit tests with race detector
+        run: go test -race -v ./...
+
+      - name: Build static binary
+        run: |
+          CGO_ENABLED=0 go build -trimpath -o ./bin/lutine ./cmd/lutine
+          ./bin/lutine version
+
+      - name: Smoke test against testdata plans
+        run: |
+          set -euo pipefail
+          ./bin/lutine render --repo acme/infra --pr 42 --atlantis-markers testdata/*.json > /tmp/smoke.md
+          grep -q "<!-- LUTINE_START -->" /tmp/smoke.md
+          grep -q "<!-- LUTINE_END -->" /tmp/smoke.md
+
+          ./bin/lutine render --format json --out /tmp/bundle.v1.json testdata/*.json
+          jq -e '.schema_version == "1" and (.plan_hash | startswith("sha256:"))' /tmp/bundle.v1.json >/dev/null
+
+          ./bin/lutine render --format html --out /tmp/preview.html testdata/*.json
+          test -s /tmp/preview.html
+
+          ./bin/lutine scrub testdata/prod-eu-west-1.json > /tmp/scrubbed.json
+          test -s /tmp/scrubbed.json

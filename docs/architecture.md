@@ -1,0 +1,83 @@
+# Architecture
+
+## Design Goal
+
+Solve **IaC plan review fatigue and blast-radius blindness** without forcing teams to migrate off their existing Terraform/OpenTofu runner (Atlantis, GitHub Actions, Spacelift, Scalr, Stategraph, HCP Terraform, or local CI).
+
+The core architectural split is a **Zero-Secret-Egress trust boundary**:
+
+1. **Local CLI (`Apache-2.0`, single static Go binary)** runs inside the user's CI/runner environment where raw plan JSON already exists. It scrubs secrets locally, parses embedded config blobs semantically, deduplicates identical diffs across projects/regions, evaluates deterministic risk rules, and emits a compact, scrubbed `bundle.v1.json`.
+2. **Review Server & Web UI (`ELv2`, self-hosted BYOC or Hosted SaaS)** never touches raw state, raw plan files, or cloud credentials. It ingests only scrubbed `bundle.v1.json` artifacts to render PR-centric interactive reviews, post GitHub Check Runs, and maintain immutable plan-hash approval audit trails.
+
+## Data Pipeline
+
+```text
+[Any Runner: Atlantis | GitHub Actions | Spacelift | Stategraph | HCP]
+   │  tofu/terraform show -json plan.tfplan
+   ▼
+[Local CLI — Apache-2.0]
+   ├── 1. pkg/plan     Load JSON plan (drops variables, configuration, prior_state, planned_values)
+   ├── 2. pkg/scrub    Fail-closed union masking (before_sensitive ∪ after_sensitive)
+   │                   + secondary regex/entropy secret scanner
+   │                   + optional --paranoid structure-only leaf redaction
+   ├── 3. pkg/semantic Canonicalize & diff embedded string blobs (JSON, HCL, YAML, text)
+   │                   + HCL enclosing block path headers
+   │                   + formatting-only noise detection
+   ├── 4. pkg/dedup    Normalize region/project tokens, fingerprint diffs, collapse N targets -> 1 DiffGroup
+   ├── 5. pkg/risk     Deterministic risk scoring (stateful destroys, security boundaries,
+   │                   in-place workload restarts, simultaneous multi-region production edits)
+   ├── 6. pkg/bundle   Assemble versioned bundle.v1.json + deterministic SHA-256 plan_hash
+   └── 7. pkg/render   Budget-capped (<55 KB) Markdown PR comment OR offline single-file HTML preview
+   │
+   ├──▶ Compact PR Comment (works 100% standalone, no server required)
+   └──▶ HTTPS POST /api/v1/bundles (Phase 2 ELv2 Server: Hosted SaaS or Self-Hosted)
+           ├── Unified multi-project PR diff viewer
+           ├── GitHub/GitLab Check Run risk gate
+           ├── Immutable plan_hash approval & compliance audit log
+           ├── Optional AI risk summary (grounded on compressed semantic diff)
+           └── Optional read-only runner adapters (e.g. Atlantis lock list & age view)
+```
+
+## Versioned Bundle Contract (`bundle.v1.json`)
+
+Decoupling the CLI and server through a strict, versioned JSON schema (`pkg/bundle`) means:
+- The **server performs zero Terraform/HCL parsing** and never requires cloud credentials.
+- Any team can inspect the exact JSON payload (`render --format json`) before enabling `push`.
+- `plan_hash` is computed deterministically over canonical `diff_groups`, `risk_findings`, and `projects`, allowing downstream approvals and compliance exports to bind to an exact reviewed diff.
+
+## Runner Integration Patterns
+
+### Atlantis (Zero Fork)
+Run the CLI as a post-plan workflow step and use a workflow template override to display only the compact block between `<!-- LUTINE_START -->` and `<!-- LUTINE_END -->` alongside Atlantis's native `Plan:` line:
+
+```yaml
+workflows:
+  default:
+    plan:
+      steps:
+        - init
+        - plan
+        - run: tofu show -json "$PLANFILE" | lutine render --project "$PROJECT_NAME" --runner atlantis --atlantis-markers
+```
+
+### GitHub Actions / Matrix Monorepos
+Collect all `**/*.tfplan.json` files from matrix jobs and pass them together into a single `render` invocation so cross-region deduplication and multi-region risk findings run across the entire PR at once:
+
+```bash
+lutine render \
+  --repo "$GITHUB_REPOSITORY" \
+  --pr "$PR_NUMBER" \
+  --commit "$GITHUB_SHA" \
+  --runner github-actions \
+  plans/*.json
+```
+
+### Spacelift / Stategraph / HCP Terraform / Custom CI
+Any runner capable of invoking `tofu show -json` or `terraform show -json` in a post-plan hook can pipe directly to `lutine render` or `lutine push`.
+
+## Phase 2 Server Architecture (Planned)
+
+- **Backend:** Single Go binary (`ELv2`), SQLite (zero-ops single-container self-host) or Postgres (multi-tenant SaaS / HA self-host).
+- **Auth:** GitHub OIDC token verification (zero static CI secrets for GitHub Actions) + scoped repo ingest tokens for Atlantis/other runners; GitHub/GitLab OAuth & SAML/OIDC SSO for browser users.
+- **UI:** Fast SPA consuming `bundle.v1.json` directly—same data model already prototyped in `pkg/render/html.go`.
+- **Optional Read-Only Adapters:** Pull external operational metadata (such as Atlantis lock age/holder or scheduler plan summaries) without taking over execution or credentials.

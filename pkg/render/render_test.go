@@ -1,0 +1,659 @@
+package render
+
+import (
+	"fmt"
+	"strings"
+	"testing"
+	"unicode/utf8"
+
+	"github.com/lutine-dev/lutine/pkg/bundle"
+	"github.com/lutine-dev/lutine/pkg/risk"
+	"github.com/lutine-dev/lutine/pkg/semantic"
+)
+
+func TestRenderMarkdownBasicAndMarkers(t *testing.T) {
+	b := &bundle.Bundle{
+		SchemaVersion: bundle.SchemaVersion,
+		PlanHash:      "sha256:0123456789abcdef0123456789abcdef",
+		Summary: bundle.Summary{
+			ProjectsTotal:       3,
+			ProjectsChanged:     2,
+			Add:                 4,
+			Change:              2,
+			Replace:             1,
+			Destroy:             1,
+			MaxRisk:             risk.High,
+			SensitiveChanges:    1,
+			SecondaryRedactions: 2,
+			RawBytes:            100000,
+			CompactBytes:        10000,
+		},
+		RiskFindings: []bundle.RiskFinding{
+			{
+				RuleID:   "DESTROY_STATEFUL",
+				Severity: risk.High,
+				Message:  "RDS instance is scheduled for replacement",
+			},
+		},
+		DiffGroups: []bundle.DiffGroup{
+			{
+				Fingerprint:  "fp-1",
+				ResourceType: "aws_db_instance",
+				Action:       "replace",
+				Risk:         risk.High,
+				RiskReasons:  []string{"stateful replacement"},
+				AttrDiffs: []semantic.AttrDiff{
+					{
+						Path:   "engine_version",
+						Action: "update",
+						Format: "scalar",
+						Before: "14.6",
+						After:  "15.4",
+					},
+				},
+				Members: []bundle.Member{
+					{Project: "prod-us-east-1", Address: "aws_db_instance.main"},
+				},
+			},
+		},
+	}
+
+	md := RenderMarkdown(b, MarkdownOptions{
+		AtlantisMarkers: true,
+		ViewURL:         "https://review.example.com/pr/42",
+	})
+
+	checks := []string{
+		AtlantisStartMarker,
+		AtlantisEndMarker,
+		"🟠 Plan Review — `HIGH` risk",
+		"| Projects Changed | Add | Change | Replace | Destroy | Sensitive Changes | Redactions |",
+		"| 2 / 3 | +4 | ~2 | ±1 | -1 | 1 | 2 |",
+		"Plan hash: `0123456789ab`",
+		"90% smaller",
+		"[Open full interactive diff](https://review.example.com/pr/42)",
+		"`DESTROY_STATEFUL`",
+		"<details open>",
+		"`aws_db_instance` (replace)",
+		"`prod-us-east-1:aws_db_instance.main`",
+		"`14.6` → `15.4`",
+	}
+	for _, want := range checks {
+		if !strings.Contains(md, want) {
+			t.Errorf("expected markdown to contain %q\ngot:\n%s", want, md)
+		}
+	}
+}
+
+func TestRenderMarkdownDynamicCodeFence(t *testing.T) {
+	diffWithTripleBackticks := "@@ -1,3 +1,4 @@\n line1\n+```bash\n+echo hello\n+```"
+	if got := codeFence(diffWithTripleBackticks); got != "````" {
+		t.Fatalf("codeFence() = %q, want %q", got, "````")
+	}
+
+	b := &bundle.Bundle{
+		Summary: bundle.Summary{MaxRisk: risk.Medium, ProjectsTotal: 1, ProjectsChanged: 1, Change: 1},
+		DiffGroups: []bundle.DiffGroup{
+			{
+				ResourceType: "aws_ssm_document",
+				Action:       "update",
+				Risk:         risk.Medium,
+				Members:      []bundle.Member{{Project: "ops", Address: "aws_ssm_document.runbook"}},
+				AttrDiffs: []semantic.AttrDiff{
+					{
+						Path:             "content",
+						Action:           "update",
+						Format:           "text",
+						UnifiedDiff:      diffWithTripleBackticks,
+						AddedLines:       3,
+						RemovedLines:     0,
+						TotalBeforeLines: 3,
+						TotalAfterLines:  6,
+					},
+				},
+			},
+		},
+	}
+
+	md := RenderMarkdown(b, MarkdownOptions{})
+	if !strings.Contains(md, "````diff\n") {
+		t.Errorf("expected 4-backtick opening diff fence, got:\n%s", md)
+	}
+	if !strings.Contains(md, "\n````\n") {
+		t.Errorf("expected balanced 4-backtick closing fence, got:\n%s", md)
+	}
+	if strings.Count(md, "````diff\n") != 1 {
+		t.Errorf("expected exactly 1 opening 4-backtick diff fence")
+	}
+	if strings.Count(md, "\n````\n") != 1 {
+		t.Errorf("expected exactly 1 closing 4-backtick fence")
+	}
+}
+
+func TestRenderMarkdownInlineCodeEscaping(t *testing.T) {
+	cases := []struct {
+		name string
+		in   string
+		want string
+	}{
+		{
+			name: "plain",
+			in:   "hello",
+			want: "`hello`",
+		},
+		{
+			name: "embedded single backtick",
+			in:   "foo`bar",
+			want: "``foo`bar``",
+		},
+		{
+			name: "leading and trailing backticks",
+			in:   "`quoted`",
+			want: "`` `quoted` ``",
+		},
+		{
+			name: "triple backticks inside",
+			in:   "before ``` after",
+			want: "````before ``` after````",
+		},
+		{
+			name: "newlines normalized",
+			in:   "line1\r\nline2\nline3",
+			want: "`line1 ↵ line2 ↵ line3`",
+		},
+		{
+			name: "leading space padded",
+			in:   " leading",
+			want: "`  leading `",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := inlineCode(tc.in); got != tc.want {
+				t.Errorf("inlineCode(%q) = %q, want %q", tc.in, got, tc.want)
+			}
+		})
+	}
+
+	b := &bundle.Bundle{
+		Summary: bundle.Summary{MaxRisk: risk.Low, ProjectsTotal: 1, ProjectsChanged: 1, Change: 1},
+		DiffGroups: []bundle.DiffGroup{
+			{
+				ResourceType: "aws_ssm_parameter",
+				Action:       "update",
+				Risk:         risk.Low,
+				Members:      []bundle.Member{{Project: "app", Address: "aws_ssm_parameter.note"}},
+				AttrDiffs: []semantic.AttrDiff{
+					{
+						Path:   "description",
+						Action: "update",
+						Format: "scalar",
+						Before: "`old`\nvalue",
+						After:  "new``value",
+					},
+				},
+			},
+		},
+	}
+
+	md := RenderMarkdown(b, MarkdownOptions{})
+	if !strings.Contains(md, "`` `old` ↵ value ``") {
+		t.Errorf("expected safely escaped before inline code, got:\n%s", md)
+	}
+	if !strings.Contains(md, "```new``value```") {
+		t.Errorf("expected safely escaped after inline code, got:\n%s", md)
+	}
+}
+
+func TestRenderMarkdownUTF8RuneTruncation(t *testing.T) {
+	emojiScalar := strings.Repeat("🚀", 95)
+	cjkScalar := strings.Repeat("日本語テスト", 25) // 150 runes
+
+	if got := truncate(emojiScalar, 80); !utf8.ValidString(got) || utf8.RuneCountInString(got) != 80 {
+		t.Fatalf("truncate(emoji) invalid or wrong rune count: valid=%v runes=%d", utf8.ValidString(got), utf8.RuneCountInString(got))
+	}
+	if got := truncate(cjkScalar, 80); !utf8.ValidString(got) || utf8.RuneCountInString(got) != 80 {
+		t.Fatalf("truncate(cjk) invalid or wrong rune count: valid=%v runes=%d", utf8.ValidString(got), utf8.RuneCountInString(got))
+	}
+
+	b := &bundle.Bundle{
+		Summary: bundle.Summary{MaxRisk: risk.Low, ProjectsTotal: 1, ProjectsChanged: 1, Change: 1},
+		DiffGroups: []bundle.DiffGroup{
+			{
+				ResourceType: "null_resource",
+				Action:       "update",
+				Risk:         risk.Low,
+				Members:      []bundle.Member{{Project: "intl", Address: "null_resource.i18n"}},
+				AttrDiffs: []semantic.AttrDiff{
+					{
+						Path:   "triggers.emoji",
+						Action: "update",
+						Format: "scalar",
+						Before: emojiScalar,
+						After:  cjkScalar,
+					},
+				},
+			},
+		},
+	}
+
+	md := RenderMarkdown(b, MarkdownOptions{})
+	if !utf8.ValidString(md) {
+		t.Fatalf("rendered markdown contains invalid UTF-8 sequences")
+	}
+	if !strings.Contains(md, "…") {
+		t.Errorf("expected ellipsis in truncated scalar, got:\n%s", md)
+	}
+}
+
+func TestRenderMarkdownOversizedSingleDiffGroup(t *testing.T) {
+	var diffBuf strings.Builder
+	diffBuf.WriteString("@@ -1,400 +1,400 @@\n")
+	for i := 0; i < 400; i++ {
+		fmt.Fprintf(&diffBuf, "+  \"statement_%03d\": \"allow-action-on-resource-arn-aws-s3-example-bucket-%03d\"\n", i, i)
+	}
+	if diffBuf.Len() < 20000 {
+		t.Fatalf("expected > 20KB test diff, got %d bytes", diffBuf.Len())
+	}
+
+	b := &bundle.Bundle{
+		PlanHash: "sha256:abcdef1234567890",
+		Summary: bundle.Summary{
+			ProjectsTotal:   1,
+			ProjectsChanged: 1,
+			Change:          1,
+			MaxRisk:         risk.High,
+			RawBytes:        50000,
+			CompactBytes:    25000,
+		},
+		DiffGroups: []bundle.DiffGroup{
+			{
+				ResourceType: "aws_iam_policy",
+				Action:       "update",
+				Risk:         risk.High,
+				Members:      []bundle.Member{{Project: "sec", Address: "aws_iam_policy.huge"}},
+				AttrDiffs: []semantic.AttrDiff{
+					{
+						Path:             "policy",
+						Action:           "update",
+						Format:           "json",
+						UnifiedDiff:      diffBuf.String(),
+						AddedLines:       400,
+						TotalAfterLines:  400,
+						TotalBeforeLines: 1,
+					},
+				},
+			},
+		},
+	}
+
+	const maxBytes = 4000
+	md := RenderMarkdown(b, MarkdownOptions{
+		MaxBytes:        maxBytes,
+		AtlantisMarkers: true,
+		ViewURL:         "https://review.example.com/large",
+	})
+
+	if len(md) > maxBytes {
+		t.Errorf("rendered markdown exceeded MaxBytes: len=%d > max=%d", len(md), maxBytes)
+	}
+	if !utf8.ValidString(md) {
+		t.Errorf("rendered markdown is not valid UTF-8")
+	}
+	if !strings.Contains(md, "`aws_iam_policy` (update)") {
+		t.Errorf("expected group #1 to still be rendered, got:\n%s", md)
+	}
+	if !strings.Contains(md, "truncated") {
+		t.Errorf("expected truncation indicator inside oversized group, got:\n%s", md)
+	}
+	if !strings.Contains(md, "</details>") {
+		t.Errorf("expected balanced closing </details> tag, got:\n%s", md)
+	}
+	if !strings.HasSuffix(md, AtlantisEndMarker+"\n") {
+		t.Errorf("expected Atlantis end marker at end of output")
+	}
+}
+
+func TestRenderMarkdownOversizedMultiGroupOmittedFooter(t *testing.T) {
+	var bigDiff strings.Builder
+	bigDiff.WriteString("@@ -1,200 +1,200 @@\n")
+	for i := 0; i < 200; i++ {
+		fmt.Fprintf(&bigDiff, "+line_%03d = \"some-fairly-long-configuration-value-%03d\"\n", i, i)
+	}
+
+	b := &bundle.Bundle{
+		Summary: bundle.Summary{ProjectsTotal: 2, ProjectsChanged: 2, Change: 2, MaxRisk: risk.High},
+		DiffGroups: []bundle.DiffGroup{
+			{
+				ResourceType: "aws_iam_policy",
+				Action:       "update",
+				Risk:         risk.High,
+				Members:      []bundle.Member{{Project: "p1", Address: "aws_iam_policy.a"}},
+				AttrDiffs: []semantic.AttrDiff{
+					{Path: "policy", Format: "json", UnifiedDiff: bigDiff.String(), AddedLines: 200, TotalAfterLines: 200},
+				},
+			},
+			{
+				ResourceType: "aws_s3_bucket",
+				Action:       "update",
+				Risk:         risk.Low,
+				Members:      []bundle.Member{{Project: "p2", Address: "aws_s3_bucket.b"}},
+				AttrDiffs: []semantic.AttrDiff{
+					{Path: "tags.env", Action: "update", Format: "scalar", Before: "dev", After: "prod"},
+				},
+			},
+		},
+	}
+
+	const maxBytes = 2500
+	md := RenderMarkdown(b, MarkdownOptions{
+		MaxBytes:        maxBytes,
+		AtlantisMarkers: true,
+		ViewURL:         "https://review.example.com/all",
+	})
+
+	if len(md) > maxBytes {
+		t.Errorf("len(md) = %d > maxBytes %d", len(md), maxBytes)
+	}
+	if !strings.Contains(md, "`aws_iam_policy` (update)") {
+		t.Errorf("expected group #1 to be rendered")
+	}
+	if !strings.Contains(md, "1 additional lower-risk diff group(s) omitted") {
+		t.Errorf("expected omitted footer for group #2, got:\n%s", md)
+	}
+	if !strings.Contains(md, "[View all groups](https://review.example.com/all)") {
+		t.Errorf("expected ViewURL link in omitted footer, got:\n%s", md)
+	}
+}
+
+func TestRenderMarkdownForcesReplacementAndParameterized(t *testing.T) {
+	b := &bundle.Bundle{
+		Summary: bundle.Summary{ProjectsTotal: 3, ProjectsChanged: 3, Replace: 3, MaxRisk: risk.Critical},
+		DiffGroups: []bundle.DiffGroup{
+			{
+				ResourceType:  "aws_eks_cluster",
+				Action:        "replace",
+				Risk:          risk.Critical,
+				Parameterized: true,
+				ReplacePaths:  []string{"name", "vpc_config.subnet_ids"},
+				Members: []bundle.Member{
+					{Project: "us-east-1", Address: "aws_eks_cluster.main"},
+					{Project: "eu-west-1", Address: "aws_eks_cluster.main"},
+				},
+				AttrDiffs: []semantic.AttrDiff{
+					{
+						Path:              "name",
+						Action:            "update",
+						Format:            "scalar",
+						Before:            "eks-<region>-v1",
+						After:             "eks-<region>-v2",
+						ForcesReplacement: true,
+					},
+					{
+						Path:              "policy",
+						Action:            "update",
+						Format:            "json",
+						UnifiedDiff:       "@@ -1,1 +1,1 @@\n-old\n+new",
+						AddedLines:        1,
+						RemovedLines:      1,
+						TotalAfterLines:   1,
+						ForcesReplacement: true,
+					},
+				},
+			},
+		},
+	}
+
+	md := RenderMarkdown(b, MarkdownOptions{})
+	checks := []string{
+		"_(parameterized)_",
+		"**Forces replacement:** `name`, `vpc_config.subnet_ids`",
+		"`name`: `eks-<region>-v1` → `eks-<region>-v2` **(forces replacement)**",
+		"`policy` _(json: +1/-1 of 1 lines)_ **(forces replacement)**",
+	}
+	for _, want := range checks {
+		if !strings.Contains(md, want) {
+			t.Errorf("expected markdown to contain %q\ngot:\n%s", want, md)
+		}
+	}
+}
+
+func TestRenderMarkdownDriftOnlyAndOutputChanges(t *testing.T) {
+	// 1. Drift-only plan
+	driftOnly := &bundle.Bundle{
+		Summary: bundle.Summary{
+			ProjectsTotal: 1,
+			Drift:         1,
+			MaxRisk:       risk.Medium,
+		},
+		DriftGroups: []bundle.DiffGroup{
+			{
+				ResourceType: "aws_security_group_rule",
+				Action:       "update",
+				Risk:         risk.Medium,
+				Members:      []bundle.Member{{Project: "net", Address: "aws_security_group_rule.ssh"}},
+				AttrDiffs: []semantic.AttrDiff{
+					{Path: "cidr_blocks[0]", Action: "update", Format: "scalar", Before: "10.0.0.0/8", After: "0.0.0.0/0"},
+				},
+			},
+		},
+	}
+
+	mdDrift := RenderMarkdown(driftOnly, MarkdownOptions{})
+	if strings.Contains(mdDrift, "_No infrastructure changes detected._") {
+		t.Errorf("drift-only plan must not say no infrastructure changes detected")
+	}
+	for _, want := range []string{
+		"| Drift |",
+		"Drift: 1",
+		"_No planned resource changes; resource drift detected below._",
+		"#### Detected Drift (1 group(s))",
+		"`aws_security_group_rule` (update)",
+		"`10.0.0.0/8` → `0.0.0.0/0`",
+	} {
+		if !strings.Contains(mdDrift, want) {
+			t.Errorf("expected drift-only markdown to contain %q\ngot:\n%s", want, mdDrift)
+		}
+	}
+
+	// 2. Plan with both DriftGroups and OutputChanges
+	withOutputs := &bundle.Bundle{
+		Summary: bundle.Summary{
+			ProjectsTotal:  1,
+			Drift:          1,
+			OutputsChanged: 2,
+			MaxRisk:        risk.Low,
+		},
+		DriftGroups: driftOnly.DriftGroups,
+		OutputChanges: []bundle.OutputChange{
+			{
+				Project: "net",
+				Name:    "vpc_id",
+				Action:  "update",
+				Diff: semantic.AttrDiff{
+					Path:   "vpc_id",
+					Action: "update",
+					Format: "scalar",
+					Before: "vpc-111",
+					After:  "vpc-222",
+				},
+			},
+			{
+				Project:   "net",
+				Name:      "db_password",
+				Action:    "update",
+				Sensitive: true,
+				Diff: semantic.AttrDiff{
+					Path:      "db_password",
+					Action:    "update",
+					Format:    "scalar",
+					Before:    "(sensitive value)",
+					After:     "(sensitive value changed)",
+					Sensitive: true,
+				},
+			},
+		},
+	}
+
+	mdOut := RenderMarkdown(withOutputs, MarkdownOptions{})
+	for _, want := range []string{
+		"| Drift | Outputs |",
+		"Outputs: 2",
+		"#### Detected Drift (1 group(s))",
+		"#### Output Changes (2)",
+		"`net:vpc_id` (update): `vpc-111` → `vpc-222`",
+		"`net:db_password` (update) _(sensitive)_:",
+	} {
+		if !strings.Contains(mdOut, want) {
+			t.Errorf("expected output changes markdown to contain %q\ngot:\n%s", want, mdOut)
+		}
+	}
+}
+
+func TestRenderMarkdownEmptyNoOpPlan(t *testing.T) {
+	b := &bundle.Bundle{
+		Summary: bundle.Summary{
+			ProjectsTotal: 2,
+			MaxRisk:       risk.Low,
+		},
+	}
+
+	md := RenderMarkdown(b, MarkdownOptions{AtlantisMarkers: true})
+	if !strings.Contains(md, "_No infrastructure changes detected._") {
+		t.Errorf("expected no-op message, got:\n%s", md)
+	}
+	if !strings.Contains(md, AtlantisStartMarker) || !strings.Contains(md, AtlantisEndMarker) {
+		t.Errorf("expected Atlantis start/end markers in no-op output")
+	}
+}
+
+func TestRenderHTMLTitleWithAndWithoutPR(t *testing.T) {
+	withPR := &bundle.Bundle{
+		Context: bundle.Context{Repo: "acme/infra", PRNumber: 42},
+		Summary: bundle.Summary{MaxRisk: risk.Low},
+	}
+	htmlWithPR, err := RenderHTML(withPR)
+	if err != nil {
+		t.Fatalf("RenderHTML(withPR) error: %v", err)
+	}
+	if !strings.Contains(htmlWithPR, "<title>Plan Review — acme/infra #42</title>") {
+		t.Errorf("expected title with repo and PR #42, got:\n%s", htmlWithPR[:400])
+	}
+
+	withoutPR := &bundle.Bundle{
+		Context: bundle.Context{Repo: "acme/infra", PRNumber: 0},
+		Summary: bundle.Summary{MaxRisk: risk.Low},
+	}
+	htmlWithoutPR, err := RenderHTML(withoutPR)
+	if err != nil {
+		t.Fatalf("RenderHTML(withoutPR) error: %v", err)
+	}
+	if !strings.Contains(htmlWithoutPR, "<title>Plan Review — acme/infra</title>") {
+		t.Errorf("expected title without PR number, got:\n%s", htmlWithoutPR[:400])
+	}
+	if strings.Contains(htmlWithoutPR, "acme/infra #0") || strings.Contains(htmlWithoutPR, "#0</title>") {
+		t.Errorf("HTML output must not render '#0' PR number in title")
+	}
+	if !strings.Contains(htmlWithoutPR, "ctx.pr_number > 0 ? (ctx.repo + ' #' + ctx.pr_number) : ctx.repo") {
+		t.Errorf("HTML JS title renderer should guard against PRNumber == 0")
+	}
+}
+
+func TestRenderHTMLScriptEscapingAndNewFields(t *testing.T) {
+	b := &bundle.Bundle{
+		PlanHash: "sha256:1234567890abcdef",
+		Context:  bundle.Context{Repo: "acme/infra", PRNumber: 7},
+		Summary: bundle.Summary{
+			ProjectsTotal:  2,
+			ProjectsChanged: 1,
+			Replace:        1,
+			Drift:          1,
+			OutputsChanged: 1,
+			MaxRisk:        risk.Critical,
+		},
+		DiffGroups: []bundle.DiffGroup{
+			{
+				ResourceType:  "aws_launch_template",
+				Action:        "replace",
+				Risk:          risk.Critical,
+				Parameterized: true,
+				ReplacePaths:  []string{"user_data"},
+				Members:       []bundle.Member{{Project: "web", Address: "aws_launch_template.app"}},
+				AttrDiffs: []semantic.AttrDiff{
+					{
+						Path:              "user_data",
+						Action:            "update",
+						Format:            "text",
+						UnifiedDiff:       "@@ -1 +1 @@\n-<script>alert(1)</script>\n+<script>alert(2)</script>",
+						AddedLines:        1,
+						RemovedLines:      1,
+						ForcesReplacement: true,
+					},
+				},
+			},
+		},
+		DriftGroups: []bundle.DiffGroup{
+			{
+				ResourceType: "aws_s3_bucket",
+				Action:       "update",
+				Risk:         risk.Medium,
+				Members:      []bundle.Member{{Project: "web", Address: "aws_s3_bucket.assets"}},
+				AttrDiffs: []semantic.AttrDiff{
+					{Path: "acl", Action: "update", Format: "scalar", Before: "private", After: "public-read"},
+				},
+			},
+		},
+		OutputChanges: []bundle.OutputChange{
+			{
+				Project: "web",
+				Name:    "endpoint",
+				Action:  "update",
+				Diff: semantic.AttrDiff{
+					Path:   "endpoint",
+					Action: "update",
+					Format: "scalar",
+					Before: "https://old.example.com",
+					After:  "https://new.example.com",
+				},
+			},
+		},
+	}
+
+	htmlOut, err := RenderHTML(b)
+	if err != nil {
+		t.Fatalf("RenderHTML() error: %v", err)
+	}
+
+	// Verify </script> inside diff JSON is escaped (\u003c/script\u003e via json.Marshal or <\/script>)
+	// and only the single real closing </script> tag exists in the document.
+	if strings.Contains(htmlOut, "alert(1)</script>") || strings.Contains(htmlOut, "alert(2)</script>") {
+		t.Errorf("unescaped </script> sequence leaked into HTML output")
+	}
+	if strings.Count(htmlOut, "</script>") != 1 {
+		t.Errorf("expected exactly 1 closing </script> tag in HTML output, got %d", strings.Count(htmlOut, "</script>"))
+	}
+	if !strings.Contains(htmlOut, `\u003c/script\u003e`) && !strings.Contains(htmlOut, `<\/script>`) {
+		t.Errorf("expected escaped script closing tag in embedded JSON")
+	}
+
+	// Verify embedded JSON + UI template support ForcesReplacement, ReplacePaths, Parameterized, DriftGroups, OutputChanges.
+	checks := []string{
+		`"forces_replacement":true`,
+		`"replace_paths":["user_data"]`,
+		`"parameterized":true`,
+		`"drift_groups":[`,
+		`"output_changes":[`,
+		"forces replacement",
+		"parameterized",
+		"Detected Drift",
+		"Output Changes",
+		"drift-section",
+		"outputs-section",
+	}
+	for _, want := range checks {
+		if !strings.Contains(htmlOut, want) {
+			t.Errorf("expected HTML output to contain %q", want)
+		}
+	}
+}

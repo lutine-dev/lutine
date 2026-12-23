@@ -1,0 +1,376 @@
+package github
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"strings"
+	"time"
+
+	"github.com/lutine-dev/lutine/pkg/bundle"
+)
+
+const (
+	// DefaultAPIBaseURL is the default GitHub REST API base URL.
+	DefaultAPIBaseURL = "https://api.github.com"
+
+	githubAPIVersion    = "2022-11-28"
+	userAgent           = "lutine"
+	commentsPerPage     = 100
+	maxCommentPages     = 10
+	maxErrorBodyBytes   = 512
+	defaultHTTPTimeout  = 30 * time.Second
+)
+
+// CommentMarker returns the HTML comment marker used to identify a sticky PR comment.
+func CommentMarker(key string) string {
+	key = strings.TrimSpace(key)
+	if key == "" {
+		key = "default"
+	}
+	return fmt.Sprintf("<!-- LUTINE_COMMENT_KEY:%s -->", key)
+}
+
+// CommentOptions configures a sticky pull request comment upsert.
+type CommentOptions struct {
+	BaseURL    string
+	Token      string
+	Repo       string // owner/name
+	PRNumber   int
+	Body       string
+	MarkerKey  string
+	HTTPClient *http.Client
+}
+
+// CommentResult describes the created or updated GitHub PR comment.
+type CommentResult struct {
+	CommentID int64
+	HTMLURL   string
+	Updated   bool
+}
+
+type githubComment struct {
+	ID      int64  `json:"id"`
+	Body    string `json:"body"`
+	HTMLURL string `json:"html_url"`
+}
+
+type commentPayload struct {
+	Body string `json:"body"`
+}
+
+// UpsertPRComment creates or updates a sticky comment on a GitHub pull request.
+// It searches existing PR comments for CommentMarker(opts.MarkerKey) across up to
+// 10 pages (100 comments/page). If found, it PATCHes that comment; otherwise it POSTs a new one.
+func UpsertPRComment(ctx context.Context, opts CommentOptions) (*CommentResult, error) {
+	if strings.TrimSpace(opts.Token) == "" {
+		return nil, errors.New("github token is required")
+	}
+	owner, repo, err := splitRepo(opts.Repo)
+	if err != nil {
+		return nil, err
+	}
+	if opts.PRNumber <= 0 {
+		return nil, fmt.Errorf("invalid PR number %d: must be > 0", opts.PRNumber)
+	}
+
+	baseURL := strings.TrimRight(strings.TrimSpace(opts.BaseURL), "/")
+	if baseURL == "" {
+		baseURL = DefaultAPIBaseURL
+	}
+
+	client := opts.HTTPClient
+	if client == nil {
+		client = &http.Client{Timeout: defaultHTTPTimeout}
+	}
+
+	marker := CommentMarker(opts.MarkerKey)
+	body := opts.Body
+	if !strings.Contains(body, marker) {
+		body = marker + "\n" + body
+	}
+
+	existingID, err := findStickyComment(ctx, client, baseURL, opts.Token, owner, repo, opts.PRNumber, marker)
+	if err != nil {
+		return nil, err
+	}
+
+	payload, err := json.Marshal(commentPayload{Body: body})
+	if err != nil {
+		return nil, fmt.Errorf("marshal comment body: %w", err)
+	}
+
+	var (
+		method   string
+		endpoint string
+		updated  bool
+	)
+	if existingID > 0 {
+		method = http.MethodPatch
+		endpoint = fmt.Sprintf("%s/repos/%s/%s/issues/comments/%d",
+			baseURL, url.PathEscape(owner), url.PathEscape(repo), existingID)
+		updated = true
+	} else {
+		method = http.MethodPost
+		endpoint = fmt.Sprintf("%s/repos/%s/%s/issues/%d/comments",
+			baseURL, url.PathEscape(owner), url.PathEscape(repo), opts.PRNumber)
+		updated = false
+	}
+
+	req, err := http.NewRequestWithContext(ctx, method, endpoint, bytes.NewReader(payload))
+	if err != nil {
+		return nil, fmt.Errorf("build %s comment request: %w", method, err)
+	}
+	setGitHubHeaders(req, opts.Token)
+	req.Header.Set("Content-Type", "application/json")
+
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("%s %s: %w", method, endpoint, err)
+	}
+	defer resp.Body.Close()
+
+	respBody, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return nil, fmt.Errorf("read comment response: %w", err)
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, fmt.Errorf("github %s %s failed with status %d: %s",
+			method, endpoint, resp.StatusCode, truncateErrorBody(respBody))
+	}
+
+	var saved githubComment
+	if err := json.Unmarshal(respBody, &saved); err != nil {
+		return nil, fmt.Errorf("decode github comment response: %w", err)
+	}
+
+	return &CommentResult{
+		CommentID: saved.ID,
+		HTMLURL:   saved.HTMLURL,
+		Updated:   updated,
+	}, nil
+}
+
+func findStickyComment(
+	ctx context.Context,
+	client *http.Client,
+	baseURL, token, owner, repo string,
+	prNumber int,
+	marker string,
+) (int64, error) {
+	for page := 1; page <= maxCommentPages; page++ {
+		endpoint := fmt.Sprintf("%s/repos/%s/%s/issues/%d/comments?per_page=%d&page=%d",
+			baseURL, url.PathEscape(owner), url.PathEscape(repo), prNumber, commentsPerPage, page)
+
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+		if err != nil {
+			return 0, fmt.Errorf("build list comments request: %w", err)
+		}
+		setGitHubHeaders(req, token)
+
+		resp, err := client.Do(req)
+		if err != nil {
+			return 0, fmt.Errorf("GET %s: %w", endpoint, err)
+		}
+
+		respBody, readErr := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+		resp.Body.Close()
+		if readErr != nil {
+			return 0, fmt.Errorf("read list comments response: %w", readErr)
+		}
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			return 0, fmt.Errorf("github GET %s failed with status %d: %s",
+				endpoint, resp.StatusCode, truncateErrorBody(respBody))
+		}
+
+		var comments []githubComment
+		if err := json.Unmarshal(respBody, &comments); err != nil {
+			return 0, fmt.Errorf("decode github comments page %d: %w", page, err)
+		}
+
+		for _, c := range comments {
+			if strings.Contains(c.Body, marker) {
+				return c.ID, nil
+			}
+		}
+
+		if len(comments) < commentsPerPage {
+			break
+		}
+	}
+	return 0, nil
+}
+
+// FetchGitHubOIDCToken requests a short-lived GitHub Actions OIDC JWT from the
+// Actions ID token endpoint (typically ACTIONS_ID_TOKEN_REQUEST_URL).
+func FetchGitHubOIDCToken(ctx context.Context, requestURL, requestToken, audience string, client *http.Client) (string, error) {
+	requestURL = strings.TrimSpace(requestURL)
+	if requestURL == "" {
+		return "", errors.New("github OIDC request URL is required")
+	}
+	if strings.TrimSpace(requestToken) == "" {
+		return "", errors.New("github OIDC request token is required")
+	}
+
+	u, err := url.Parse(requestURL)
+	if err != nil {
+		return "", fmt.Errorf("parse OIDC request URL: %w", err)
+	}
+	if strings.TrimSpace(audience) != "" {
+		q := u.Query()
+		q.Set("audience", audience)
+		u.RawQuery = q.Encode()
+	}
+
+	if client == nil {
+		client = &http.Client{Timeout: defaultHTTPTimeout}
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
+	if err != nil {
+		return "", fmt.Errorf("build OIDC token request: %w", err)
+	}
+	req.Header.Set("Authorization", "Bearer "+requestToken)
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set("User-Agent", userAgent)
+
+	resp, err := client.Do(req)
+	if err != nil {
+		return "", fmt.Errorf("fetch github OIDC token: %w", err)
+	}
+	defer resp.Body.Close()
+
+	respBody, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return "", fmt.Errorf("read OIDC token response: %w", err)
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return "", fmt.Errorf("github OIDC token request failed with status %d: %s",
+			resp.StatusCode, truncateErrorBody(respBody))
+	}
+
+	var tokenResp struct {
+		Value string `json:"value"`
+	}
+	if err := json.Unmarshal(respBody, &tokenResp); err != nil {
+		return "", fmt.Errorf("decode OIDC token response: %w", err)
+	}
+	if strings.TrimSpace(tokenResp.Value) == "" {
+		return "", errors.New("github OIDC token response contained empty value")
+	}
+	return tokenResp.Value, nil
+}
+
+// PushOptions configures uploading a scrubbed bundle to a Lutine review server.
+type PushOptions struct {
+	ServerURL   string
+	BearerToken string
+	AuthType    string // "oidc" or "token"
+	Bundle      *bundle.Bundle
+	HTTPClient  *http.Client
+}
+
+// PushResult holds the review server response from uploading a bundle.
+type PushResult struct {
+	BundleID string `json:"bundle_id"`
+	ViewURL  string `json:"view_url"`
+	Status   string `json:"status"`
+}
+
+// PushBundle uploads a scrubbed bundle.v1.json payload to POST {ServerURL}/api/v1/bundles.
+func PushBundle(ctx context.Context, opts PushOptions) (*PushResult, error) {
+	serverURL := strings.TrimRight(strings.TrimSpace(opts.ServerURL), "/")
+	if serverURL == "" {
+		return nil, errors.New("server URL is required")
+	}
+	if opts.Bundle == nil {
+		return nil, errors.New("bundle is required")
+	}
+
+	payload, err := json.Marshal(opts.Bundle)
+	if err != nil {
+		return nil, fmt.Errorf("marshal bundle: %w", err)
+	}
+
+	endpoint := serverURL + "/api/v1/bundles"
+	client := opts.HTTPClient
+	if client == nil {
+		client = &http.Client{Timeout: defaultHTTPTimeout}
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(payload))
+	if err != nil {
+		return nil, fmt.Errorf("build push bundle request: %w", err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set("User-Agent", userAgent)
+	if strings.TrimSpace(opts.BearerToken) != "" {
+		req.Header.Set("Authorization", "Bearer "+opts.BearerToken)
+	}
+	if strings.TrimSpace(opts.AuthType) != "" {
+		req.Header.Set("X-Lutine-Auth-Type", opts.AuthType)
+	}
+
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("POST %s: %w", endpoint, err)
+	}
+	defer resp.Body.Close()
+
+	respBody, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return nil, fmt.Errorf("read push bundle response: %w", err)
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, fmt.Errorf("push bundle to %s failed with status %d: %s",
+			endpoint, resp.StatusCode, truncateErrorBody(respBody))
+	}
+
+	res := &PushResult{}
+	trimmed := bytes.TrimSpace(respBody)
+	if len(trimmed) > 0 {
+		if err := json.Unmarshal(trimmed, res); err != nil {
+			return nil, fmt.Errorf("decode push bundle response: %w", err)
+		}
+	}
+	if res.Status == "" {
+		res.Status = strings.ToLower(http.StatusText(resp.StatusCode))
+	}
+	return res, nil
+}
+
+func setGitHubHeaders(req *http.Request, token string) {
+	req.Header.Set("Accept", "application/vnd.github+json")
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("X-GitHub-Api-Version", githubAPIVersion)
+	req.Header.Set("User-Agent", userAgent)
+}
+
+func splitRepo(repo string) (string, string, error) {
+	repo = strings.TrimSpace(repo)
+	parts := strings.Split(repo, "/")
+	if len(parts) != 2 || strings.TrimSpace(parts[0]) == "" || strings.TrimSpace(parts[1]) == "" {
+		return "", "", fmt.Errorf("invalid repo %q: expected owner/name", repo)
+	}
+	if strings.ContainsAny(parts[0], " \t\r\n") || strings.ContainsAny(parts[1], " \t\r\n") {
+		return "", "", fmt.Errorf("invalid repo %q: whitespace not allowed", repo)
+	}
+	return parts[0], parts[1], nil
+}
+
+func truncateErrorBody(b []byte) string {
+	s := strings.TrimSpace(string(b))
+	if s == "" {
+		return "<empty body>"
+	}
+	if len(s) > maxErrorBodyBytes {
+		return s[:maxErrorBodyBytes] + "...(truncated)"
+	}
+	return s
+}

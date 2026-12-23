@@ -1,0 +1,5 @@
+/lutine
+/preview.html
+*.tfplan
+*.out
+.DS_Store

@@ -1,0 +1,220 @@
+package plan
+
+import (
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+)
+
+func TestLoadReaderAndLoadFile(t *testing.T) {
+	validJSON := `{
+		"format_version": "1.2",
+		"terraform_version": "1.9.0",
+		"resource_changes": [
+			{
+				"address": "aws_instance.web",
+				"type": "aws_instance",
+				"name": "web",
+				"change": {
+					"actions": ["delete", "create"],
+					"before": {"availability_zone": "us-east-1a"},
+					"after": {"availability_zone": "us-east-1b"},
+					"replace_paths": [
+						["ebs_block_device", 0, "volume_size"],
+						["availability_zone"]
+					]
+				}
+			}
+		],
+		"output_changes": {
+			"ip": {
+				"actions": ["create"],
+				"before": null,
+				"after": "1.2.3.4"
+			}
+		}
+	}`
+
+	t.Run("valid LoadReader", func(t *testing.T) {
+		p, n, err := LoadReader(strings.NewReader(validJSON))
+		if err != nil {
+			t.Fatalf("LoadReader failed: %v", err)
+		}
+		if n != len(validJSON) {
+			t.Errorf("expected %d bytes, got %d", len(validJSON), n)
+		}
+		if p.FormatVersion != "1.2" {
+			t.Errorf("expected format_version 1.2, got %q", p.FormatVersion)
+		}
+		if len(p.ResourceChanges) != 1 {
+			t.Fatalf("expected 1 resource change, got %d", len(p.ResourceChanges))
+		}
+		gotPaths := FormatReplacePaths(p.ResourceChanges[0].Change.ReplacePaths)
+		wantPaths := []string{"availability_zone", "ebs_block_device[0].volume_size"}
+		if !slices.Equal(gotPaths, wantPaths) {
+			t.Errorf("FormatReplacePaths = %v, want %v", gotPaths, wantPaths)
+		}
+	})
+
+	t.Run("valid LoadFile", func(t *testing.T) {
+		dir := t.TempDir()
+		fp := filepath.Join(dir, "plan.json")
+		if err := os.WriteFile(fp, []byte(validJSON), 0o600); err != nil {
+			t.Fatalf("write temp plan: %v", err)
+		}
+		p, n, err := LoadFile(fp)
+		if err != nil {
+			t.Fatalf("LoadFile failed: %v", err)
+		}
+		if n != len(validJSON) {
+			t.Errorf("expected %d bytes, got %d", len(validJSON), n)
+		}
+		if p.TerraformVersion != "1.9.0" {
+			t.Errorf("expected terraform_version 1.9.0, got %q", p.TerraformVersion)
+		}
+	})
+
+	t.Run("invalid JSON", func(t *testing.T) {
+		_, _, err := LoadReader(strings.NewReader(`{"format_version":`))
+		if err == nil {
+			t.Fatal("expected error for invalid JSON, got nil")
+		}
+	})
+
+	t.Run("non-plan JSON missing format_version and changes", func(t *testing.T) {
+		_, _, err := LoadReader(strings.NewReader(`{"hello": "world"}`))
+		if err == nil {
+			t.Fatal("expected error for non-plan JSON, got nil")
+		}
+	})
+
+	t.Run("missing file", func(t *testing.T) {
+		_, _, err := LoadFile(filepath.Join(t.TempDir(), "does-not-exist.json"))
+		if err == nil {
+			t.Fatal("expected error for missing file, got nil")
+		}
+	})
+}
+
+func TestActionKind(t *testing.T) {
+	tests := []struct {
+		name    string
+		actions []string
+		want    string
+	}{
+		{name: "create", actions: []string{"create"}, want: "create"},
+		{name: "update", actions: []string{"update"}, want: "update"},
+		{name: "delete", actions: []string{"delete"}, want: "delete"},
+		{name: "delete-create replace", actions: []string{"delete", "create"}, want: "replace"},
+		{name: "create-delete replace", actions: []string{"create", "delete"}, want: "replace"},
+		{name: "no-op", actions: []string{"no-op"}, want: "no-op"},
+		{name: "read", actions: []string{"read"}, want: "read"},
+		{name: "forget", actions: []string{"forget"}, want: "forget"},
+		{name: "empty slice", actions: []string{}, want: "no-op"},
+		{name: "nil slice", actions: nil, want: "no-op"},
+		{name: "unknown action", actions: []string{"import"}, want: "import"},
+		{name: "unknown multi action", actions: []string{"refresh", "update"}, want: "refresh"},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := ActionKind(tc.actions); got != tc.want {
+				t.Errorf("ActionKind(%v) = %q, want %q", tc.actions, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestIsMutating(t *testing.T) {
+	tests := []struct {
+		action string
+		want   bool
+	}{
+		{"create", true},
+		{"update", true},
+		{"delete", true},
+		{"replace", true},
+		{"forget", true},
+		{"no-op", false},
+		{"read", false},
+		{"", false},
+		{"unknown", false},
+	}
+
+	for _, tc := range tests {
+		if got := IsMutating(tc.action); got != tc.want {
+			t.Errorf("IsMutating(%q) = %v, want %v", tc.action, got, tc.want)
+		}
+	}
+}
+
+func TestFormatReplacePaths(t *testing.T) {
+	tests := []struct {
+		name  string
+		paths [][]any
+		want  []string
+	}{
+		{
+			name:  "nil input",
+			paths: nil,
+			want:  nil,
+		},
+		{
+			name:  "empty input",
+			paths: [][]any{},
+			want:  nil,
+		},
+		{
+			name: "nested keys and float64/int indices sorted and deduplicated",
+			paths: [][]any{
+				{"ebs_block_device", float64(0), "volume_size"},
+				{"availability_zone"},
+				{"ebs_block_device", 0, "volume_size"},
+				{"network_interface", int64(2), "subnet_id"},
+				{"tags", "env"},
+			},
+			want: []string{
+				"availability_zone",
+				"ebs_block_device[0].volume_size",
+				"network_interface[2].subnet_id",
+				"tags.env",
+			},
+		},
+		{
+			name: "leading numeric index",
+			paths: [][]any{
+				{0, "name"},
+				{float64(1), float64(2), "id"},
+			},
+			want: []string{
+				"[0].name",
+				"[1][2].id",
+			},
+		},
+		{
+			name: "empty paths and empty segments handled cleanly",
+			paths: [][]any{
+				{},
+				{""},
+				{nil, ""},
+				{"a", "", "b"},
+				{"", "c", nil, float64(3)},
+			},
+			want: []string{
+				"a.b",
+				"c[3]",
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := FormatReplacePaths(tc.paths)
+			if !slices.Equal(got, tc.want) {
+				t.Errorf("FormatReplacePaths(%v) = %v, want %v", tc.paths, got, tc.want)
+			}
+		})
+	}
+}

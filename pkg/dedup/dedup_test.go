@@ -1,0 +1,441 @@
+package dedup
+
+import (
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/lutine-dev/lutine/pkg/bundle"
+	"github.com/lutine-dev/lutine/pkg/config"
+	"github.com/lutine-dev/lutine/pkg/plan"
+	"github.com/lutine-dev/lutine/pkg/render"
+	"github.com/lutine-dev/lutine/pkg/risk"
+	"github.com/lutine-dev/lutine/pkg/scrub"
+)
+
+func TestEndToEndMultiRegionDedupAndRisk(t *testing.T) {
+	fixtures := []string{
+		filepath.Join("..", "..", "testdata", "prod-eu-west-1.json"),
+		filepath.Join("..", "..", "testdata", "prod-us-east-1.json"),
+	}
+
+	var inputs []ProjectInput
+	for _, f := range fixtures {
+		p, rawBytes, err := plan.LoadFile(f)
+		if err != nil {
+			t.Fatalf("LoadFile(%s): %v", f, err)
+		}
+		name := strings.TrimSuffix(filepath.Base(f), ".json")
+		inputs = append(inputs, ProjectInput{
+			Name:     name,
+			Scrubbed: scrub.Plan(p, scrub.Options{}),
+			RawBytes: rawBytes,
+		})
+	}
+
+	b := Build(inputs, bundle.Context{
+		Repo:     "acme/infra",
+		PRNumber: 42,
+		Runner:   "atlantis",
+	})
+
+	// The two regional nomad_job plans share an identical image bump and must collapse into 1 DiffGroup.
+	nomadGroups := 0
+	for _, g := range b.DiffGroups {
+		if g.ResourceType == "nomad_job" {
+			nomadGroups++
+			if len(g.Members) != 2 {
+				t.Errorf("expected 2 members in deduplicated nomad_job group, got %d", len(g.Members))
+			}
+		}
+	}
+	if nomadGroups != 1 {
+		t.Errorf("expected 1 deduplicated nomad_job group, got %d", nomadGroups)
+	}
+
+	// Simultaneous prod multi-region workload update must raise critical multi-region-prod-change.
+	if b.Summary.MaxRisk != risk.Critical {
+		t.Errorf("expected max risk critical, got %s", b.Summary.MaxRisk)
+	}
+	foundMultiRegion := false
+	for _, rf := range b.RiskFindings {
+		if rf.RuleID == "multi-region-prod-change" {
+			foundMultiRegion = true
+		}
+	}
+	if !foundMultiRegion {
+		t.Errorf("expected multi-region-prod-change finding, got %+v", b.RiskFindings)
+	}
+
+	// Render Markdown & HTML and ensure no leaked fixture secrets exist.
+	md := render.RenderMarkdown(b, render.MarkdownOptions{AtlantisMarkers: true})
+	if !strings.Contains(md, render.AtlantisStartMarker) || !strings.Contains(md, "multi-region-prod-change") {
+		t.Errorf("unexpected markdown output:\n%s", md)
+	}
+	if strings.Contains(md, "AKIAIOSFODNN7EXAMPLE") || strings.Contains(md, "super-secret-prod-token") {
+		t.Fatalf("secret leaked into rendered markdown:\n%s", md)
+	}
+
+	htmlOut, err := render.RenderHTML(b)
+	if err != nil {
+		t.Fatalf("RenderHTML: %v", err)
+	}
+	if !strings.Contains(htmlOut, "acme/infra #42") {
+		t.Errorf("expected repo/PR title in HTML output")
+	}
+}
+
+func TestOutputChanges(t *testing.T) {
+	pB := &plan.Plan{
+		FormatVersion:    "1.2",
+		TerraformVersion: "1.9.0",
+		OutputChanges: map[string]plan.Change{
+			"zeta_url": {
+				Actions: []string{"create"},
+				Before:  nil,
+				After:   "https://zeta.example.com",
+			},
+			"alpha_secret": {
+				Actions:         []string{"update"},
+				Before:          "old-secret-token-value",
+				After:           "new-secret-token-value",
+				BeforeSensitive: true,
+				AfterSensitive:  true,
+			},
+			"noop_output": {
+				Actions: []string{"no-op"},
+				Before:  "same",
+				After:   "same",
+			},
+		},
+	}
+	pA := &plan.Plan{
+		FormatVersion:    "1.2",
+		TerraformVersion: "1.9.0",
+		OutputChanges: map[string]plan.Change{
+			"endpoints": {
+				Actions: []string{"update"},
+				Before:  map[string]any{"api": "https://v1", "metrics": "https://m1"},
+				After:   map[string]any{"api": "https://v2", "metrics": "https://m2"},
+			},
+		},
+	}
+
+	b := Build([]ProjectInput{
+		{Name: "proj-b-us-east-1", Scrubbed: scrub.Plan(pB, scrub.Options{})},
+		{Name: "proj-a-eu-west-1", Scrubbed: scrub.Plan(pA, scrub.Options{})},
+	}, bundle.Context{})
+
+	if b.Summary.OutputsChanged != 3 {
+		t.Fatalf("Summary.OutputsChanged = %d, want 3", b.Summary.OutputsChanged)
+	}
+	if b.Summary.ProjectsChanged != 2 {
+		t.Fatalf("Summary.ProjectsChanged = %d, want 2", b.Summary.ProjectsChanged)
+	}
+	if len(b.OutputChanges) != 3 {
+		t.Fatalf("len(OutputChanges) = %d, want 3", len(b.OutputChanges))
+	}
+
+	// Sorted by (Project, Name).
+	if b.OutputChanges[0].Project != "proj-a-eu-west-1" || b.OutputChanges[0].Name != "endpoints" {
+		t.Fatalf("unexpected OutputChanges[0]: %+v", b.OutputChanges[0])
+	}
+	if b.OutputChanges[0].Diff.Path != "endpoints" || b.OutputChanges[0].Diff.UnifiedDiff == "" {
+		t.Fatalf("expected multi-key output diff with Path=endpoints and UnifiedDiff, got %+v", b.OutputChanges[0].Diff)
+	}
+
+	if b.OutputChanges[1].Project != "proj-b-us-east-1" || b.OutputChanges[1].Name != "alpha_secret" {
+		t.Fatalf("unexpected OutputChanges[1]: %+v", b.OutputChanges[1])
+	}
+	if !b.OutputChanges[1].Sensitive || !b.OutputChanges[1].Diff.Sensitive {
+		t.Fatalf("expected alpha_secret to be marked sensitive: %+v", b.OutputChanges[1])
+	}
+	if strings.Contains(b.OutputChanges[1].Diff.Before, "old-secret") || strings.Contains(b.OutputChanges[1].Diff.After, "new-secret") {
+		t.Fatalf("secret leaked into output diff: %+v", b.OutputChanges[1].Diff)
+	}
+
+	if b.OutputChanges[2].Project != "proj-b-us-east-1" || b.OutputChanges[2].Name != "zeta_url" || b.OutputChanges[2].Diff.Path != "zeta_url" {
+		t.Fatalf("unexpected OutputChanges[2]: %+v", b.OutputChanges[2])
+	}
+}
+
+func TestResourceDriftAndDriftOnlyPlan(t *testing.T) {
+	driftPlanUS := &plan.Plan{
+		FormatVersion:    "1.2",
+		TerraformVersion: "1.9.0",
+		ResourceDrift: []plan.ResourceChange{
+			{
+				Address: "aws_security_group.edge",
+				Type:    "aws_security_group",
+				Name:    "edge",
+				Change: plan.Change{
+					Actions: []string{"update"},
+					Before:  map[string]any{"description": "edge-us-east-1-v1"},
+					After:   map[string]any{"description": "edge-us-east-1-manual"},
+				},
+			},
+			{
+				Address: "aws_instance.unchanged",
+				Type:    "aws_instance",
+				Name:    "unchanged",
+				Change: plan.Change{
+					Actions: []string{"no-op"},
+					Before:  map[string]any{"id": "i-1"},
+					After:   map[string]any{"id": "i-1"},
+				},
+			},
+		},
+	}
+	driftPlanEU := &plan.Plan{
+		FormatVersion:    "1.2",
+		TerraformVersion: "1.9.0",
+		ResourceDrift: []plan.ResourceChange{
+			{
+				Address: "aws_security_group.edge",
+				Type:    "aws_security_group",
+				Name:    "edge",
+				Change: plan.Change{
+					Actions: []string{"update"},
+					Before:  map[string]any{"description": "edge-eu-west-1-v1"},
+					After:   map[string]any{"description": "edge-eu-west-1-manual"},
+				},
+			},
+		},
+	}
+
+	b := Build([]ProjectInput{
+		{Name: "prod-us-east-1", Scrubbed: scrub.Plan(driftPlanUS, scrub.Options{})},
+		{Name: "prod-eu-west-1", Scrubbed: scrub.Plan(driftPlanEU, scrub.Options{})},
+	}, bundle.Context{})
+
+	if b.Summary.Drift != 2 {
+		t.Fatalf("Summary.Drift = %d, want 2", b.Summary.Drift)
+	}
+	if b.Summary.ProjectsChanged != 0 || b.Summary.Add != 0 || b.Summary.Change != 0 || b.Summary.Destroy != 0 || b.Summary.Replace != 0 {
+		t.Fatalf("drift-only plan must not increment mutation counts: %+v", b.Summary)
+	}
+	if len(b.DiffGroups) != 0 {
+		t.Fatalf("expected 0 DiffGroups for drift-only plan, got %d", len(b.DiffGroups))
+	}
+	if len(b.DriftGroups) != 1 {
+		t.Fatalf("expected 1 deduplicated DriftGroup, got %d", len(b.DriftGroups))
+	}
+	dg := b.DriftGroups[0]
+	if len(dg.Members) != 2 || dg.Risk != risk.High {
+		t.Fatalf("unexpected DriftGroup: %+v", dg)
+	}
+	if !dg.Parameterized || dg.AttrDiffs[0].After != "edge-<REGION>-manual" {
+		t.Fatalf("expected parameterized DriftGroup diff with <REGION>, got Parameterized=%v diffs=%+v", dg.Parameterized, dg.AttrDiffs)
+	}
+	for _, ps := range b.Projects {
+		if ps.Drift != 1 || ps.Add != 0 || ps.Change != 0 || ps.Destroy != 0 || ps.Replace != 0 {
+			t.Fatalf("unexpected ProjectSummary for drift-only project: %+v", ps)
+		}
+	}
+}
+
+func TestReplacePathsPropagation(t *testing.T) {
+	mkPlan := func(region string, extraPath []any) *plan.Plan {
+		rps := [][]any{{"ebs_block_device", 0, "volume_size"}}
+		if extraPath != nil {
+			rps = append(rps, extraPath)
+		}
+		return &plan.Plan{
+			FormatVersion: "1.2",
+			ResourceChanges: []plan.ResourceChange{
+				{
+					Address: "aws_instance.app",
+					Type:    "aws_instance",
+					Name:    "app",
+					Change: plan.Change{
+						Actions:      []string{"delete", "create"},
+						Before:       map[string]any{"availability_zone": region + "a", "ebs_block_device": []any{map[string]any{"volume_size": 50}}},
+						After:        map[string]any{"availability_zone": region + "b", "ebs_block_device": []any{map[string]any{"volume_size": 100}}},
+						ReplacePaths: rps,
+					},
+				},
+			},
+		}
+	}
+
+	b := Build([]ProjectInput{
+		{Name: "prod-us-east-1", Scrubbed: scrub.Plan(mkPlan("us-east-1", nil), scrub.Options{})},
+		{Name: "prod-eu-west-1", Scrubbed: scrub.Plan(mkPlan("eu-west-1", []any{"availability_zone"}), scrub.Options{})},
+	}, bundle.Context{})
+
+	if len(b.DiffGroups) != 1 {
+		t.Fatalf("expected 1 deduplicated DiffGroup, got %d", len(b.DiffGroups))
+	}
+	got := b.DiffGroups[0].ReplacePaths
+	if len(got) != 2 || got[0] != "availability_zone" || got[1] != "ebs_block_device[0].volume_size" {
+		t.Fatalf("unexpected ReplacePaths: %v", got)
+	}
+}
+
+func TestMultiRegionDiffNormalization(t *testing.T) {
+	mkPlan := func(region string) *plan.Plan {
+		return &plan.Plan{
+			FormatVersion: "1.2",
+			ResourceChanges: []plan.ResourceChange{
+				{
+					Address: "aws_s3_bucket.logs",
+					Type:    "aws_s3_bucket",
+					Name:    "logs",
+					Change: plan.Change{
+						Actions: []string{"update"},
+						Before:  map[string]any{"bucket": "acme-logs-" + region + "-v1"},
+						After:   map[string]any{"bucket": "acme-logs-" + region + "-v2"},
+					},
+				},
+			},
+		}
+	}
+
+	// Single-region plan should NOT parameterize.
+	single := Build([]ProjectInput{
+		{Name: "prod-us-east-1", Scrubbed: scrub.Plan(mkPlan("us-east-1"), scrub.Options{})},
+	}, bundle.Context{})
+	if single.DiffGroups[0].Parameterized {
+		t.Fatalf("single-region group should not be parameterized")
+	}
+	if single.DiffGroups[0].AttrDiffs[0].After != "acme-logs-us-east-1-v2" {
+		t.Fatalf("single-region diff should retain concrete region, got %q", single.DiffGroups[0].AttrDiffs[0].After)
+	}
+
+	// Multi-region plan collapses and replaces representative region with <REGION>.
+	multi := Build([]ProjectInput{
+		{Name: "prod-us-east-1", Scrubbed: scrub.Plan(mkPlan("us-east-1"), scrub.Options{})},
+		{Name: "prod-eu-west-1", Scrubbed: scrub.Plan(mkPlan("eu-west-1"), scrub.Options{})},
+	}, bundle.Context{})
+	if len(multi.DiffGroups) != 1 {
+		t.Fatalf("expected 1 collapsed group, got %d", len(multi.DiffGroups))
+	}
+	g := multi.DiffGroups[0]
+	if !g.Parameterized {
+		t.Fatalf("expected multi-region group to set Parameterized=true")
+	}
+	if g.AttrDiffs[0].Before != "acme-logs-<REGION>-v1" || g.AttrDiffs[0].After != "acme-logs-<REGION>-v2" {
+		t.Fatalf("expected <REGION> normalized AttrDiffs, got %+v", g.AttrDiffs[0])
+	}
+}
+
+func TestBuildWithConfig(t *testing.T) {
+	cfg := &config.Config{
+		Environments: []config.EnvironmentRule{
+			{Name: "production", Match: []string{"live"}},
+		},
+		Regions: config.RegionConfig{
+			Patterns: []string{`(?i)\bdc-[a-z]{2}\d+\b`},
+			Overrides: map[string]config.ProjectOverride{
+				"payments-core": {
+					Region:      "dc-eu2",
+					Environment: "production",
+				},
+			},
+		},
+		Risk: config.RiskConfig{
+			WorkloadResources: []string{"custom_app_service"},
+			Overrides: []config.RiskOverride{
+				{
+					ResourceType: "aws_ssm_*",
+					Actions:      []string{"update"},
+					Risk:         "high",
+					Reason:       "SSM parameter changes require approval",
+				},
+			},
+		},
+	}
+
+	p1 := &plan.Plan{
+		FormatVersion: "1.2",
+		ResourceChanges: []plan.ResourceChange{
+			{
+				Address: "custom_app_service.api",
+				Type:    "custom_app_service",
+				Name:    "api",
+				Change: plan.Change{
+					Actions: []string{"update"},
+					Before:  map[string]any{"image": "app:v1", "dc": "dc-us1"},
+					After:   map[string]any{"image": "app:v2", "dc": "dc-us1"},
+				},
+			},
+			{
+				Address: "aws_ssm_parameter.flag",
+				Type:    "aws_ssm_parameter",
+				Name:    "flag",
+				Change: plan.Change{
+					Actions: []string{"update"},
+					Before:  map[string]any{"value": "off"},
+					After:   map[string]any{"value": "on"},
+				},
+			},
+		},
+	}
+	p2 := &plan.Plan{
+		FormatVersion: "1.2",
+		ResourceChanges: []plan.ResourceChange{
+			{
+				Address: "custom_app_service.api",
+				Type:    "custom_app_service",
+				Name:    "api",
+				Change: plan.Change{
+					Actions: []string{"update"},
+					Before:  map[string]any{"image": "app:v1", "dc": "dc-eu2"},
+					After:   map[string]any{"image": "app:v2", "dc": "dc-eu2"},
+				},
+			},
+		},
+	}
+
+	b := BuildWithConfig([]ProjectInput{
+		{Name: "live-dc-us1", Scrubbed: scrub.Plan(p1, scrub.Options{})},
+		{Name: "payments-core", Scrubbed: scrub.Plan(p2, scrub.Options{})},
+	}, bundle.Context{}, cfg)
+
+	// Verify region & environment detection from custom pattern, environment rule, and override.
+	projByName := make(map[string]bundle.ProjectSummary)
+	for _, ps := range b.Projects {
+		projByName[ps.Name] = ps
+	}
+	if ps := projByName["live-dc-us1"]; ps.Region != "dc-us1" || ps.Environment != "production" {
+		t.Fatalf("unexpected live-dc-us1 metadata: %+v", ps)
+	}
+	if ps := projByName["payments-core"]; ps.Region != "dc-eu2" || ps.Environment != "production" {
+		t.Fatalf("unexpected payments-core metadata: %+v", ps)
+	}
+
+	// Verify wildcard risk override applied to aws_ssm_parameter.
+	foundSSM := false
+	foundCustomWorkload := false
+	for _, g := range b.DiffGroups {
+		if g.ResourceType == "aws_ssm_parameter" {
+			foundSSM = true
+			if g.Risk != risk.High || !strings.Contains(strings.Join(g.RiskReasons, "; "), "SSM parameter changes require approval") {
+				t.Fatalf("expected SSM override to high with reason, got %+v", g)
+			}
+		}
+		if g.ResourceType == "custom_app_service" {
+			foundCustomWorkload = true
+			if g.Risk != risk.Medium || len(g.Members) != 2 {
+				t.Fatalf("expected deduplicated medium-risk custom workload, got %+v", g)
+			}
+		}
+	}
+	if !foundSSM || !foundCustomWorkload {
+		t.Fatalf("missing expected groups: foundSSM=%v foundCustomWorkload=%v", foundSSM, foundCustomWorkload)
+	}
+
+	// Custom workload across 2 production regions triggers critical multi-region-prod-change.
+	if b.Summary.MaxRisk != risk.Critical {
+		t.Fatalf("expected MaxRisk=critical from custom multi-region prod workload, got %q", b.Summary.MaxRisk)
+	}
+	foundMultiRegionCrit := false
+	for _, rf := range b.RiskFindings {
+		if rf.RuleID == "multi-region-prod-change" && rf.Severity == risk.Critical {
+			foundMultiRegionCrit = true
+		}
+	}
+	if !foundMultiRegionCrit {
+		t.Fatalf("expected critical multi-region-prod-change finding, got %+v", b.RiskFindings)
+	}
+}
