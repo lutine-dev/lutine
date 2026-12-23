@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -567,10 +568,16 @@ func TestExampleGitHubActionsWorkflowScrubsBeforeUpload(t *testing.T) {
 		t.Fatalf("expected workflow to upload and consume `.scrubbed.json` artifacts")
 	}
 	if strings.Contains(s, "uses: ./") {
-		t.Fatalf("example workflow must not reference local `uses: ./`; pin a released lutine-dev/lutine@vX.Y.Z tag")
+		t.Fatalf("example workflow must not reference local `uses: ./`; pin a released lutine-dev/lutine commit")
 	}
-	if !strings.Contains(s, "uses: lutine-dev/lutine@v") {
-		t.Fatalf("expected example workflow to reference `uses: lutine-dev/lutine@v...`")
+	if !strings.Contains(s, "uses: lutine-dev/lutine@") {
+		t.Fatalf("expected example workflow to use the lutine-dev/lutine action")
+	}
+	pinned := regexp.MustCompile(`@[0-9a-f]{40} # v\d+\.\d+\.\d+$`)
+	for _, line := range strings.Split(s, "\n") {
+		if strings.Contains(line, "uses: ") && !pinned.MatchString(line) {
+			t.Errorf("action must be pinned as `@<commit SHA> # vX.Y.Z`: %s", strings.TrimSpace(line))
+		}
 	}
 }
 
