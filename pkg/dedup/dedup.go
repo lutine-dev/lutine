@@ -25,6 +25,8 @@ type ProjectInput struct {
 	Environment string
 	Scrubbed    *scrub.ScrubbedPlan
 	RawBytes    int
+	PlanDigest  string
+	Paranoid    bool
 }
 
 var (
@@ -95,7 +97,17 @@ func BuildWithConfig(inputs []ProjectInput, ctx bundle.Context, cfg *config.Conf
 	var incompleteTargets []string
 	incompleteProjects := 0
 
-	for _, in := range inputs {
+	sortedInputs := make([]ProjectInput, len(inputs))
+	copy(sortedInputs, inputs)
+	sort.SliceStable(sortedInputs, func(i, j int) bool {
+		return sortedInputs[i].Name < sortedInputs[j].Name
+	})
+
+	allParanoid := len(sortedInputs) > 0
+	for _, in := range sortedInputs {
+		if !in.Paranoid {
+			allParanoid = false
+		}
 		reg := in.Region
 		env := in.Environment
 		if cfg != nil {
@@ -120,6 +132,7 @@ func BuildWithConfig(inputs []ProjectInput, ctx bundle.Context, cfg *config.Conf
 			Region:           reg,
 			Environment:      env,
 			TerraformVersion: in.Scrubbed.Plan.TerraformVersion,
+			PlanDigest:       in.PlanDigest,
 			RawBytes:         in.RawBytes,
 		}
 		if in.Scrubbed.Plan.IsIncomplete() {
@@ -238,6 +251,19 @@ func BuildWithConfig(inputs []ProjectInput, ctx bundle.Context, cfg *config.Conf
 		b.Projects = append(b.Projects, ps)
 	}
 
+	b.Paranoid = allParanoid
+	if len(b.ScrubReport.Findings) > 1 {
+		sort.Slice(b.ScrubReport.Findings, func(i, j int) bool {
+			if b.ScrubReport.Findings[i].Resource != b.ScrubReport.Findings[j].Resource {
+				return b.ScrubReport.Findings[i].Resource < b.ScrubReport.Findings[j].Resource
+			}
+			if b.ScrubReport.Findings[i].Path != b.ScrubReport.Findings[j].Path {
+				return b.ScrubReport.Findings[i].Path < b.ScrubReport.Findings[j].Path
+			}
+			return b.ScrubReport.Findings[i].RuleID < b.ScrubReport.Findings[j].RuleID
+		})
+	}
+
 	b.DiffGroups = finalizeGroups(groupMap)
 	if len(driftGroupMap) > 0 {
 		b.DriftGroups = finalizeGroups(driftGroupMap)
@@ -320,7 +346,7 @@ func addResourceToGroupMap(
 	rLevel, rReasons := risk.EvaluateResourceActionsWithConfig(rc.Type, act, actionsCopy, attrDiffs, cfg)
 	replacePaths := plan.FormatReplacePaths(rc.Change.ReplacePaths)
 
-	fp := fingerprintChange(rc.Type, act, actionsCopy, attrDiffs, project, reg)
+	fp := fingerprintChange(rc.Type, act, actionsCopy, replacePaths, attrDiffs, project, reg)
 	member := bundle.Member{
 		Project:      project,
 		Region:       reg,
@@ -398,6 +424,17 @@ func finalizeGroups(groupMap map[string]*groupEntry) []bundle.DiffGroup {
 			normProject = entry.repProject
 		}
 		if normRegion != "" || normProject != "" {
+			if len(g.ReplacePaths) > 0 {
+				var normReplace []string
+				for _, rp := range g.ReplacePaths {
+					nr := normalizeTokens(rp, normProject, normRegion)
+					if nr != rp {
+						g.Parameterized = true
+					}
+					normReplace = mergeUniqueSorted(normReplace, []string{nr})
+				}
+				g.ReplacePaths = normReplace
+			}
 			for i := range g.AttrDiffs {
 				d := &g.AttrDiffs[i]
 				nb := normalizeTokens(d.Before, normProject, normRegion)
@@ -556,25 +593,35 @@ func mergeUniqueSorted(existing, add []string) []string {
 	return out
 }
 
-func fingerprintChange(resourceType, action string, actions []string, diffs []semantic.AttrDiff, project, region string) string {
+func fingerprintChange(resourceType, action string, actions, replacePaths []string, diffs []semantic.AttrDiff, project, region string) string {
 	type normAttr struct {
-		Path   string
-		Action string
-		Format string
-		Before string
-		After  string
-		Diff   string
+		Path              string
+		Action            string
+		Format            string
+		Before            string
+		After             string
+		Diff              string
+		Sensitive         bool `json:",omitempty"`
+		ForcesReplacement bool `json:",omitempty"`
 	}
 	norm := make([]normAttr, 0, len(diffs))
 	for _, d := range diffs {
 		norm = append(norm, normAttr{
-			Path:   d.Path,
-			Action: d.Action,
-			Format: d.Format,
-			Before: normalizeTokens(d.Before, project, region),
-			After:  normalizeTokens(d.After, project, region),
-			Diff:   normalizeTokens(d.UnifiedDiff, project, region),
+			Path:              d.Path,
+			Action:            d.Action,
+			Format:            d.Format,
+			Before:            normalizeTokens(d.Before, project, region),
+			After:             normalizeTokens(d.After, project, region),
+			Diff:              normalizeTokens(d.UnifiedDiff, project, region),
+			Sensitive:         d.Sensitive,
+			ForcesReplacement: d.ForcesReplacement,
 		})
+	}
+	var normReplace []string
+	if len(replacePaths) > 0 {
+		for _, rp := range replacePaths {
+			normReplace = mergeUniqueSorted(normReplace, []string{normalizeTokens(rp, project, region)})
+		}
 	}
 	var seq []string
 	if action == "replace" || action == plan.ActionUnsupported {
@@ -584,8 +631,9 @@ func fingerprintChange(resourceType, action string, actions []string, diffs []se
 		T string
 		A string
 		S []string `json:"S,omitempty"`
+		R []string `json:"R,omitempty"`
 		D []normAttr
-	}{T: resourceType, A: action, S: seq, D: norm})
+	}{T: resourceType, A: action, S: seq, R: normReplace, D: norm})
 	sum := sha256.Sum256(raw)
 	return hex.EncodeToString(sum[:12])
 }

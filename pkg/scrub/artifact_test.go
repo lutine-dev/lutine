@@ -41,6 +41,7 @@ func TestArtifactRoundTripAndRawPlanDetection(t *testing.T) {
 	}
 	res := Plan(p, Options{})
 	wrapped := NewArtifact("prod-eu-west-1", "eu-west-1", "production", rawBytes, Options{}, res)
+	wrapped.PlanDigest = "sha256:" + strings.Repeat("a", 64)
 
 	encoded, err := json.Marshal(wrapped)
 	if err != nil {
@@ -62,6 +63,9 @@ func TestArtifactRoundTripAndRawPlanDetection(t *testing.T) {
 	}
 	if parsed.RawBytes != rawBytes {
 		t.Errorf("raw_bytes = %d, want %d", parsed.RawBytes, rawBytes)
+	}
+	if parsed.PlanDigest != wrapped.PlanDigest {
+		t.Errorf("plan_digest = %q, want %q", parsed.PlanDigest, wrapped.PlanDigest)
 	}
 	if !reflect.DeepEqual(parsed.Report, res.Report) {
 		t.Errorf("report mismatch:\ngot:  %+v\nwant: %+v", parsed.Report, res.Report)
@@ -93,6 +97,11 @@ func TestParseArtifactRejectsInvalidAndUnsupported(t *testing.T) {
 			name: "negative raw_bytes",
 			raw:  `{"schema_version":"scrubbed-plan.v1","raw_bytes":-5,"plan":{"format_version":"1.2"}}`,
 			want: "raw_bytes must be >= 0",
+		},
+		{
+			name: "invalid plan_digest",
+			raw:  `{"schema_version":"scrubbed-plan.v1","plan_digest":"not-a-digest","plan":{"format_version":"1.2"}}`,
+			want: "invalid plan_digest",
 		},
 		{
 			name: "unsupported plan format_version",

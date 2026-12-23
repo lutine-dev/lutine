@@ -43,7 +43,9 @@ The core architectural split is a **Zero-Secret-Egress trust boundary**:
 Decoupling the CLI and server through a strict, versioned JSON schema (`pkg/bundle`) means:
 - The **server performs zero Terraform/HCL parsing** and never requires cloud credentials.
 - Any team can inspect the exact JSON payload (`render --format json`) before enabling `push`.
-- `plan_hash` is computed deterministically over canonical `diff_groups`, `risk_findings`, and `projects`, allowing downstream approvals and compliance exports to bind to an exact reviewed diff.
+- `plan_hash` is computed deterministically over canonical `diff_groups`, `drift_groups`, `output_changes`, `risk_findings`, `paranoid` mode, and canonical `projects` (excluding transport metrics such as `raw_bytes`, `compact_bytes`, and `plan_digest`), giving a whitespace-independent identifier for the scrubbed review.
+- Optional `v1` fields (`projects[].plan_digest`, `context.author`, `paranoid`, `incomplete`, and `deferred_changes`) support Phase 2/3 compliance audit trails, active-author attribution, and incomplete-plan gating without breaking `bundle.v1.json` compatibility.
+- Public Go packages under `pkg/` (`bundle`, `plan`, `scrub`, `semantic`, `dedup`, `risk`, `config`, `render`) expose the contract and core pipeline, while CLI-only GitHub/push HTTP transport lives under `internal/github`.
 
 ## Runner Integration Patterns
 

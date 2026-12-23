@@ -2,6 +2,7 @@ package dedup
 
 import (
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -235,11 +236,7 @@ func TestResourceDriftAndDriftOnlyPlan(t *testing.T) {
 }
 
 func TestReplacePathsPropagation(t *testing.T) {
-	mkPlan := func(region string, extraPath []any) *plan.Plan {
-		rps := [][]any{{"ebs_block_device", 0, "volume_size"}}
-		if extraPath != nil {
-			rps = append(rps, extraPath)
-		}
+	mkPlan := func(region string, rps [][]any) *plan.Plan {
 		return &plan.Plan{
 			FormatVersion: "1.2",
 			ResourceChanges: []plan.ResourceChange{
@@ -258,9 +255,10 @@ func TestReplacePathsPropagation(t *testing.T) {
 		}
 	}
 
+	// Matching replace_paths (even in different order in the raw plan) merge into 1 group.
 	b := Build([]ProjectInput{
-		{Name: "prod-us-east-1", Scrubbed: scrub.Plan(mkPlan("us-east-1", nil), scrub.Options{})},
-		{Name: "prod-eu-west-1", Scrubbed: scrub.Plan(mkPlan("eu-west-1", []any{"availability_zone"}), scrub.Options{})},
+		{Name: "prod-us-east-1", Scrubbed: scrub.Plan(mkPlan("us-east-1", [][]any{{"ebs_block_device", 0, "volume_size"}, {"availability_zone"}}), scrub.Options{})},
+		{Name: "prod-eu-west-1", Scrubbed: scrub.Plan(mkPlan("eu-west-1", [][]any{{"availability_zone"}, {"ebs_block_device", 0, "volume_size"}}), scrub.Options{})},
 	}, bundle.Context{})
 
 	if len(b.DiffGroups) != 1 {
@@ -269,6 +267,20 @@ func TestReplacePathsPropagation(t *testing.T) {
 	got := b.DiffGroups[0].ReplacePaths
 	if len(got) != 2 || got[0] != "availability_zone" || got[1] != "ebs_block_device[0].volume_size" {
 		t.Fatalf("unexpected ReplacePaths: %v", got)
+	}
+	for _, ad := range b.DiffGroups[0].AttrDiffs {
+		if !ad.ForcesReplacement {
+			t.Errorf("expected attr %s ForcesReplacement=true", ad.Path)
+		}
+	}
+
+	// Differing replace_paths stay in separate groups so replacement causes are never misattributed.
+	bSplit := Build([]ProjectInput{
+		{Name: "prod-us-east-1", Scrubbed: scrub.Plan(mkPlan("us-east-1", [][]any{{"ebs_block_device", 0, "volume_size"}}), scrub.Options{})},
+		{Name: "prod-eu-west-1", Scrubbed: scrub.Plan(mkPlan("eu-west-1", [][]any{{"ebs_block_device", 0, "volume_size"}, {"availability_zone"}}), scrub.Options{})},
+	}, bundle.Context{})
+	if len(bSplit.DiffGroups) != 2 {
+		t.Fatalf("expected 2 DiffGroups when replace_paths differ, got %d", len(bSplit.DiffGroups))
 	}
 }
 
@@ -647,4 +659,142 @@ environments:
 			t.Fatalf("expected critical multi-region-prod-change for custom production name 'prod', got %+v", b.RiskFindings)
 		}
 	})
+}
+
+func TestReplacementMetadataOrderIndependence(t *testing.T) {
+	mkPlan := func(replaceAttr string) *plan.Plan {
+		return &plan.Plan{
+			FormatVersion: "1.2",
+			ResourceChanges: []plan.ResourceChange{
+				{
+					Address: "aws_instance.web",
+					Type:    "aws_instance",
+					Name:    "web",
+					Change: plan.Change{
+						Actions:      []string{"delete", "create"},
+						Before:       map[string]any{"attr_a": "1", "attr_b": "3"},
+						After:        map[string]any{"attr_a": "2", "attr_b": "4"},
+						ReplacePaths: [][]any{{replaceAttr}},
+					},
+				},
+			},
+		}
+	}
+
+	inA := ProjectInput{
+		Name:       "staging-eu-west-1",
+		Scrubbed:   scrub.Plan(mkPlan("attr_a"), scrub.Options{}),
+		RawBytes:   100,
+		PlanDigest: bundle.DigestBytes([]byte("plan-a")),
+	}
+	inB := ProjectInput{
+		Name:       "staging-us-east-1",
+		Scrubbed:   scrub.Plan(mkPlan("attr_b"), scrub.Options{}),
+		RawBytes:   200,
+		PlanDigest: bundle.DigestBytes([]byte("plan-b")),
+	}
+
+	// Finding #8: identical attribute diffs with different replace_paths must stay
+	// in separate groups with accurate ForcesReplacement flags, and reversing input
+	// order must produce identical DiffGroups and PlanHash.
+	bForward := Build([]ProjectInput{inA, inB}, bundle.Context{})
+	bReverse := Build([]ProjectInput{inB, inA}, bundle.Context{})
+
+	if err := bForward.Validate(); err != nil {
+		t.Fatalf("bForward.Validate(): %v", err)
+	}
+	if err := bReverse.Validate(); err != nil {
+		t.Fatalf("bReverse.Validate(): %v", err)
+	}
+	if len(bForward.DiffGroups) != 2 {
+		t.Fatalf("expected 2 groups for distinct replace_paths, got %d: %+v", len(bForward.DiffGroups), bForward.DiffGroups)
+	}
+	if bForward.PlanHash != bReverse.PlanHash {
+		t.Fatalf("plan_hash changed when input order reversed: %s vs %s", bForward.PlanHash, bReverse.PlanHash)
+	}
+	if !reflect.DeepEqual(bForward.DiffGroups, bReverse.DiffGroups) {
+		t.Fatalf("DiffGroups changed when input order reversed:\nforward: %+v\nreverse: %+v", bForward.DiffGroups, bReverse.DiffGroups)
+	}
+
+	for _, g := range bForward.DiffGroups {
+		if len(g.Members) != 1 || len(g.ReplacePaths) != 1 {
+			t.Fatalf("expected 1 member and 1 replace_path per group, got members=%d replace_paths=%v", len(g.Members), g.ReplacePaths)
+		}
+		wantPath := g.ReplacePaths[0]
+		for _, ad := range g.AttrDiffs {
+			wantForce := ad.Path == wantPath
+			if ad.ForcesReplacement != wantForce {
+				t.Errorf("group %s attr %s ForcesReplacement=%v, want %v", g.Members[0].Project, ad.Path, ad.ForcesReplacement, wantForce)
+			}
+		}
+	}
+
+	// Two inputs with identical replace_paths still collapse into 1 group regardless of order.
+	inB2 := ProjectInput{
+		Name:     "staging-us-east-1",
+		Scrubbed: scrub.Plan(mkPlan("attr_a"), scrub.Options{}),
+		RawBytes: 300,
+	}
+	bMerged1 := Build([]ProjectInput{inA, inB2}, bundle.Context{})
+	bMerged2 := Build([]ProjectInput{inB2, inA}, bundle.Context{})
+	if len(bMerged1.DiffGroups) != 1 || len(bMerged1.DiffGroups[0].Members) != 2 {
+		t.Fatalf("expected identical replace_paths to merge into 1 group of 2 members, got %+v", bMerged1.DiffGroups)
+	}
+	if bMerged1.PlanHash != bMerged2.PlanHash {
+		t.Fatalf("merged plan_hash differed on order reversal: %s vs %s", bMerged1.PlanHash, bMerged2.PlanHash)
+	}
+}
+
+func TestBundleOptionalFieldsPlanDigestAndParanoid(t *testing.T) {
+	p := &plan.Plan{
+		FormatVersion: "1.2",
+		ResourceChanges: []plan.ResourceChange{
+			{
+				Address: "aws_instance.app",
+				Type:    "aws_instance",
+				Name:    "app",
+				Change: plan.Change{
+					Actions: []string{"update"},
+					Before:  map[string]any{"instance_type": "t3.small"},
+					After:   map[string]any{"instance_type": "t3.medium"},
+				},
+			},
+		},
+	}
+
+	bCompact := Build([]ProjectInput{
+		{
+			Name:       "dev-eu-west-1",
+			Scrubbed:   scrub.Plan(p, scrub.Options{Paranoid: true}),
+			RawBytes:   512,
+			PlanDigest: bundle.DigestBytes([]byte(`{"compact":true}`)),
+			Paranoid:   true,
+		},
+	}, bundle.Context{Author: "alice"})
+
+	bPretty := Build([]ProjectInput{
+		{
+			Name:       "dev-eu-west-1",
+			Scrubbed:   scrub.Plan(p, scrub.Options{Paranoid: true}),
+			RawBytes:   4096,
+			PlanDigest: bundle.DigestBytes([]byte("{\n  \"compact\": true\n}\n")),
+			Paranoid:   true,
+		},
+	}, bundle.Context{Author: "bob"})
+
+	if err := bCompact.Validate(); err != nil {
+		t.Fatalf("bCompact.Validate(): %v", err)
+	}
+	if !bCompact.Paranoid {
+		t.Errorf("expected bCompact.Paranoid=true")
+	}
+	if bCompact.Context.Author != "alice" {
+		t.Errorf("Context.Author = %q, want alice", bCompact.Context.Author)
+	}
+	if bCompact.Projects[0].PlanDigest == bPretty.Projects[0].PlanDigest {
+		t.Errorf("expected distinct raw plan_digest values")
+	}
+	if bCompact.PlanHash != bPretty.PlanHash {
+		t.Errorf("expected identical plan_hash regardless of raw_bytes/plan_digest/author: %s vs %s", bCompact.PlanHash, bPretty.PlanHash)
+	}
 }

@@ -10,12 +10,13 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 
+	"github.com/lutine-dev/lutine/internal/github"
 	"github.com/lutine-dev/lutine/pkg/bundle"
 	"github.com/lutine-dev/lutine/pkg/config"
 	"github.com/lutine-dev/lutine/pkg/dedup"
-	"github.com/lutine-dev/lutine/pkg/github"
 	"github.com/lutine-dev/lutine/pkg/plan"
 	"github.com/lutine-dev/lutine/pkg/render"
 	"github.com/lutine-dev/lutine/pkg/risk"
@@ -111,6 +112,7 @@ type buildPlanFlags struct {
 	repo        string
 	prNum       int
 	commitSHA   string
+	author      string
 	runner      string
 	configPath  string
 	paranoid    bool
@@ -123,6 +125,7 @@ func registerBuildFlags(fs *flag.FlagSet, bf *buildPlanFlags) {
 	fs.StringVar(&bf.repo, "repo", "", "Repository name (e.g. org/infra)")
 	fs.IntVar(&bf.prNum, "pr", 0, "Pull request number")
 	fs.StringVar(&bf.commitSHA, "commit", "", "Commit SHA")
+	fs.StringVar(&bf.author, "author", "", "PR or commit author username (e.g. GitHub login)")
 	fs.StringVar(&bf.runner, "runner", "", "Runner name (atlantis, github-actions, spacelift, etc.)")
 	fs.StringVar(&bf.configPath, "config", "", "Path to .lutine.yaml config file (auto-discovered if present)")
 	fs.BoolVar(&bf.paranoid, "paranoid", false, "Replace all scalar leaf values with type/length placeholders")
@@ -245,6 +248,8 @@ func loadAndBuildBundle(bf *buildPlanFlags, positional []string, stdin io.Reader
 				Environment: art.Environment,
 				Scrubbed:    scrubbed,
 				RawBytes:    rawBytes,
+				PlanDigest:  art.PlanDigest,
+				Paranoid:    art.Paranoid || bf.paranoid,
 			})
 			continue
 		}
@@ -271,9 +276,11 @@ func loadAndBuildBundle(bf *buildPlanFlags, positional []string, stdin io.Reader
 
 		scrubbed := scrub.Plan(p, scrub.Options{Paranoid: bf.paranoid})
 		inputs = append(inputs, dedup.ProjectInput{
-			Name:     name,
-			Scrubbed: scrubbed,
-			RawBytes: rawBytes,
+			Name:       name,
+			Scrubbed:   scrubbed,
+			RawBytes:   rawBytes,
+			PlanDigest: bundle.DigestBytes(raw),
+			Paranoid:   bf.paranoid,
 		})
 	}
 
@@ -281,6 +288,7 @@ func loadAndBuildBundle(bf *buildPlanFlags, positional []string, stdin io.Reader
 		Repo:      bf.repo,
 		PRNumber:  bf.prNum,
 		CommitSHA: bf.commitSHA,
+		Author:    strings.TrimSpace(bf.author),
 		Runner:    bf.runner,
 	}, cfg)
 
@@ -444,7 +452,7 @@ func runPush(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	token := fs.String("token", "", "Static bearer token for server auth (default: LUTINE_TOKEN env)")
 	useOIDC := fs.Bool("oidc", false, "Authenticate via GitHub Actions OIDC (ACTIONS_ID_TOKEN_REQUEST_URL/TOKEN)")
 	oidcAudience := fs.String("oidc-audience", "", "OIDC token audience (defaults to --server)")
-	bundlePath := fs.String("bundle", "", "Push an existing scrubbed bundle.v1.json file instead of reading raw plans")
+	bundlePath := fs.String("bundle", "", "Push a prebuilt, trusted scrubbed bundle.v1.json (validated before upload; incompatible with raw-plan flags)")
 
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -464,15 +472,17 @@ func runPush(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 		err error
 	)
 	if *bundlePath != "" {
+		if err := checkBundleFlagConflicts(fs); err != nil {
+			return err
+		}
 		raw, err := os.ReadFile(*bundlePath)
 		if err != nil {
 			return fmt.Errorf("read bundle %s: %w", *bundlePath, err)
 		}
-		var loaded bundle.Bundle
-		if err := json.Unmarshal(raw, &loaded); err != nil {
-			return fmt.Errorf("parse bundle %s: %w", *bundlePath, err)
+		b, err = bundle.Parse(raw)
+		if err != nil {
+			return fmt.Errorf("invalid bundle %s: %w", *bundlePath, err)
 		}
-		b = &loaded
 		cfg, err = config.LoadOptional(bf.configPath)
 		if err != nil {
 			return err
@@ -539,6 +549,33 @@ func runPush(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	return nil
 }
 
+func checkBundleFlagConflicts(fs *flag.FlagSet) error {
+	incompatible := map[string]bool{
+		"plan":     true,
+		"project":  true,
+		"repo":     true,
+		"pr":       true,
+		"commit":   true,
+		"author":   true,
+		"runner":   true,
+		"paranoid": true,
+	}
+	var conflicts []string
+	fs.Visit(func(f *flag.Flag) {
+		if incompatible[f.Name] {
+			conflicts = append(conflicts, "--"+f.Name)
+		}
+	})
+	sort.Strings(conflicts)
+	if fs.NArg() > 0 {
+		conflicts = append(conflicts, "positional plan arguments")
+	}
+	if len(conflicts) > 0 {
+		return fmt.Errorf("--bundle cannot be combined with raw-plan flags (%s); omit --bundle to build from plans or pass only --bundle for a trusted prebuilt bundle", strings.Join(conflicts, ", "))
+	}
+	return nil
+}
+
 func projectNameFromPath(pth string) string {
 	base := filepath.Base(pth)
 	for _, suffix := range []string{".scrubbed.json", ".tfplan.json"} {
@@ -566,17 +603,23 @@ func runScrub(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	}
 
 	var (
-		p        *plan.Plan
-		rawBytes int
-		err      error
-		inPath   string
+		raw    []byte
+		err    error
+		inPath string
 	)
 	if fs.NArg() == 0 || fs.Arg(0) == "-" {
-		p, rawBytes, err = plan.LoadReader(stdin)
+		raw, err = io.ReadAll(stdin)
+		if err != nil {
+			return fmt.Errorf("read stdin: %w", err)
+		}
 	} else {
 		inPath = fs.Arg(0)
-		p, rawBytes, err = plan.LoadFile(inPath)
+		raw, err = os.ReadFile(inPath)
+		if err != nil {
+			return fmt.Errorf("open plan %s: %w", inPath, err)
+		}
 	}
+	p, rawBytes, err := plan.LoadReader(bytes.NewReader(raw))
 	if err != nil {
 		return err
 	}
@@ -589,19 +632,20 @@ func runScrub(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	opts := scrub.Options{Paranoid: *paranoid}
 	res := scrub.Plan(p, opts)
 	art := scrub.NewArtifact(proj, *region, *environment, rawBytes, opts, res)
+	art.PlanDigest = bundle.DigestBytes(raw)
 
-	raw, err := json.MarshalIndent(art, "", "  ")
+	outBytes, err := json.MarshalIndent(art, "", "  ")
 	if err != nil {
 		return err
 	}
-	raw = append(raw, '\n')
+	outBytes = append(outBytes, '\n')
 
 	if *outPath != "" {
-		if err := os.WriteFile(*outPath, raw, 0o644); err != nil {
+		if err := os.WriteFile(*outPath, outBytes, 0o644); err != nil {
 			return fmt.Errorf("write %s: %w", *outPath, err)
 		}
 	} else {
-		_, _ = stdout.Write(raw)
+		_, _ = stdout.Write(outBytes)
 	}
 
 	fmt.Fprintf(stderr, "scrubbed: project=%s sensitive_masked=%d sensitive_changes=%d secondary_redactions=%d fail_closed=%d\n",

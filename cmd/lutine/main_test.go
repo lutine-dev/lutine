@@ -11,8 +11,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/lutine-dev/lutine/internal/github"
 	"github.com/lutine-dev/lutine/pkg/bundle"
-	"github.com/lutine-dev/lutine/pkg/github"
 	"github.com/lutine-dev/lutine/pkg/scrub"
 )
 
@@ -566,6 +566,12 @@ func TestExampleGitHubActionsWorkflowScrubsBeforeUpload(t *testing.T) {
 	if !strings.Contains(s, ".scrubbed.json") {
 		t.Fatalf("expected workflow to upload and consume `.scrubbed.json` artifacts")
 	}
+	if strings.Contains(s, "uses: ./") {
+		t.Fatalf("example workflow must not reference local `uses: ./`; pin a released lutine-dev/lutine@vX.Y.Z tag")
+	}
+	if !strings.Contains(s, "uses: lutine-dev/lutine@v") {
+		t.Fatalf("expected example workflow to reference `uses: lutine-dev/lutine@v...`")
+	}
 }
 
 func TestRunRenderAllFourReplacementVariantsAndUnsupportedActions(t *testing.T) {
@@ -1005,4 +1011,203 @@ func TestRunRenderStrictConfigAndFailOnNoneOff(t *testing.T) {
 			t.Fatalf("expected exit 0 with --fail-on %s overriding config fail_on, got %d (stderr: %s)", offVal, code, errBuf.String())
 		}
 	}
+}
+
+func TestRunRenderWhitespaceInvariantHashAndOptionalFields(t *testing.T) {
+	f1, _ := fixturePaths(t)
+	raw, err := os.ReadFile(f1)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var compactBuf, prettyBuf bytes.Buffer
+	if err := json.Compact(&compactBuf, raw); err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Indent(&prettyBuf, raw, "", "    "); err != nil {
+		t.Fatal(err)
+	}
+
+	tmpDir := t.TempDir()
+	compactPath := filepath.Join(tmpDir, "compact.json")
+	prettyPath := filepath.Join(tmpDir, "pretty.json")
+	if err := os.WriteFile(compactPath, compactBuf.Bytes(), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(prettyPath, prettyBuf.Bytes(), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var outCompact, outPretty, errBuf bytes.Buffer
+	if code := run([]string{
+		"render", "--format", "json", "--author", "octocat", "--paranoid",
+		"--plan", "prod-eu-west-1=" + compactPath,
+	}, strings.NewReader(""), &outCompact, &errBuf); code != 0 {
+		t.Fatalf("compact render exited %d: %s", code, errBuf.String())
+	}
+	errBuf.Reset()
+	if code := run([]string{
+		"render", "--format", "json", "--author", "octocat", "--paranoid",
+		"--plan", "prod-eu-west-1=" + prettyPath,
+	}, strings.NewReader(""), &outPretty, &errBuf); code != 0 {
+		t.Fatalf("pretty render exited %d: %s", code, errBuf.String())
+	}
+
+	bCompact, err := bundle.Parse(outCompact.Bytes())
+	if err != nil {
+		t.Fatalf("bundle.Parse(compact): %v", err)
+	}
+	bPretty, err := bundle.Parse(outPretty.Bytes())
+	if err != nil {
+		t.Fatalf("bundle.Parse(pretty): %v", err)
+	}
+
+	if bCompact.PlanHash != bPretty.PlanHash {
+		t.Errorf("plan_hash depended on input whitespace: compact=%s pretty=%s", bCompact.PlanHash, bPretty.PlanHash)
+	}
+	if bCompact.Projects[0].RawBytes == bPretty.Projects[0].RawBytes {
+		t.Errorf("expected distinct raw_bytes between compact and pretty inputs")
+	}
+	if bCompact.Projects[0].PlanDigest != bundle.DigestBytes(compactBuf.Bytes()) {
+		t.Errorf("compact plan_digest = %q, want %q", bCompact.Projects[0].PlanDigest, bundle.DigestBytes(compactBuf.Bytes()))
+	}
+	if bPretty.Projects[0].PlanDigest != bundle.DigestBytes(prettyBuf.Bytes()) {
+		t.Errorf("pretty plan_digest = %q, want %q", bPretty.Projects[0].PlanDigest, bundle.DigestBytes(prettyBuf.Bytes()))
+	}
+	if bCompact.Context.Author != "octocat" || !bCompact.Paranoid {
+		t.Errorf("expected author=octocat paranoid=true, got author=%q paranoid=%v", bCompact.Context.Author, bCompact.Paranoid)
+	}
+}
+
+func TestRunPushBundleValidationAndFlagConflicts(t *testing.T) {
+	f1, f2 := fixturePaths(t)
+	tmpDir := t.TempDir()
+	validBundlePath := filepath.Join(tmpDir, "bundle.v1.json")
+
+	var out, errBuf bytes.Buffer
+	if code := run([]string{
+		"render", "--format", "json", "--repo", "acme/infra", "--pr", "42", "--author", "octocat",
+		"--out", validBundlePath, f1, f2,
+	}, strings.NewReader(""), &out, &errBuf); code != 0 {
+		t.Fatalf("render valid bundle exited %d: %s", code, errBuf.String())
+	}
+
+	requests := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests++
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusCreated)
+		_, _ = w.Write([]byte(`{"bundle_id":"bnd_ok","view_url":"https://review.example.com/b/bnd_ok","status":"accepted"}`))
+	}))
+	defer srv.Close()
+
+	t.Run("accepts valid prebuilt bundle and enforces --fail-on", func(t *testing.T) {
+		requests = 0
+		out.Reset()
+		errBuf.Reset()
+		code := run([]string{
+			"push", "--server", srv.URL, "--token", "tok", "--bundle", validBundlePath, "--fail-on", "critical",
+		}, strings.NewReader(""), &out, &errBuf)
+		if code != 2 {
+			t.Fatalf("expected exit 2 on critical prebuilt bundle, got %d (stderr: %s)", code, errBuf.String())
+		}
+		if requests != 1 {
+			t.Fatalf("expected 1 upload request for valid bundle, got %d", requests)
+		}
+	})
+
+	t.Run("rejects tampered bundles before any upload", func(t *testing.T) {
+		rawValid, err := os.ReadFile(validBundlePath)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		cases := []struct {
+			name    string
+			mutate  func(b *bundle.Bundle)
+			wantErr string
+		}{
+			{
+				name: "bad schema version",
+				mutate: func(b *bundle.Bundle) {
+					b.SchemaVersion = "99"
+					b.PlanHash = bundle.ComputePlanHash(b)
+				},
+				wantErr: "unsupported bundle schema_version",
+			},
+			{
+				name: "stale plan_hash",
+				mutate: func(b *bundle.Bundle) {
+					b.DiffGroups[0].Risk = "low"
+				},
+				wantErr: "plan_hash mismatch",
+			},
+			{
+				name: "downgraded max_risk with recomputed hash",
+				mutate: func(b *bundle.Bundle) {
+					b.Summary.MaxRisk = "low"
+					b.PlanHash = bundle.ComputePlanHash(b)
+				},
+				wantErr: "summary.max_risk mismatch",
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				var b bundle.Bundle
+				if err := json.Unmarshal(rawValid, &b); err != nil {
+					t.Fatal(err)
+				}
+				tc.mutate(&b)
+				tamperedBytes, _ := json.Marshal(&b)
+				tamperedPath := filepath.Join(tmpDir, strings.ReplaceAll(tc.name, " ", "_")+".json")
+				if err := os.WriteFile(tamperedPath, tamperedBytes, 0o644); err != nil {
+					t.Fatal(err)
+				}
+
+				requests = 0
+				out.Reset()
+				errBuf.Reset()
+				code := run([]string{"push", "--server", srv.URL, "--bundle", tamperedPath}, strings.NewReader(""), &out, &errBuf)
+				if code != 1 {
+					t.Fatalf("expected exit 1 for %s, got %d (stderr: %s)", tc.name, code, errBuf.String())
+				}
+				if requests != 0 {
+					t.Fatalf("tampered bundle must never be uploaded (got %d requests)", requests)
+				}
+				if !strings.Contains(errBuf.String(), tc.wantErr) {
+					t.Errorf("stderr = %q, want substring %q", errBuf.String(), tc.wantErr)
+				}
+			})
+		}
+	})
+
+	t.Run("rejects incompatible raw-plan flags with --bundle", func(t *testing.T) {
+		flagCases := [][]string{
+			{"push", "--server", srv.URL, "--bundle", validBundlePath, f1},
+			{"push", "--server", srv.URL, "--bundle", validBundlePath, "--plan", f1},
+			{"push", "--server", srv.URL, "--bundle", validBundlePath, "--project", "p1"},
+			{"push", "--server", srv.URL, "--bundle", validBundlePath, "--repo", "acme/infra"},
+			{"push", "--server", srv.URL, "--bundle", validBundlePath, "--pr", "42"},
+			{"push", "--server", srv.URL, "--bundle", validBundlePath, "--commit", "deadbeef"},
+			{"push", "--server", srv.URL, "--bundle", validBundlePath, "--author", "octocat"},
+			{"push", "--server", srv.URL, "--bundle", validBundlePath, "--runner", "github-actions"},
+			{"push", "--server", srv.URL, "--bundle", validBundlePath, "--paranoid"},
+		}
+		for _, args := range flagCases {
+			requests = 0
+			out.Reset()
+			errBuf.Reset()
+			code := run(args, strings.NewReader(""), &out, &errBuf)
+			if code != 1 {
+				t.Errorf("args=%v: expected exit 1, got %d (stderr: %s)", args, code, errBuf.String())
+			}
+			if requests != 0 {
+				t.Errorf("args=%v: expected 0 upload requests, got %d", args, requests)
+			}
+			if !strings.Contains(errBuf.String(), "--bundle cannot be combined with raw-plan flags") {
+				t.Errorf("args=%v: unexpected stderr: %s", args, errBuf.String())
+			}
+		}
+	})
 }

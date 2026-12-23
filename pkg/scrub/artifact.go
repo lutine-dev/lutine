@@ -24,6 +24,7 @@ type Artifact struct {
 	Environment   string     `json:"environment,omitempty"`
 	Paranoid      bool       `json:"paranoid,omitempty"`
 	RawBytes      int        `json:"raw_bytes,omitempty"`
+	PlanDigest    string     `json:"plan_digest,omitempty"`
 	Plan          *plan.Plan `json:"plan"`
 	Report        Report     `json:"scrub_report"`
 }
@@ -75,7 +76,24 @@ func ParseArtifact(raw []byte) (*Artifact, bool, error) {
 	if art.RawBytes < 0 {
 		return nil, true, fmt.Errorf("invalid scrubbed plan artifact: raw_bytes must be >= 0")
 	}
+	if art.PlanDigest != "" && !isValidSHA256Digest(art.PlanDigest) {
+		return nil, true, fmt.Errorf("invalid scrubbed plan artifact: invalid plan_digest %q", art.PlanDigest)
+	}
 	return &art, true, nil
+}
+
+func isValidSHA256Digest(s string) bool {
+	hexPart, ok := strings.CutPrefix(s, "sha256:")
+	if !ok || len(hexPart) != 64 {
+		return false
+	}
+	for i := 0; i < len(hexPart); i++ {
+		c := hexPart[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
 }
 
 func copyBoolPtr(b *bool) *bool {

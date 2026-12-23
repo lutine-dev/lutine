@@ -1,6 +1,7 @@
 package bundle
 
 import (
+	"encoding/json"
 	"strings"
 	"testing"
 	"time"
@@ -9,13 +10,19 @@ import (
 )
 
 func sampleBundle() *Bundle {
-	return &Bundle{
+	b := &Bundle{
 		SchemaVersion: SchemaVersion,
 		GeneratedAt:   time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC),
-		Context:       Context{Repo: "acme/infra", PRNumber: 10},
+		Context:       Context{Repo: "acme/infra", PRNumber: 10, Author: "octocat"},
 		Summary: Summary{
-			ProjectsTotal: 1,
-			CompactBytes:  1024,
+			ProjectsTotal:   1,
+			ProjectsChanged: 1,
+			Change:          1,
+			Drift:           1,
+			OutputsChanged:  1,
+			MaxRisk:         "high",
+			RawBytes:        4096,
+			CompactBytes:    1024,
 		},
 		DiffGroups: []DiffGroup{
 			{
@@ -55,9 +62,20 @@ func sampleBundle() *Bundle {
 			{RuleID: "security-boundary-change", Severity: "high", Message: "1 boundary modified", Targets: []string{"prod-us-east-1:aws_security_group.api"}},
 		},
 		Projects: []ProjectSummary{
-			{Name: "prod-us-east-1", Region: "us-east-1", Environment: "production", Change: 1, Drift: 1, OutputsChanged: 1},
+			{
+				Name:           "prod-us-east-1",
+				Region:         "us-east-1",
+				Environment:    "production",
+				PlanDigest:     DigestBytes([]byte(`{"format_version":"1.2"}`)),
+				Change:         1,
+				Drift:          1,
+				OutputsChanged: 1,
+				RawBytes:       4096,
+			},
 		},
 	}
+	b.PlanHash = ComputePlanHash(b)
+	return b
 }
 
 func TestComputePlanHashDeterminism(t *testing.T) {
@@ -67,20 +85,33 @@ func TestComputePlanHashDeterminism(t *testing.T) {
 	b2.Summary.CompactBytes = 99999
 	b2.Summary.RawBytes = 55555
 	b2.Context.CommitSHA = "deadbeef"
+	b2.Context.Author = "another-author"
+	// Finding #9: pretty-printing changes raw_bytes and raw plan_digest,
+	// but must NOT change the canonical scrubbed review plan_hash.
+	b2.Projects[0].RawBytes = 98765
+	b2.Projects[0].PlanDigest = DigestBytes([]byte("{\n  \"format_version\": \"1.2\"\n}\n"))
 
 	h1 := ComputePlanHash(b1)
 	h2 := ComputePlanHash(b2)
 
-	if !strings.HasPrefix(h1, "sha256:") || len(h1) != len("sha256:")+64 {
+	if !IsValidSHA256Digest(h1) {
 		t.Fatalf("unexpected hash format: %q", h1)
 	}
 	if h1 != h2 {
-		t.Fatalf("expected identical hash across GeneratedAt/CompactBytes/Context changes, got %s vs %s", h1, h2)
+		t.Fatalf("expected identical hash across GeneratedAt/CompactBytes/RawBytes/PlanDigest/Context changes, got %s vs %s", h1, h2)
 	}
 }
 
 func TestComputePlanHashSensitivity(t *testing.T) {
 	base := ComputePlanHash(sampleBundle())
+
+	t.Run("Paranoid", func(t *testing.T) {
+		b := sampleBundle()
+		b.Paranoid = true
+		if h := ComputePlanHash(b); h == base {
+			t.Fatalf("expected hash to change when Paranoid changes")
+		}
+	})
 
 	t.Run("DiffGroups", func(t *testing.T) {
 		b := sampleBundle()
@@ -119,6 +150,123 @@ func TestComputePlanHashSensitivity(t *testing.T) {
 		b.Projects[0].Change = 2
 		if h := ComputePlanHash(b); h == base {
 			t.Fatalf("expected hash to change when Projects changes")
+		}
+	})
+}
+
+func TestParseAndValidate(t *testing.T) {
+	valid := sampleBundle()
+	raw, err := json.Marshal(valid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	parsed, err := Parse(raw)
+	if err != nil {
+		t.Fatalf("expected valid bundle to parse: %v", err)
+	}
+	if parsed.Context.Author != "octocat" {
+		t.Errorf("Context.Author = %q, want octocat", parsed.Context.Author)
+	}
+
+	cases := []struct {
+		name    string
+		mutate  func(b *Bundle)
+		wantErr string
+	}{
+		{
+			name: "unsupported schema version",
+			mutate: func(b *Bundle) {
+				b.SchemaVersion = "2"
+				b.PlanHash = ComputePlanHash(b)
+			},
+			wantErr: "unsupported bundle schema_version",
+		},
+		{
+			name: "missing plan_hash",
+			mutate: func(b *Bundle) {
+				b.PlanHash = ""
+			},
+			wantErr: "invalid or missing bundle plan_hash",
+		},
+		{
+			name: "tampered plan_hash",
+			mutate: func(b *Bundle) {
+				b.DiffGroups[0].AttrDiffs[0].After = "t3.2xlarge"
+			},
+			wantErr: "plan_hash mismatch",
+		},
+		{
+			name: "downgraded summary max_risk",
+			mutate: func(b *Bundle) {
+				b.Summary.MaxRisk = "low"
+			},
+			wantErr: "summary.max_risk mismatch",
+		},
+		{
+			name: "invalid summary max_risk",
+			mutate: func(b *Bundle) {
+				b.Summary.MaxRisk = "extreme"
+			},
+			wantErr: "invalid bundle summary.max_risk",
+		},
+		{
+			name: "summary counts mismatch",
+			mutate: func(b *Bundle) {
+				b.Summary.Change = 99
+			},
+			wantErr: "summary counts do not match",
+		},
+		{
+			name: "invalid project plan_digest",
+			mutate: func(b *Bundle) {
+				b.Projects[0].PlanDigest = "md5:deadbeef"
+			},
+			wantErr: "invalid plan_digest",
+		},
+		{
+			name: "deferred without incomplete flag",
+			mutate: func(b *Bundle) {
+				b.Projects[0].DeferredChanges = 1
+				b.Summary.DeferredChanges = 1
+				b.PlanHash = ComputePlanHash(b)
+			},
+			wantErr: "requires incomplete=true",
+		},
+		{
+			name: "empty group members",
+			mutate: func(b *Bundle) {
+				b.DiffGroups[0].Members = nil
+				b.PlanHash = ComputePlanHash(b)
+			},
+			wantErr: "at least one member is required",
+		},
+		{
+			name: "invalid finding severity",
+			mutate: func(b *Bundle) {
+				b.RiskFindings[0].Severity = "urgent"
+				b.PlanHash = ComputePlanHash(b)
+			},
+			wantErr: "invalid severity",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			b := sampleBundle()
+			tc.mutate(b)
+			err := b.Validate()
+			if err == nil {
+				t.Fatalf("expected error containing %q, got nil", tc.wantErr)
+			}
+			if !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("error = %q, want substring %q", err.Error(), tc.wantErr)
+			}
+		})
+	}
+
+	t.Run("reject trailing JSON tokens", func(t *testing.T) {
+		if _, err := Parse(append(raw, []byte(` {"extra":true}`)...)); err == nil || !strings.Contains(err.Error(), "trailing") {
+			t.Fatalf("expected trailing data error, got %v", err)
 		}
 	})
 }

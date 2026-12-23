@@ -63,10 +63,11 @@ To protect the risk gate against self-weakening pull requests:
 3. **Pin `--fail-on` in the workflow:** Pass an explicit `--fail-on <level>` (or `fail-on:` input in `action.yml`) in the protected CI workflow so changes to `defaults.fail_on` cannot relax the exit gate. Pass `--fail-on none` or `--fail-on off` only when intentionally disabling the gate for a specific non-gating command.
 4. **Fail-closed schema decoding:** Lutine decodes `.lutine.yaml` strictly (`KnownFields(true)`), rejecting misspelled or unknown keys (such as `defaults.fail-on`, `default:`, or `risk.override:`) with exit code `1` rather than silently ignoring them.
 
-## Plan Integrity (`plan_hash`)
+## Plan Integrity (`plan_hash` vs. `plan_digest`) & Prebuilt Bundles
 
-- Each `bundle.v1.json` carries a deterministic SHA-256 `plan_hash` over its canonical scrubbed diffs, risk findings, and project summaries.
-- In Phase 2, PR approvals and compliance audit records bind to `plan_hash`, ensuring the exact diff reviewed by a human matches what was approved (catching plan drift or re-plans between review and apply).
+- **`plan_hash` (canonical scrubbed review identifier):** Each `bundle.v1.json` carries a deterministic SHA-256 `plan_hash` over its canonical scrubbed diffs, drift, output changes, risk findings, paranoid mode flag, and canonical project summaries—excluding transport metrics (`raw_bytes`, `compact_bytes`, `plan_digest`), timestamps, and VCS context. Formatting/whitespace changes to the raw JSON input do not alter `plan_hash`.
+- **`plan_digest` (per-project raw input identity):** Each project entry optionally records `plan_digest` (`sha256:...` of the raw input plan JSON bytes before scrubbing, preserved through `scrubbed-plan.v1` fan-in). Use `plan_hash` to identify the exact scrubbed review and `plan_digest` (or an independent trusted runner artifact digest) when binding approval to a specific saved plan file.
+- **Prebuilt bundle uploads (`lutine push --bundle`):** Before uploading a prebuilt `bundle.v1.json`, Lutine validates `schema_version`, recomputes and checks `plan_hash`, verifies summary/project counts and `plan_digest` formatting, checks that `summary.max_risk` matches the highest severity across `diff_groups` and `risk_findings`, and rejects incompatible raw-plan flags (`--plan`, `--project`, `--repo`, `--pr`, `--commit`, `--author`, `--runner`, `--paranoid`, or positional plan files). Because a prebuilt bundle bypasses the local scrubber, **only pass trusted bundles produced by a local `lutine render` run in the same pipeline**—never pass an untrusted PR-supplied `bundle.v1.json`.
 
 ## Non-Goals (Security Scope)
 

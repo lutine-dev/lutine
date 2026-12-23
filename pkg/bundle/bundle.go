@@ -1,9 +1,14 @@
 package bundle
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"strings"
 	"time"
 
 	"github.com/lutine-dev/lutine/pkg/scrub"
@@ -18,6 +23,7 @@ type Bundle struct {
 	SchemaVersion string           `json:"schema_version"`
 	PlanHash      string           `json:"plan_hash"`
 	GeneratedAt   time.Time        `json:"generated_at"`
+	Paranoid      bool             `json:"paranoid,omitempty"`
 	Context       Context          `json:"context"`
 	Summary       Summary          `json:"summary"`
 	ScrubReport   scrub.Report     `json:"scrub_report"`
@@ -33,6 +39,7 @@ type Context struct {
 	Repo      string `json:"repo,omitempty"`
 	PRNumber  int    `json:"pr_number,omitempty"`
 	CommitSHA string `json:"commit_sha,omitempty"`
+	Author    string `json:"author,omitempty"`
 	Runner    string `json:"runner,omitempty"`
 }
 
@@ -105,6 +112,7 @@ type ProjectSummary struct {
 	Region           string `json:"region,omitempty"`
 	Environment      string `json:"environment,omitempty"`
 	TerraformVersion string `json:"terraform_version,omitempty"`
+	PlanDigest       string `json:"plan_digest,omitempty"`
 	Add              int    `json:"add"`
 	Change           int    `json:"change"`
 	Destroy          int    `json:"destroy"`
@@ -116,25 +124,293 @@ type ProjectSummary struct {
 	RawBytes         int    `json:"raw_bytes"`
 }
 
-// ComputePlanHash returns a deterministic SHA-256 digest of the canonical diffs and risk findings,
-// suitable for binding PR approvals and audit trails to an exact reviewed plan.
-func ComputePlanHash(b *Bundle) string {
-	type hashPayload struct {
-		SchemaVersion string           `json:"schema_version"`
-		DiffGroups    []DiffGroup      `json:"diff_groups"`
-		DriftGroups   []DiffGroup      `json:"drift_groups,omitempty"`
-		OutputChanges []OutputChange   `json:"output_changes,omitempty"`
-		RiskFindings  []RiskFinding    `json:"risk_findings,omitempty"`
-		Projects      []ProjectSummary `json:"projects"`
+// DigestBytes returns a formatted SHA-256 digest ("sha256:<hex>") of raw bytes,
+// suitable for recording per-project raw plan_digest artifact identity.
+func DigestBytes(raw []byte) string {
+	sum := sha256.Sum256(raw)
+	return "sha256:" + hex.EncodeToString(sum[:])
+}
+
+// IsValidSHA256Digest reports whether s has the canonical "sha256:<64-lowercase-hex>" form.
+func IsValidSHA256Digest(s string) bool {
+	hexPart, ok := strings.CutPrefix(s, "sha256:")
+	if !ok || len(hexPart) != 64 {
+		return false
 	}
+	for i := 0; i < len(hexPart); i++ {
+		c := hexPart[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
+}
+
+// ComputePlanHash returns a deterministic SHA-256 digest of the canonical scrubbed review
+// (diffs, drift, output changes, risk findings, and canonical project summaries),
+// excluding transport metrics such as raw_bytes, plan_digest, compact_bytes, and timestamps.
+// Treat plan_hash as an identifier for the scrubbed review; use per-project plan_digest
+// (or an independent trusted artifact digest) to bind approval to a specific saved raw plan.
+func ComputePlanHash(b *Bundle) string {
+	type hashProject struct {
+		Name             string `json:"name"`
+		Region           string `json:"region,omitempty"`
+		Environment      string `json:"environment,omitempty"`
+		TerraformVersion string `json:"terraform_version,omitempty"`
+		Add              int    `json:"add"`
+		Change           int    `json:"change"`
+		Destroy          int    `json:"destroy"`
+		Replace          int    `json:"replace"`
+		Drift            int    `json:"drift,omitempty"`
+		OutputsChanged   int    `json:"outputs_changed,omitempty"`
+		Incomplete       bool   `json:"incomplete,omitempty"`
+		DeferredChanges  int    `json:"deferred_changes,omitempty"`
+	}
+	type hashPayload struct {
+		SchemaVersion string         `json:"schema_version"`
+		Paranoid      bool           `json:"paranoid,omitempty"`
+		DiffGroups    []DiffGroup    `json:"diff_groups"`
+		DriftGroups   []DiffGroup    `json:"drift_groups,omitempty"`
+		OutputChanges []OutputChange `json:"output_changes,omitempty"`
+		RiskFindings  []RiskFinding  `json:"risk_findings,omitempty"`
+		Projects      []hashProject  `json:"projects"`
+	}
+
+	diffGroups := b.DiffGroups
+	if diffGroups == nil {
+		diffGroups = []DiffGroup{}
+	}
+	projects := make([]hashProject, 0, len(b.Projects))
+	for _, p := range b.Projects {
+		projects = append(projects, hashProject{
+			Name:             p.Name,
+			Region:           p.Region,
+			Environment:      p.Environment,
+			TerraformVersion: p.TerraformVersion,
+			Add:              p.Add,
+			Change:           p.Change,
+			Destroy:          p.Destroy,
+			Replace:          p.Replace,
+			Drift:            p.Drift,
+			OutputsChanged:   p.OutputsChanged,
+			Incomplete:       p.Incomplete,
+			DeferredChanges:  p.DeferredChanges,
+		})
+	}
+
 	raw, _ := json.Marshal(hashPayload{
 		SchemaVersion: b.SchemaVersion,
-		DiffGroups:    b.DiffGroups,
+		Paranoid:      b.Paranoid,
+		DiffGroups:    diffGroups,
 		DriftGroups:   b.DriftGroups,
 		OutputChanges: b.OutputChanges,
 		RiskFindings:  b.RiskFindings,
-		Projects:      b.Projects,
+		Projects:      projects,
 	})
 	sum := sha256.Sum256(raw)
 	return "sha256:" + hex.EncodeToString(sum[:])
+}
+
+// Parse decodes a JSON-encoded bundle.v1.json payload and validates its schema,
+// review digest (plan_hash), counts, and reported risk severity.
+func Parse(raw []byte) (*Bundle, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return nil, fmt.Errorf("invalid bundle JSON: expected JSON object")
+	}
+
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	var b Bundle
+	if err := dec.Decode(&b); err != nil {
+		return nil, fmt.Errorf("parse bundle JSON: %w", err)
+	}
+	var trailing any
+	if err := dec.Decode(&trailing); !errors.Is(err, io.EOF) {
+		return nil, fmt.Errorf("parse bundle JSON: unexpected trailing data")
+	}
+	if err := b.Validate(); err != nil {
+		return nil, err
+	}
+	return &b, nil
+}
+
+// Validate verifies the bundle schema version, recomputes and checks plan_hash,
+// verifies summary counts and project metadata, and confirms summary.max_risk
+// matches the highest severity across diff_groups and risk_findings.
+func (b *Bundle) Validate() error {
+	if b == nil {
+		return errors.New("nil bundle")
+	}
+	if b.SchemaVersion != SchemaVersion {
+		return fmt.Errorf("unsupported bundle schema_version %q (expected %q)", b.SchemaVersion, SchemaVersion)
+	}
+	if !IsValidSHA256Digest(b.PlanHash) {
+		return fmt.Errorf("invalid or missing bundle plan_hash %q (expected sha256:<64 lowercase hex>)", b.PlanHash)
+	}
+	if computed := ComputePlanHash(b); b.PlanHash != computed {
+		return fmt.Errorf("bundle plan_hash mismatch: reported %s, computed %s", b.PlanHash, computed)
+	}
+
+	if b.Summary.ProjectsTotal < 0 || b.Summary.ProjectsChanged < 0 ||
+		b.Summary.Add < 0 || b.Summary.Change < 0 || b.Summary.Destroy < 0 || b.Summary.Replace < 0 ||
+		b.Summary.Drift < 0 || b.Summary.OutputsChanged < 0 || b.Summary.DeferredChanges < 0 ||
+		b.Summary.SensitiveChanges < 0 || b.Summary.SecondaryRedactions < 0 ||
+		b.Summary.RawBytes < 0 || b.Summary.CompactBytes < 0 {
+		return errors.New("invalid bundle summary: negative counts are not allowed")
+	}
+	if b.ScrubReport.SensitiveFieldsMasked < 0 || b.ScrubReport.SensitiveChanges < 0 ||
+		b.ScrubReport.SecondaryRedactions < 0 || b.ScrubReport.FailClosedRedactions < 0 {
+		return errors.New("invalid bundle scrub_report: negative counts are not allowed")
+	}
+	if riskRank(b.Summary.MaxRisk) == 0 {
+		return fmt.Errorf("invalid bundle summary.max_risk %q (expected low, medium, high, or critical)", b.Summary.MaxRisk)
+	}
+	if b.Summary.ProjectsTotal != len(b.Projects) {
+		return fmt.Errorf("bundle summary.projects_total (%d) does not match projects length (%d)", b.Summary.ProjectsTotal, len(b.Projects))
+	}
+	if b.Summary.ProjectsChanged > b.Summary.ProjectsTotal {
+		return fmt.Errorf("bundle summary.projects_changed (%d) exceeds projects_total (%d)", b.Summary.ProjectsChanged, b.Summary.ProjectsTotal)
+	}
+
+	seenProjects := make(map[string]struct{}, len(b.Projects))
+	var (
+		sumAdd, sumChange, sumDestroy, sumReplace int
+		sumDrift, sumOutputs, sumDeferred         int
+		anyIncomplete                             bool
+	)
+	for i, p := range b.Projects {
+		if strings.TrimSpace(p.Name) == "" {
+			return fmt.Errorf("bundle projects[%d]: name is required", i)
+		}
+		if _, dup := seenProjects[p.Name]; dup {
+			return fmt.Errorf("bundle projects[%d]: duplicate project name %q", i, p.Name)
+		}
+		seenProjects[p.Name] = struct{}{}
+		if p.Add < 0 || p.Change < 0 || p.Destroy < 0 || p.Replace < 0 ||
+			p.Drift < 0 || p.OutputsChanged < 0 || p.DeferredChanges < 0 || p.RawBytes < 0 {
+			return fmt.Errorf("bundle projects[%d] (%s): negative counts are not allowed", i, p.Name)
+		}
+		if p.PlanDigest != "" && !IsValidSHA256Digest(p.PlanDigest) {
+			return fmt.Errorf("bundle projects[%d] (%s): invalid plan_digest %q", i, p.Name, p.PlanDigest)
+		}
+		if p.DeferredChanges > 0 && !p.Incomplete {
+			return fmt.Errorf("bundle projects[%d] (%s): deferred_changes=%d requires incomplete=true", i, p.Name, p.DeferredChanges)
+		}
+		sumAdd += p.Add
+		sumChange += p.Change
+		sumDestroy += p.Destroy
+		sumReplace += p.Replace
+		sumDrift += p.Drift
+		sumOutputs += p.OutputsChanged
+		sumDeferred += p.DeferredChanges
+		if p.Incomplete {
+			anyIncomplete = true
+		}
+	}
+
+	if b.Summary.Add != sumAdd || b.Summary.Change != sumChange ||
+		b.Summary.Destroy != sumDestroy || b.Summary.Replace != sumReplace ||
+		b.Summary.Drift != sumDrift || b.Summary.OutputsChanged != sumOutputs ||
+		b.Summary.DeferredChanges != sumDeferred {
+		return errors.New("bundle summary counts do not match project totals")
+	}
+	if b.Summary.DeferredChanges > 0 && !b.Summary.Incomplete {
+		return fmt.Errorf("bundle summary: deferred_changes=%d requires incomplete=true", b.Summary.DeferredChanges)
+	}
+	if b.Summary.Incomplete != anyIncomplete {
+		return fmt.Errorf("bundle summary.incomplete (%v) does not match project incomplete flags (%v)", b.Summary.Incomplete, anyIncomplete)
+	}
+
+	expectedMaxRisk := "low"
+	for i, g := range b.DiffGroups {
+		if err := validateGroup("diff_groups", i, g); err != nil {
+			return err
+		}
+		expectedMaxRisk = maxRisk(expectedMaxRisk, g.Risk)
+	}
+	for i, g := range b.DriftGroups {
+		if err := validateGroup("drift_groups", i, g); err != nil {
+			return err
+		}
+	}
+	if len(b.OutputChanges) != b.Summary.OutputsChanged {
+		return fmt.Errorf("bundle summary.outputs_changed (%d) does not match output_changes length (%d)", b.Summary.OutputsChanged, len(b.OutputChanges))
+	}
+	for i, oc := range b.OutputChanges {
+		if strings.TrimSpace(oc.Name) == "" {
+			return fmt.Errorf("bundle output_changes[%d]: name is required", i)
+		}
+		if !isValidAction(oc.Action) {
+			return fmt.Errorf("bundle output_changes[%d] (%s): invalid action %q", i, oc.Name, oc.Action)
+		}
+	}
+	for i, rf := range b.RiskFindings {
+		if strings.TrimSpace(rf.RuleID) == "" {
+			return fmt.Errorf("bundle risk_findings[%d]: rule_id is required", i)
+		}
+		if riskRank(rf.Severity) == 0 {
+			return fmt.Errorf("bundle risk_findings[%d] (%s): invalid severity %q", i, rf.RuleID, rf.Severity)
+		}
+		expectedMaxRisk = maxRisk(expectedMaxRisk, rf.Severity)
+	}
+
+	if b.Summary.MaxRisk != expectedMaxRisk {
+		return fmt.Errorf("bundle summary.max_risk mismatch: reported %q, evaluated %q from diff_groups and risk_findings", b.Summary.MaxRisk, expectedMaxRisk)
+	}
+	return nil
+}
+
+func validateGroup(field string, idx int, g DiffGroup) error {
+	if strings.TrimSpace(g.ResourceType) == "" {
+		return fmt.Errorf("bundle %s[%d]: resource_type is required", field, idx)
+	}
+	if !isValidAction(g.Action) {
+		return fmt.Errorf("bundle %s[%d]: invalid action %q", field, idx, g.Action)
+	}
+	if riskRank(g.Risk) == 0 {
+		return fmt.Errorf("bundle %s[%d]: invalid risk %q", field, idx, g.Risk)
+	}
+	if len(g.Members) == 0 {
+		return fmt.Errorf("bundle %s[%d]: at least one member is required", field, idx)
+	}
+	for j, m := range g.Members {
+		if strings.TrimSpace(m.Project) == "" {
+			return fmt.Errorf("bundle %s[%d].members[%d]: project is required", field, idx, j)
+		}
+		if strings.TrimSpace(m.Address) == "" {
+			return fmt.Errorf("bundle %s[%d].members[%d]: address is required", field, idx, j)
+		}
+	}
+	return nil
+}
+
+func isValidAction(action string) bool {
+	switch action {
+	case "create", "update", "delete", "replace", "forget", "unsupported":
+		return true
+	default:
+		return false
+	}
+}
+
+func riskRank(level string) int {
+	switch level {
+	case "critical":
+		return 4
+	case "high":
+		return 3
+	case "medium":
+		return 2
+	case "low":
+		return 1
+	default:
+		return 0
+	}
+}
+
+func maxRisk(a, b string) string {
+	if riskRank(a) >= riskRank(b) {
+		return a
+	}
+	return b
 }
