@@ -21,6 +21,7 @@ FROM gcr.io/distroless/static-debian12:nonroot
 
 LABEL org.opencontainers.image.title="lutine" \
       org.opencontainers.image.description="Runner-agnostic OpenTofu/Terraform Plan Review & Risk CLI" \
+      org.opencontainers.image.source="https://github.com/lutine-dev/lutine" \
       org.opencontainers.image.licenses="Apache-2.0"
 
 COPY --from=builder /out/lutine /lutine
