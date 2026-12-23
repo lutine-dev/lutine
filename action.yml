@@ -251,6 +251,8 @@ runs:
         INPUT_PUSH_TOKEN: ${{ inputs.push-token }}
         INPUT_VIEW_URL: ${{ inputs.view-url }}
         PR_NUMBER: ${{ github.event.pull_request.number || github.event.issue.number || '' }}
+        # GITHUB_SHA is a temporary merge commit on pull_request events.
+        HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
         PR_AUTHOR: ${{ github.event.pull_request.user.login || github.actor || '' }}
       run: |
         set -euo pipefail
@@ -271,7 +273,7 @@ runs:
 
         COMMON_ARGS=(
           --repo "${GITHUB_REPOSITORY}"
-          --commit "${GITHUB_SHA}"
+          --commit "${HEAD_SHA:-${GITHUB_SHA}}"
           --runner "github-actions"
         )
         if [[ -n "${PR_NUMBER}" ]]; then
