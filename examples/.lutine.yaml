@@ -2,22 +2,36 @@
 # Auto-discovered from the current working directory, or passed via `--config <path>`.
 
 # Map project/workspace names to canonical environment names.
-# Substrings or Go regular expressions in `match` are checked in order.
+# Entries in `match` are checked in order:
+#   - Plain tokens (e.g. `prod`, `preprod`, `pre-prod`) match whole case-insensitive
+#     name tokens separated by `-`, `_`, `/`, `.`, or string boundaries.
+#   - Entries containing Go regex metacharacters (e.g. `^prd-.*`) are evaluated as Go regexes.
+# Set `production: true` on any environment that should trigger production multi-region rules
+# (defaults to true only when `name` is `production`).
 environments:
-  - name: production
-    match:
-      - prod
-      - mainnet
-      - live
   - name: staging
     match:
-      - stag
       - preprod
+      - pre-prod
+      - staging
+      - stage
+      - stag
       - testnet
   - name: development
     match:
+      - nonprod
+      - non-prod
       - dev
+      - development
       - sandbox
+  - name: production
+    production: true
+    match:
+      - prod
+      - production
+      - mainnet
+      - live
+      - '(?i)^prd-'
 
 # Region detection patterns (Go regexes) and explicit per-project overrides.
 regions:

@@ -141,6 +141,21 @@ func TestParseValidationErrors(t *testing.T) {
 			wantSub: "parse config YAML",
 		},
 		{
+			name:    "empty environment name",
+			yaml:    "environments:\n  - name: \"  \"\n    match: [prod]\n",
+			wantSub: "name is required",
+		},
+		{
+			name:    "empty environment match pattern",
+			yaml:    "environments:\n  - name: prod\n    match: [\"  \"]\n",
+			wantSub: "invalid match pattern",
+		},
+		{
+			name:    "bad environment regex",
+			yaml:    "environments:\n  - name: prod\n    match: ['[unclosed']\n",
+			wantSub: "invalid match pattern",
+		},
+		{
 			name:    "bad region regex",
 			yaml:    "regions:\n  patterns:\n    - '[unclosed'\n",
 			wantSub: "invalid region pattern",
@@ -182,5 +197,50 @@ func TestParseValidationErrors(t *testing.T) {
 	var nilCfg *Config
 	if err := nilCfg.Validate(); err != nil {
 		t.Fatalf("nil Config.Validate() should return nil, got %v", err)
+	}
+}
+
+func TestIsProductionEnvironmentAndExampleConfig(t *testing.T) {
+	var nilCfg *Config
+	if !nilCfg.IsProductionEnvironment("production") || !nilCfg.IsProductionEnvironment("PRODUCTION") {
+		t.Errorf("nil config should treat 'production' as production")
+	}
+	if nilCfg.IsProductionEnvironment("prod") || nilCfg.IsProductionEnvironment("staging") {
+		t.Errorf("nil config should not treat 'prod' or 'staging' as production")
+	}
+
+	raw := []byte(`
+environments:
+  - name: prod
+    production: true
+    match: ["prod", "^prd-.*"]
+  - name: production
+    production: false
+    match: ["production"]
+  - name: staging
+    match: ["preprod", "staging"]
+`)
+	cfg, err := Parse(raw)
+	if err != nil {
+		t.Fatalf("Parse failed: %v", err)
+	}
+	if !cfg.IsProductionEnvironment("prod") {
+		t.Errorf("expected custom env 'prod' with production:true to be production")
+	}
+	if cfg.IsProductionEnvironment("production") {
+		t.Errorf("expected explicit production:false to disable production classification")
+	}
+	if cfg.IsProductionEnvironment("staging") {
+		t.Errorf("expected staging not to be production")
+	}
+
+	// Ensure examples/.lutine.yaml parses cleanly and marks production.
+	exPath := filepath.Join("..", "..", "examples", ".lutine.yaml")
+	exCfg, err := LoadFile(exPath)
+	if err != nil {
+		t.Fatalf("LoadFile(examples/.lutine.yaml) failed: %v", err)
+	}
+	if !exCfg.IsProductionEnvironment("production") {
+		t.Errorf("expected examples/.lutine.yaml to treat 'production' as production")
 	}
 }

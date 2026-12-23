@@ -540,3 +540,111 @@ func TestReplacementOrdersDistinguishedAndUnsupportedFlagged(t *testing.T) {
 		t.Fatalf("expected unsupported-action-sequence finding covering resource and output, got %+v", bu.RiskFindings)
 	}
 }
+
+func TestEnvironmentMatchingPreprodNonprodRegexAndCustomProd(t *testing.T) {
+	mkWorkloadPlan := func(region string) *plan.Plan {
+		return &plan.Plan{
+			FormatVersion: "1.2",
+			ResourceChanges: []plan.ResourceChange{
+				{
+					Address: "nomad_job.api",
+					Type:    "nomad_job",
+					Name:    "api",
+					Change: plan.Change{
+						Actions: []string{"update"},
+						Before:  map[string]any{"image": "app:v1", "dc": region},
+						After:   map[string]any{"image": "app:v2", "dc": region},
+					},
+				},
+			},
+		}
+	}
+
+	t.Run("built-in avoids preprod and nonprod false positives", func(t *testing.T) {
+		b := Build([]ProjectInput{
+			{Name: "preprod-eu-west-1", Scrubbed: scrub.Plan(mkWorkloadPlan("eu-west-1"), scrub.Options{})},
+			{Name: "nonprod-us-east-1", Scrubbed: scrub.Plan(mkWorkloadPlan("us-east-1"), scrub.Options{})},
+			{Name: "pre-prod-ap-south-1", Scrubbed: scrub.Plan(mkWorkloadPlan("ap-south-1"), scrub.Options{})},
+			{Name: "non-prod-eu-central-1", Scrubbed: scrub.Plan(mkWorkloadPlan("eu-central-1"), scrub.Options{})},
+		}, bundle.Context{})
+
+		for _, ps := range b.Projects {
+			if ps.Environment == "production" {
+				t.Errorf("project %q falsely classified as production", ps.Name)
+			}
+		}
+		for _, rf := range b.RiskFindings {
+			if rf.RuleID == "multi-region-prod-change" {
+				t.Fatalf("unexpected multi-region-prod-change for preprod/nonprod projects: %+v", b.RiskFindings)
+			}
+		}
+		if b.Summary.MaxRisk == risk.Critical {
+			t.Fatalf("expected non-critical max risk for preprod/nonprod, got %q", b.Summary.MaxRisk)
+		}
+	})
+
+	t.Run("example config classifies preprod/nonprod as non-production and prd regex as production", func(t *testing.T) {
+		exCfg, err := config.LoadFile(filepath.Join("..", "..", "examples", ".lutine.yaml"))
+		if err != nil {
+			t.Fatalf("LoadFile(examples/.lutine.yaml): %v", err)
+		}
+
+		bNonProd := BuildWithConfig([]ProjectInput{
+			{Name: "preprod-eu-west-1", Scrubbed: scrub.Plan(mkWorkloadPlan("eu-west-1"), scrub.Options{})},
+			{Name: "nonprod-us-east-1", Scrubbed: scrub.Plan(mkWorkloadPlan("us-east-1"), scrub.Options{})},
+		}, bundle.Context{}, exCfg)
+
+		envByProj := map[string]string{}
+		for _, ps := range bNonProd.Projects {
+			envByProj[ps.Name] = ps.Environment
+		}
+		if envByProj["preprod-eu-west-1"] != "staging" {
+			t.Errorf("preprod-eu-west-1 env = %q, want staging", envByProj["preprod-eu-west-1"])
+		}
+		if envByProj["nonprod-us-east-1"] != "development" {
+			t.Errorf("nonprod-us-east-1 env = %q, want development", envByProj["nonprod-us-east-1"])
+		}
+		for _, rf := range bNonProd.RiskFindings {
+			if rf.RuleID == "multi-region-prod-change" {
+				t.Fatalf("example config must not trigger multi-region-prod-change for preprod/nonprod: %+v", bNonProd.RiskFindings)
+			}
+		}
+	})
+
+	t.Run("custom production name and Go regex match trigger multi-region-prod-change", func(t *testing.T) {
+		cfg, err := config.Parse([]byte(`
+environments:
+  - name: prod
+    production: true
+    match:
+      - '^prd-.*'
+      - prod
+`))
+		if err != nil {
+			t.Fatalf("config.Parse: %v", err)
+		}
+
+		b := BuildWithConfig([]ProjectInput{
+			{Name: "prd-eu-west-1", Scrubbed: scrub.Plan(mkWorkloadPlan("eu-west-1"), scrub.Options{})},
+			{Name: "prd-us-east-1", Scrubbed: scrub.Plan(mkWorkloadPlan("us-east-1"), scrub.Options{})},
+		}, bundle.Context{}, cfg)
+
+		for _, ps := range b.Projects {
+			if ps.Environment != "prod" {
+				t.Errorf("project %q env = %q, want prod", ps.Name, ps.Environment)
+			}
+		}
+		if b.Summary.MaxRisk != risk.Critical {
+			t.Fatalf("expected critical max_risk for custom production name 'prod', got %q", b.Summary.MaxRisk)
+		}
+		found := false
+		for _, rf := range b.RiskFindings {
+			if rf.RuleID == "multi-region-prod-change" && rf.Severity == risk.Critical {
+				found = true
+			}
+		}
+		if !found {
+			t.Fatalf("expected critical multi-region-prod-change for custom production name 'prod', got %+v", b.RiskFindings)
+		}
+	})
+}

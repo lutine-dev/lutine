@@ -911,3 +911,52 @@ func TestRunRenderExplicitPlanNamesAndDuplicateRejection(t *testing.T) {
 		}
 	})
 }
+
+func TestRunRenderCustomProductionEnvAndPreprodNonprod(t *testing.T) {
+	f1, f2 := fixturePaths(t)
+	tmpDir := t.TempDir()
+
+	// Config naming the production environment "prod" with production: true and regex "^prd-.*".
+	cfgPath := filepath.Join(tmpDir, "lutine.yaml")
+	cfgYAML := `
+environments:
+  - name: prod
+    production: true
+    match:
+      - '^prd-.*'
+      - prod
+`
+	if err := os.WriteFile(cfgPath, []byte(cfgYAML), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Sample plans named prd-eu-west-1 and prd-us-east-1 must trigger critical multi-region-prod-change and exit 2.
+	var out, errBuf bytes.Buffer
+	code := run([]string{
+		"render", "--format", "json", "--config", cfgPath, "--fail-on", "critical",
+		"--plan", "prd-eu-west-1=" + f1,
+		"--plan", "prd-us-east-1=" + f2,
+	}, strings.NewReader(""), &out, &errBuf)
+	if code != 2 {
+		t.Fatalf("expected exit 2 for custom production env 'prod', got %d (stderr: %s)", code, errBuf.String())
+	}
+	if !strings.Contains(out.String(), `"multi-region-prod-change"`) {
+		t.Fatalf("expected multi-region-prod-change finding:\n%s", out.String())
+	}
+
+	// Same plans named preprod-eu-west-1 and nonprod-us-east-1 must NOT exit 2 on --fail-on critical.
+	exCfg := filepath.Join("..", "..", "examples", ".lutine.yaml")
+	out.Reset()
+	errBuf.Reset()
+	code = run([]string{
+		"render", "--format", "json", "--config", exCfg, "--fail-on", "critical",
+		"--plan", "preprod-eu-west-1=" + f1,
+		"--plan", "nonprod-us-east-1=" + f2,
+	}, strings.NewReader(""), &out, &errBuf)
+	if code != 0 {
+		t.Fatalf("expected exit 0 for preprod/nonprod under --fail-on critical, got %d (stderr: %s)", code, errBuf.String())
+	}
+	if strings.Contains(out.String(), `"multi-region-prod-change"`) {
+		t.Fatalf("preprod/nonprod must not trigger multi-region-prod-change:\n%s", out.String())
+	}
+}

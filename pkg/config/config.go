@@ -21,10 +21,50 @@ type Config struct {
 	Defaults     DefaultsConfig    `yaml:"defaults"`
 }
 
-// EnvironmentRule maps project/workspace name substrings or regexes to an environment name.
+// EnvironmentRule maps project/workspace name tokens or Go regular expressions
+// to an environment name. Set Production to mark custom environment names
+// (such as "prod" or "live") as production for multi-region risk rules.
 type EnvironmentRule struct {
-	Name  string   `yaml:"name"`
-	Match []string `yaml:"match"`
+	Name       string   `yaml:"name"`
+	Match      []string `yaml:"match"`
+	Production *bool    `yaml:"production,omitempty"`
+}
+
+// IsProductionEnvironment reports whether env counts as a production environment
+// for PR-level rules such as multi-region-prod-change.
+// When an EnvironmentRule matches env by name (case-insensitive) and sets Production,
+// that boolean is used; otherwise "production" defaults to true.
+func (c *Config) IsProductionEnvironment(env string) bool {
+	e := strings.TrimSpace(env)
+	if e == "" {
+		return false
+	}
+	if c != nil {
+		for _, rule := range c.Environments {
+			if strings.EqualFold(strings.TrimSpace(rule.Name), e) {
+				if rule.Production != nil {
+					return *rule.Production
+				}
+				return strings.EqualFold(e, "production")
+			}
+		}
+	}
+	return strings.EqualFold(e, "production")
+}
+
+// CompileEnvironmentMatcher compiles an environment match entry into a regular expression.
+// Entries containing Go regex metacharacters (such as "^prd-.*") are compiled as Go regexes.
+// Plain tokens (such as "prod", "preprod", or "pre-prod") match case-insensitively on
+// non-alphanumeric token boundaries so "prod" never matches "preprod" or "nonprod".
+func CompileEnvironmentMatcher(pattern string) (*regexp.Regexp, error) {
+	p := strings.TrimSpace(pattern)
+	if p == "" {
+		return nil, fmt.Errorf("empty match pattern")
+	}
+	if regexp.QuoteMeta(p) != p {
+		return regexp.Compile(p)
+	}
+	return regexp.Compile(`(?i)(?:^|[^a-z0-9])` + regexp.QuoteMeta(p) + `(?:$|[^a-z0-9])`)
 }
 
 // RegionConfig customizes region detection and explicit per-project metadata overrides.
@@ -101,6 +141,16 @@ func Parse(raw []byte) (*Config, error) {
 func (c *Config) Validate() error {
 	if c == nil {
 		return nil
+	}
+	for i, env := range c.Environments {
+		if strings.TrimSpace(env.Name) == "" {
+			return fmt.Errorf("environments[%d]: name is required", i)
+		}
+		for _, pat := range env.Match {
+			if _, err := CompileEnvironmentMatcher(pat); err != nil {
+				return fmt.Errorf("environments[%d]: invalid match pattern %q: %w", i, pat, err)
+			}
+		}
 	}
 	for _, pat := range c.Regions.Patterns {
 		if _, err := regexp.Compile(pat); err != nil {

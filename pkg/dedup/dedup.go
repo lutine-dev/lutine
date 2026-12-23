@@ -28,8 +28,17 @@ type ProjectInput struct {
 }
 
 var (
-	regionRe = regexp.MustCompile(`(?i)\b(us-(?:east|west|central)-\d+|eu-(?:west|central|north|south)-\d+|ap-(?:south|southeast|northeast|east)-\d+|ams\d+|fra\d+|ewr\d+|iad\d+|sjc\d+|sin\d+|tyo\d+|eu|us|ap)\b`)
+	regionRe     = regexp.MustCompile(`(?i)\b(us-(?:east|west|central)-\d+|eu-(?:west|central|north|south)-\d+|ap-(?:south|southeast|northeast|east)-\d+|ams\d+|fra\d+|ewr\d+|iad\d+|sjc\d+|sin\d+|tyo\d+|eu|us|ap)\b`)
+	envNonProdRe = regexp.MustCompile(`(?i)(?:^|[^a-z0-9])(?:nonprod|non-prod)(?:$|[^a-z0-9])`)
+	envStagingRe = regexp.MustCompile(`(?i)(?:^|[^a-z0-9])(?:preprod|pre-prod|staging|stage|stag|testnet)(?:$|[^a-z0-9])`)
+	envProdRe    = regexp.MustCompile(`(?i)(?:^|[^a-z0-9])(?:prod|production|mainnet)(?:$|[^a-z0-9])`)
+	envDevRe     = regexp.MustCompile(`(?i)(?:^|[^a-z0-9])(?:dev|development)(?:$|[^a-z0-9])`)
 )
+
+type compiledEnvRule struct {
+	name     string
+	matchers []*regexp.Regexp
+}
 
 type groupEntry struct {
 	group      *bundle.DiffGroup
@@ -57,10 +66,25 @@ func BuildWithConfig(inputs []ProjectInput, ctx bundle.Context, cfg *config.Conf
 	}
 
 	var customRegionRes []*regexp.Regexp
+	var customEnvRules []compiledEnvRule
 	if cfg != nil {
 		for _, pat := range cfg.Regions.Patterns {
 			if re, err := regexp.Compile(pat); err == nil {
 				customRegionRes = append(customRegionRes, re)
+			}
+		}
+		for _, rule := range cfg.Environments {
+			var matchers []*regexp.Regexp
+			for _, pat := range rule.Match {
+				if re, err := config.CompileEnvironmentMatcher(pat); err == nil {
+					matchers = append(matchers, re)
+				}
+			}
+			if len(matchers) > 0 {
+				customEnvRules = append(customEnvRules, compiledEnvRule{
+					name:     rule.Name,
+					matchers: matchers,
+				})
 			}
 		}
 	}
@@ -88,7 +112,7 @@ func BuildWithConfig(inputs []ProjectInput, ctx bundle.Context, cfg *config.Conf
 			reg = inferRegionWithConfig(in.Name, customRegionRes)
 		}
 		if env == "" {
-			env = inferEnvironmentWithConfig(in.Name, cfg)
+			env = inferEnvironmentWithRules(in.Name, customEnvRules)
 		}
 
 		ps := bundle.ProjectSummary{
@@ -629,15 +653,11 @@ func inferRegion(name string) string {
 	return strings.ToLower(m)
 }
 
-func inferEnvironmentWithConfig(name string, cfg *config.Config) string {
-	if cfg != nil && len(cfg.Environments) > 0 {
-		lower := strings.ToLower(name)
-		for _, rule := range cfg.Environments {
-			for _, sub := range rule.Match {
-				s := strings.ToLower(strings.TrimSpace(sub))
-				if s != "" && strings.Contains(lower, s) {
-					return rule.Name
-				}
+func inferEnvironmentWithRules(name string, rules []compiledEnvRule) string {
+	for _, rule := range rules {
+		for _, re := range rule.matchers {
+			if re.MatchString(name) {
+				return rule.name
 			}
 		}
 	}
@@ -645,13 +665,14 @@ func inferEnvironmentWithConfig(name string, cfg *config.Config) string {
 }
 
 func inferEnvironment(name string) string {
-	lower := strings.ToLower(name)
 	switch {
-	case strings.Contains(lower, "prod") || strings.Contains(lower, "mainnet"):
-		return "production"
-	case strings.Contains(lower, "stag") || strings.Contains(lower, "testnet"):
+	case envNonProdRe.MatchString(name):
+		return ""
+	case envStagingRe.MatchString(name):
 		return "staging"
-	case strings.Contains(lower, "dev"):
+	case envProdRe.MatchString(name):
+		return "production"
+	case envDevRe.MatchString(name):
 		return "development"
 	default:
 		return ""

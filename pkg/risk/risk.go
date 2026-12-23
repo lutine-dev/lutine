@@ -269,7 +269,7 @@ func EvaluatePRWithConfig(groups []bundle.DiffGroup, cfg *config.Config) []bundl
 			continue
 		}
 		for _, m := range g.Members {
-			if m.Environment == "production" && m.Region != "" {
+			if cfg.IsProductionEnvironment(m.Environment) && m.Region != "" {
 				if prodRegionsByType[g.ResourceType] == nil {
 					prodRegionsByType[g.ResourceType] = make(map[string]struct{})
 				}
