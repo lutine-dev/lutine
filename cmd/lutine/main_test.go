@@ -7,11 +7,13 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
 	"github.com/lutine-dev/lutine/pkg/bundle"
 	"github.com/lutine-dev/lutine/pkg/github"
+	"github.com/lutine-dev/lutine/pkg/scrub"
 )
 
 func fixturePaths(t *testing.T) (string, string) {
@@ -265,5 +267,303 @@ func TestRunRenderMasksUnmarkedSecretsAcrossAllFormats(t *testing.T) {
 		if !strings.Contains(rendered, "[REDACTED:") {
 			t.Errorf("format %s missing redaction marker", format)
 		}
+	}
+}
+
+func TestRunScrubAndFanInUploadBoundaryAndParity(t *testing.T) {
+	euPlan := `{
+		"format_version": "1.2",
+		"terraform_version": "1.9.0",
+		"variables": {
+			"db_admin_password": {"value": "MARKER_VAR_EU_SECRET"}
+		},
+		"prior_state": {
+			"values": {"root_module": {"resources": [{"values": {"master_password": "MARKER_PRIOR_STATE_EU"}}]}}
+		},
+		"planned_values": {
+			"root_module": {"resources": [{"values": {"master_password": "MARKER_PLANNED_VALUES_EU"}}]}
+		},
+		"configuration": {
+			"root_module": {"variables": {"db_admin_password": {"default": "MARKER_CONFIG_EU"}}}
+		},
+		"resource_changes": [
+			{
+				"address": "nomad_job.api_gateway",
+				"type": "nomad_job",
+				"name": "api_gateway",
+				"change": {
+					"actions": ["update"],
+					"before": {
+						"image": "ghcr.io/acme/api:v1.0.0",
+						"region": "eu-west-1",
+						"nested": {"password": "MARKER_UNMARKED_MAP_EU_OLD"},
+						"payload": "{\"password\":\"MARKER_UNMARKED_JSON_EU_OLD\"}",
+						"env": "API_TOKEN=MARKER_UNMARKED_TOKEN_EU_OLD\nDATABASE_URL=postgres://app:MARKER_UNMARKED_DSN_EU_OLD@db.eu-west-1.internal:5432/prod\n"
+					},
+					"after": {
+						"image": "ghcr.io/acme/api:v2.0.0",
+						"region": "eu-west-1",
+						"nested": {"password": "MARKER_UNMARKED_MAP_EU_NEW"},
+						"payload": "{\"password\":\"MARKER_UNMARKED_JSON_EU_NEW\"}",
+						"env": "API_TOKEN=MARKER_UNMARKED_TOKEN_EU_NEW\nDATABASE_URL=postgres://app:MARKER_UNMARKED_DSN_EU_NEW@db.eu-west-1.internal:5432/prod\n"
+					},
+					"before_sensitive": {},
+					"after_sensitive": {}
+				}
+			},
+			{
+				"address": "vault_generic_secret.webhook",
+				"type": "vault_generic_secret",
+				"name": "webhook",
+				"change": {
+					"actions": ["update"],
+					"before": {
+						"path": "secret/eu-west-1/webhook",
+						"data_json": "MARKER_SENSITIVE_ROTATED_EU_OLD",
+						"unchanged": "MARKER_SENSITIVE_SAME_EU"
+					},
+					"after": {
+						"path": "secret/eu-west-1/webhook",
+						"data_json": "MARKER_SENSITIVE_ROTATED_EU_NEW",
+						"unchanged": "MARKER_SENSITIVE_SAME_EU"
+					},
+					"before_sensitive": {"data_json": true, "unchanged": true},
+					"after_sensitive":  {"data_json": true, "unchanged": true}
+				}
+			}
+		],
+		"output_changes": {
+			"webhook_secret": {
+				"actions": ["update"],
+				"before": "MARKER_OUTPUT_SENSITIVE_EU_OLD",
+				"after":  "MARKER_OUTPUT_SENSITIVE_EU_NEW",
+				"before_sensitive": true,
+				"after_sensitive":  true
+			}
+		}
+	}`
+
+	usPlan := `{
+		"format_version": "1.2",
+		"terraform_version": "1.9.0",
+		"variables": {
+			"db_admin_password": {"value": "MARKER_VAR_US_SECRET"}
+		},
+		"prior_state": {
+			"values": {"root_module": {"resources": [{"values": {"master_password": "MARKER_PRIOR_STATE_US"}}]}}
+		},
+		"resource_changes": [
+			{
+				"address": "nomad_job.api_gateway",
+				"type": "nomad_job",
+				"name": "api_gateway",
+				"change": {
+					"actions": ["update"],
+					"before": {
+						"image": "ghcr.io/acme/api:v1.0.0",
+						"region": "us-east-1",
+						"nested": {"password": "MARKER_UNMARKED_MAP_US_OLD"},
+						"payload": "{\"password\":\"MARKER_UNMARKED_JSON_US_OLD\"}",
+						"env": "API_TOKEN=MARKER_UNMARKED_TOKEN_US_OLD\nDATABASE_URL=postgres://app:MARKER_UNMARKED_DSN_US_OLD@db.us-east-1.internal:5432/prod\n"
+					},
+					"after": {
+						"image": "ghcr.io/acme/api:v2.0.0",
+						"region": "us-east-1",
+						"nested": {"password": "MARKER_UNMARKED_MAP_US_NEW"},
+						"payload": "{\"password\":\"MARKER_UNMARKED_JSON_US_NEW\"}",
+						"env": "API_TOKEN=MARKER_UNMARKED_TOKEN_US_NEW\nDATABASE_URL=postgres://app:MARKER_UNMARKED_DSN_US_NEW@db.us-east-1.internal:5432/prod\n"
+					},
+					"before_sensitive": {},
+					"after_sensitive": {}
+				}
+			}
+		]
+	}`
+
+	tmpDir := t.TempDir()
+	rawEU := filepath.Join(tmpDir, "prod-eu-west-1.json")
+	rawUS := filepath.Join(tmpDir, "prod-us-east-1.json")
+	if err := os.WriteFile(rawEU, []byte(euPlan), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(rawUS, []byte(usPlan), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Stage 1: Each worker scrubs locally and writes a scrubbed-plan.v1 artifact.
+	// Use generic artifact filenames to verify project identity comes from the artifact itself.
+	workerDirA := filepath.Join(tmpDir, "worker-a")
+	workerDirB := filepath.Join(tmpDir, "worker-b")
+	if err := os.MkdirAll(workerDirA, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(workerDirB, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	scrubEU := filepath.Join(workerDirA, "artifact.json")
+	scrubUS := filepath.Join(workerDirB, "artifact.json")
+
+	var out, errBuf bytes.Buffer
+	if code := run([]string{"scrub", "--project", "prod-eu-west-1", "--out", scrubEU}, strings.NewReader(euPlan), &out, &errBuf); code != 0 {
+		t.Fatalf("scrub EU exited %d: %s", code, errBuf.String())
+	}
+	out.Reset()
+	errBuf.Reset()
+	if code := run([]string{"scrub", "--project", "prod-us-east-1", "--out", scrubUS}, strings.NewReader(usPlan), &out, &errBuf); code != 0 {
+		t.Fatalf("scrub US exited %d: %s", code, errBuf.String())
+	}
+
+	// Upload boundary check: ZERO synthetic markers or raw state/variable sections may exist in uploaded artifacts.
+	for _, pth := range []string{scrubEU, scrubUS} {
+		data, err := os.ReadFile(pth)
+		if err != nil {
+			t.Fatal(err)
+		}
+		s := string(data)
+		if strings.Contains(s, "MARKER_") {
+			t.Fatalf("synthetic secret marker crossed upload boundary in %s:\n%s", pth, s)
+		}
+		for _, forbiddenKey := range []string{`"prior_state"`, `"variables"`, `"planned_values"`, `"configuration"`} {
+			if strings.Contains(s, forbiddenKey) {
+				t.Errorf("forbidden raw plan section %s found in scrubbed artifact %s", forbiddenKey, pth)
+			}
+		}
+		art, ok, err := scrub.ParseArtifact(data)
+		if err != nil || !ok || art.SchemaVersion != scrub.ArtifactSchemaVersion {
+			t.Fatalf("expected valid scrubbed-plan.v1 artifact in %s: ok=%v err=%v", pth, ok, err)
+		}
+	}
+
+	// Stage 2: Combine scrubbed artifacts centrally and compare against direct raw rendering.
+	var directOut, fanInOut bytes.Buffer
+	errBuf.Reset()
+	if code := run([]string{"render", "--format", "json", rawEU, rawUS}, strings.NewReader(""), &directOut, &errBuf); code != 0 {
+		t.Fatalf("direct render exited %d: %s", code, errBuf.String())
+	}
+	errBuf.Reset()
+	if code := run([]string{"render", "--format", "json", scrubEU, scrubUS}, strings.NewReader(""), &fanInOut, &errBuf); code != 0 {
+		t.Fatalf("fan-in render exited %d: %s", code, errBuf.String())
+	}
+
+	var directBundle, fanInBundle bundle.Bundle
+	if err := json.Unmarshal(directOut.Bytes(), &directBundle); err != nil {
+		t.Fatalf("unmarshal direct bundle: %v", err)
+	}
+	if err := json.Unmarshal(fanInOut.Bytes(), &fanInBundle); err != nil {
+		t.Fatalf("unmarshal fan-in bundle: %v", err)
+	}
+
+	if directBundle.PlanHash != fanInBundle.PlanHash {
+		t.Errorf("plan_hash mismatch: direct=%s fanin=%s", directBundle.PlanHash, fanInBundle.PlanHash)
+	}
+	if directBundle.Summary.CompactBytes <= 0 || fanInBundle.Summary.CompactBytes <= 0 {
+		t.Errorf("expected compact_bytes > 0, got direct=%d fanin=%d", directBundle.Summary.CompactBytes, fanInBundle.Summary.CompactBytes)
+	}
+	// CompactBytes includes GeneratedAt (RFC3339Nano can vary in length by trailing zero trimming).
+	directSummary := directBundle.Summary
+	fanInSummary := fanInBundle.Summary
+	directSummary.CompactBytes = 0
+	fanInSummary.CompactBytes = 0
+	if !reflect.DeepEqual(directSummary, fanInSummary) {
+		t.Errorf("summary mismatch:\ndirect: %+v\nfanin:  %+v", directSummary, fanInSummary)
+	}
+	if !reflect.DeepEqual(directBundle.ScrubReport, fanInBundle.ScrubReport) {
+		t.Errorf("scrub_report mismatch:\ndirect: %+v\nfanin:  %+v", directBundle.ScrubReport, fanInBundle.ScrubReport)
+	}
+	if !reflect.DeepEqual(directBundle.RiskFindings, fanInBundle.RiskFindings) {
+		t.Errorf("risk_findings mismatch:\ndirect: %+v\nfanin:  %+v", directBundle.RiskFindings, fanInBundle.RiskFindings)
+	}
+	if !reflect.DeepEqual(directBundle.DiffGroups, fanInBundle.DiffGroups) {
+		t.Errorf("diff_groups mismatch:\ndirect: %+v\nfanin:  %+v", directBundle.DiffGroups, fanInBundle.DiffGroups)
+	}
+	if !reflect.DeepEqual(directBundle.OutputChanges, fanInBundle.OutputChanges) {
+		t.Errorf("output_changes mismatch:\ndirect: %+v\nfanin:  %+v", directBundle.OutputChanges, fanInBundle.OutputChanges)
+	}
+	if !reflect.DeepEqual(directBundle.Projects, fanInBundle.Projects) {
+		t.Errorf("projects mismatch:\ndirect: %+v\nfanin:  %+v", directBundle.Projects, fanInBundle.Projects)
+	}
+
+	// Verify multi-region prod rollout finding and rotation signals survived fan-in.
+	if fanInBundle.Summary.MaxRisk != "critical" {
+		t.Errorf("expected max_risk=critical, got %s", fanInBundle.Summary.MaxRisk)
+	}
+	if fanInBundle.Summary.SensitiveChanges != 2 {
+		t.Errorf("expected sensitive_changes=2 (vault secret + sensitive output), got %d", fanInBundle.Summary.SensitiveChanges)
+	}
+	if fanInBundle.Summary.SecondaryRedactions == 0 {
+		t.Errorf("expected secondary_redactions > 0 to be preserved after fan-in")
+	}
+	foundMultiRegion := false
+	for _, rf := range fanInBundle.RiskFindings {
+		if rf.RuleID == "multi-region-prod-change" && rf.Severity == "critical" {
+			foundMultiRegion = true
+		}
+	}
+	if !foundMultiRegion {
+		t.Errorf("expected critical multi-region-prod-change finding, got %+v", fanInBundle.RiskFindings)
+	}
+	if !strings.Contains(fanInOut.String(), scrub.SensitiveChangedSentinel) {
+		t.Errorf("expected %s rotation signal in fan-in bundle", scrub.SensitiveChangedSentinel)
+	}
+	if !strings.Contains(fanInOut.String(), "[REDACTED:connection-string-credential:changed]") {
+		t.Errorf("expected connection-string rotation signal in fan-in bundle")
+	}
+
+	// Risk gate must still exit 2 on critical multi-region rollout from scrubbed artifacts.
+	out.Reset()
+	errBuf.Reset()
+	if code := run([]string{"render", "--fail-on", "critical", scrubEU, scrubUS}, strings.NewReader(""), &out, &errBuf); code != 2 {
+		t.Fatalf("expected exit 2 for critical multi-region fan-in, got %d (stderr: %s)", code, errBuf.String())
+	}
+}
+
+func TestRunRenderFanInParanoidUpgradeAndInvalidArtifact(t *testing.T) {
+	f1, _ := fixturePaths(t)
+	tmpDir := t.TempDir()
+	scrubPath := filepath.Join(tmpDir, "prod-eu-west-1.scrubbed.json")
+
+	var out, errBuf bytes.Buffer
+	if code := run([]string{"scrub", "--out", scrubPath, f1}, strings.NewReader(""), &out, &errBuf); code != 0 {
+		t.Fatalf("scrub exited %d: %s", code, errBuf.String())
+	}
+
+	out.Reset()
+	errBuf.Reset()
+	if code := run([]string{"render", "--format", "json", "--paranoid", scrubPath}, strings.NewReader(""), &out, &errBuf); code != 0 {
+		t.Fatalf("render --paranoid on scrubbed artifact exited %d: %s", code, errBuf.String())
+	}
+	if strings.Contains(out.String(), "acme-artifacts") || strings.Contains(out.String(), "v2.5.0") {
+		t.Fatalf("paranoid upgrade on scrubbed artifact leaked raw values:\n%s", out.String())
+	}
+
+	badPath := filepath.Join(tmpDir, "bad.scrubbed.json")
+	if err := os.WriteFile(badPath, []byte(`{"schema_version":"scrubbed-plan.v99","plan":{"format_version":"1.2"}}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	errBuf.Reset()
+	if code := run([]string{"render", badPath}, strings.NewReader(""), &out, &errBuf); code != 1 {
+		t.Fatalf("expected exit 1 for unsupported artifact schema_version, got %d", code)
+	}
+}
+
+func TestExampleGitHubActionsWorkflowScrubsBeforeUpload(t *testing.T) {
+	wfPath := filepath.Join("..", "..", "examples", "github-actions", "terraform-plan-review.yml")
+	raw, err := os.ReadFile(wfPath)
+	if err != nil {
+		t.Fatalf("read workflow: %v", err)
+	}
+	s := string(raw)
+
+	scrubIdx := strings.Index(s, "lutine scrub")
+	uploadIdx := strings.Index(s, "actions/upload-artifact@")
+	if scrubIdx < 0 || uploadIdx < 0 || scrubIdx > uploadIdx {
+		t.Fatalf("expected workflow to run `lutine scrub` before uploading artifacts (scrubIdx=%d, uploadIdx=%d)", scrubIdx, uploadIdx)
+	}
+	if strings.Contains(s, "tofu show -json plan.tfplan >") {
+		t.Fatalf("workflow must not write raw `tofu show -json` directly to an uploadable file")
+	}
+	if !strings.Contains(s, ".scrubbed.json") {
+		t.Fatalf("expected workflow to upload and consume `.scrubbed.json` artifacts")
 	}
 }

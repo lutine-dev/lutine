@@ -44,6 +44,14 @@ The secondary scanner is a **defense-in-depth heuristic**, not a complete substi
   2. Keep external publishing (`--github-comment`, `lutine push`, workflow artifact uploads) explicitly opt-in and review local output before enabling it on sensitive repos.
   3. Use `--paranoid` whenever raw non-sensitive configuration values cannot leave the runner boundary.
 
+## Matrix CI & Artifact Upload Boundary (`scrubbed-plan.v1`)
+
+In multi-region or multi-workspace CI pipelines (such as GitHub Actions matrix jobs), **never upload raw `tofu show -json` / `terraform show -json` output as a workflow artifact** — raw plan JSON contains `prior_state`, `variables`, and plaintext sensitive values, and repository readers can download workflow artifacts.
+
+Instead, choose one of two safe patterns:
+1. **Scrubbed-intermediate fan-in (recommended for matrix jobs):** Pipe `tofu show -json plan.tfplan` directly into `lutine scrub --project <name> --out <name>.scrubbed.json` on each worker (adding `--paranoid` where zero raw values may leave the worker), remove `plan.tfplan`, upload only the `scrubbed-plan.v1` artifact, and combine all `*.scrubbed.json` files in the central review job (`lutine render` / `lutine push`). Combining `scrubbed-plan.v1` artifacts preserves rotation signals, scrub counts/findings, raw byte metrics, project identity, `plan_hash`, and multi-region risk findings.
+2. **Single-runner review:** Run planning and `lutine render` on the same runner with no intermediate artifact upload.
+
 ## Plan Integrity (`plan_hash`)
 
 - Each `bundle.v1.json` carries a deterministic SHA-256 `plan_hash` over its canonical scrubbed diffs, risk findings, and project summaries.

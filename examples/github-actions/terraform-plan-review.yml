@@ -1,6 +1,17 @@
-# Multi-region OpenTofu/Terraform plan matrix + single fan-in Lutine review.
+# Multi-region OpenTofu/Terraform plan matrix + scrubbed-intermediate fan-in review.
 #
-# Why fan-in? Running `lutine` once across all regional plans enables:
+# Security boundary:
+#   NEVER upload raw `tofu show -json` / `terraform show -json` output as a GitHub
+#   Actions artifact — raw plan JSON contains prior_state, variables, and sensitive
+#   values, and any signed-in repository reader can download workflow artifacts.
+#
+#   Instead, each matrix worker pipes `tofu show -json` directly into `lutine scrub`
+#   in memory and uploads ONLY the resulting `scrubbed-plan.v1` intermediate artifact
+#   (add `--paranoid` if zero raw non-sensitive values may leave the worker).
+#   Alternatively, if you do not need parallel matrix runners, run planning and
+#   `lutine render` on the same runner with no intermediate artifact upload at all.
+#
+# Why fan-in? Combining scrubbed regional artifacts once in the review job enables:
 #   1. Cross-region diff deduplication (N identical regional changes -> 1 DiffGroup)
 #   2. Multi-region production blast-radius detection (`multi-region-prod-change`)
 #   3. A single sticky PR comment (no comment spam across matrix jobs)
@@ -19,6 +30,10 @@ concurrency:
 
 permissions:
   contents: read
+
+env:
+  # Pin to an explicit released version (e.g. "0.1.0") in production workflows.
+  LUTINE_VERSION: "0.1.0"
 
 jobs:
   plan:
@@ -43,22 +58,51 @@ jobs:
         with:
           tofu_version: 1.9.0
 
+      - name: Install Lutine CLI (verified release binary)
+        shell: bash
+        run: |
+          set -euo pipefail
+          ARCH="$(uname -m)"
+          case "${ARCH}" in
+            x86_64)  GOARCH="amd64" ;;
+            aarch64) GOARCH="arm64" ;;
+            *) echo "Unsupported arch: ${ARCH}" >&2; exit 1 ;;
+          esac
+          ARCHIVE="lutine_${LUTINE_VERSION}_linux_${GOARCH}.tar.gz"
+          BASE_URL="https://github.com/lutine-dev/lutine/releases/download/v${LUTINE_VERSION}"
+          curl -fsSL -o "${RUNNER_TEMP}/${ARCHIVE}" "${BASE_URL}/${ARCHIVE}"
+          curl -fsSL -o "${RUNNER_TEMP}/checksums.txt" "${BASE_URL}/checksums.txt"
+          (
+            cd "${RUNNER_TEMP}"
+            grep "  ${ARCHIVE}\$" checksums.txt | sha256sum -c -
+            tar -xzf "${ARCHIVE}" lutine
+            chmod +x lutine
+          )
+          echo "${RUNNER_TEMP}" >> "$GITHUB_PATH"
+
       - name: Configure cloud credentials
         run: |
           echo "Configure OIDC / cloud auth for ${{ matrix.project }} here"
 
-      - name: Run OpenTofu init and plan
+      - name: Run OpenTofu plan and scrub locally
         working-directory: ${{ matrix.dir }}
         run: |
+          set -euo pipefail
           tofu init -input=false
           tofu plan -input=false -no-color -out=plan.tfplan
-          tofu show -json plan.tfplan > "${{ runner.temp }}/${{ matrix.project }}.json"
+          # Pipe raw plan JSON directly into `lutine scrub` so raw state/secrets never hit an artifact.
+          # Add `--paranoid` to replace all remaining scalar leaf values with type/length placeholders.
+          tofu show -json plan.tfplan \
+            | lutine scrub \
+                --project "${{ matrix.project }}" \
+                --out "${{ runner.temp }}/${{ matrix.project }}.scrubbed.json"
+          rm -f plan.tfplan
 
-      - name: Upload regional plan JSON
+      - name: Upload scrubbed intermediate plan artifact
         uses: actions/upload-artifact@v4
         with:
-          name: tfplan-${{ matrix.project }}
-          path: ${{ runner.temp }}/${{ matrix.project }}.json
+          name: lutine-scrubbed-${{ matrix.project }}
+          path: ${{ runner.temp }}/${{ matrix.project }}.scrubbed.json
           retention-days: 1
 
   review:
@@ -74,18 +118,18 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Download all regional plan JSON files
+      - name: Download scrubbed regional plan artifacts
         uses: actions/download-artifact@v4
         with:
-          pattern: tfplan-*
-          path: plans
+          pattern: lutine-scrubbed-*
+          path: scrubbed-plans
           merge-multiple: true
 
       - name: Generate unified plan review & upsert sticky PR comment
         id: lutine
         uses: ./
         with:
-          plans: "plans/*.json"
+          plans: "scrubbed-plans/*.scrubbed.json"
           config: ".lutine.yaml"
           format: "markdown"
           github-comment: "true"

@@ -56,5 +56,8 @@ jobs:
           ./bin/lutine render --format html --out /tmp/preview.html testdata/*.json
           test -s /tmp/preview.html
 
-          ./bin/lutine scrub testdata/prod-eu-west-1.json > /tmp/scrubbed.json
-          test -s /tmp/scrubbed.json
+          ./bin/lutine scrub --project prod-eu-west-1 --out /tmp/prod-eu-west-1.scrubbed.json testdata/prod-eu-west-1.json
+          ./bin/lutine scrub --project prod-us-east-1 --out /tmp/prod-us-east-1.scrubbed.json testdata/prod-us-east-1.json
+          ./bin/lutine render --format json --out /tmp/bundle-fanin.v1.json /tmp/prod-eu-west-1.scrubbed.json /tmp/prod-us-east-1.scrubbed.json
+          test "$(jq -r '.plan_hash' /tmp/bundle.v1.json)" = "$(jq -r '.plan_hash' /tmp/bundle-fanin.v1.json)"
+          jq -e '.risk_findings | map(.rule_id) | index("multi-region-prod-change") != null' /tmp/bundle-fanin.v1.json >/dev/null

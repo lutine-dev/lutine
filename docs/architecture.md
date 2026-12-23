@@ -61,15 +61,20 @@ workflows:
 ```
 
 ### GitHub Actions / Matrix Monorepos
-Collect all `**/*.tfplan.json` files from matrix jobs and pass them together into a single `render` invocation so cross-region deduplication and multi-region risk findings run across the entire PR at once:
+Run `lutine scrub` locally inside each matrix job and upload **only** the resulting `scrubbed-plan.v1` artifacts (never raw `tofu show -json` output), then pass all downloaded `*.scrubbed.json` artifacts into a single `render` invocation so cross-region deduplication and multi-region risk findings run across the entire PR at once:
 
 ```bash
+# On each matrix worker (raw plan never leaves the runner):
+tofu show -json plan.tfplan \
+  | lutine scrub --project "$PROJECT_NAME" --out "$RUNNER_TEMP/${PROJECT_NAME}.scrubbed.json"
+
+# In the central review job (combines scrubbed-plan.v1 artifacts):
 lutine render \
   --repo "$GITHUB_REPOSITORY" \
   --pr "$PR_NUMBER" \
   --commit "$GITHUB_SHA" \
   --runner github-actions \
-  plans/*.json
+  scrubbed-plans/*.scrubbed.json
 ```
 
 ### Spacelift / Stategraph / HCP Terraform / Custom CI

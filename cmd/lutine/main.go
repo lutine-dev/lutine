@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -89,15 +90,16 @@ func usage(w io.Writer) {
 	fmt.Fprintf(w, `lutine — Runner-agnostic OpenTofu/Terraform Plan Review & Risk CLI
 
 Usage:
-  lutine render [flags] [plan.json ...]   Scrub, semantically diff, deduplicate, and render plans
-  lutine scrub  [flags] [plan.json]       Output a scrubbed plan JSON (local trust boundary check)
+  lutine render [flags] [plan.json ...]   Scrub, semantically diff, deduplicate, and render plans (or scrubbed-plan.v1 artifacts)
+  lutine scrub  [flags] [plan.json]       Emit a scrubbed-plan.v1 artifact for safe matrix fan-in or local inspection
   lutine push   [flags] [plan.json ...]   Build and upload a scrubbed bundle.v1.json to a review server
   lutine version                          Print version
 
 Examples:
   tofu show -json plan.tfplan | lutine render --project prod/eu-west-1 --atlantis-markers
+  tofu show -json plan.tfplan | lutine scrub --project prod-eu-west-1 --out prod-eu-west-1.scrubbed.json
   lutine render --format html --out preview.html testdata/prod-eu-west-1.json testdata/prod-us-east-1.json
-  lutine render --github-comment --repo org/infra --pr 42 --fail-on high testdata/*.json
+  lutine render --github-comment --repo org/infra --pr 42 --fail-on high scrubbed-plans/*.scrubbed.json
   lutine push --server https://review.example.com --oidc --repo org/infra --pr 42 testdata/*.json
 `)
 }
@@ -141,26 +143,73 @@ func loadAndBuildBundle(bf *buildPlanFlags, positional []string, stdin io.Reader
 	var inputs []dedup.ProjectInput
 	for _, pth := range paths {
 		var (
-			p        *plan.Plan
-			rawBytes int
-			err      error
-			name     string
+			raw []byte
+			err error
 		)
 		if pth == "-" {
-			p, rawBytes, err = plan.LoadReader(stdin)
+			raw, err = io.ReadAll(stdin)
+			if err != nil {
+				return nil, nil, fmt.Errorf("read stdin: %w", err)
+			}
+		} else {
+			raw, err = os.ReadFile(pth)
+			if err != nil {
+				return nil, nil, fmt.Errorf("open plan %s: %w", pth, err)
+			}
+		}
+
+		art, isArtifact, err := scrub.ParseArtifact(raw)
+		if err != nil {
+			return nil, nil, fmt.Errorf("load %s: %w", pth, err)
+		}
+		if isArtifact {
+			scrubbed := &scrub.ScrubbedPlan{
+				Plan:   art.Plan,
+				Report: art.Report,
+			}
+			if bf.paranoid && !art.Paranoid {
+				scrubbed = scrub.ApplyParanoid(scrubbed)
+			}
+			name := art.Project
+			if bf.projectName != "" && len(paths) == 1 {
+				name = bf.projectName
+			}
+			if name == "" {
+				if pth == "-" {
+					name = "stdin"
+				} else {
+					name = projectNameFromPath(pth)
+				}
+			}
+			rawBytes := art.RawBytes
+			if rawBytes == 0 {
+				rawBytes = len(raw)
+			}
+			inputs = append(inputs, dedup.ProjectInput{
+				Name:        name,
+				Region:      art.Region,
+				Environment: art.Environment,
+				Scrubbed:    scrubbed,
+				RawBytes:    rawBytes,
+			})
+			continue
+		}
+
+		p, rawBytes, err := plan.LoadReader(bytes.NewReader(raw))
+		if err != nil {
+			return nil, nil, err
+		}
+		var name string
+		if pth == "-" {
 			name = bf.projectName
 			if name == "" {
 				name = "stdin"
 			}
 		} else {
-			p, rawBytes, err = plan.LoadFile(pth)
 			name = bf.projectName
 			if name == "" || len(paths) > 1 {
-				name = strings.TrimSuffix(filepath.Base(pth), filepath.Ext(pth))
+				name = projectNameFromPath(pth)
 			}
-		}
-		if err != nil {
-			return nil, nil, err
 		}
 		scrubbed := scrub.Plan(p, scrub.Options{Paranoid: bf.paranoid})
 		inputs = append(inputs, dedup.ProjectInput{
@@ -421,35 +470,72 @@ func runPush(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	return nil
 }
 
+func projectNameFromPath(pth string) string {
+	base := filepath.Base(pth)
+	for _, suffix := range []string{".scrubbed.json", ".tfplan.json"} {
+		if strings.HasSuffix(base, suffix) {
+			return strings.TrimSuffix(base, suffix)
+		}
+	}
+	return strings.TrimSuffix(base, filepath.Ext(base))
+}
+
 func runScrub(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	fs := flag.NewFlagSet("scrub", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 
+	projectName := fs.String("project", "", "Project name to embed in the scrubbed-plan.v1 artifact")
+	region := fs.String("region", "", "Optional region override to embed in the scrubbed-plan.v1 artifact")
+	environment := fs.String("env", "", "Optional environment override to embed in the scrubbed-plan.v1 artifact")
 	paranoid := fs.Bool("paranoid", false, "Replace all scalar leaf values with type/length placeholders")
+	outPath := fs.String("out", "", "Write scrubbed artifact to file instead of stdout")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
+	if fs.NArg() > 1 {
+		return fmt.Errorf("scrub accepts at most one plan input path (got %d)", fs.NArg())
+	}
 
 	var (
-		p   *plan.Plan
-		err error
+		p        *plan.Plan
+		rawBytes int
+		err      error
+		inPath   string
 	)
 	if fs.NArg() == 0 || fs.Arg(0) == "-" {
-		p, _, err = plan.LoadReader(stdin)
+		p, rawBytes, err = plan.LoadReader(stdin)
 	} else {
-		p, _, err = plan.LoadFile(fs.Arg(0))
+		inPath = fs.Arg(0)
+		p, rawBytes, err = plan.LoadFile(inPath)
 	}
 	if err != nil {
 		return err
 	}
 
-	res := scrub.Plan(p, scrub.Options{Paranoid: *paranoid})
-	raw, err := json.MarshalIndent(res.Plan, "", "  ")
+	proj := strings.TrimSpace(*projectName)
+	if proj == "" && inPath != "" {
+		proj = projectNameFromPath(inPath)
+	}
+
+	opts := scrub.Options{Paranoid: *paranoid}
+	res := scrub.Plan(p, opts)
+	art := scrub.NewArtifact(proj, *region, *environment, rawBytes, opts, res)
+
+	raw, err := json.MarshalIndent(art, "", "  ")
 	if err != nil {
 		return err
 	}
-	fmt.Fprintf(stderr, "scrubbed: sensitive_masked=%d sensitive_changes=%d secondary_redactions=%d fail_closed=%d\n",
-		res.Report.SensitiveFieldsMasked, res.Report.SensitiveChanges, res.Report.SecondaryRedactions, res.Report.FailClosedRedactions)
-	_, _ = stdout.Write(append(raw, '\n'))
+	raw = append(raw, '\n')
+
+	if *outPath != "" {
+		if err := os.WriteFile(*outPath, raw, 0o644); err != nil {
+			return fmt.Errorf("write %s: %w", *outPath, err)
+		}
+	} else {
+		_, _ = stdout.Write(raw)
+	}
+
+	fmt.Fprintf(stderr, "scrubbed: project=%s sensitive_masked=%d sensitive_changes=%d secondary_redactions=%d fail_closed=%d\n",
+		art.Project, res.Report.SensitiveFieldsMasked, res.Report.SensitiveChanges, res.Report.SecondaryRedactions, res.Report.FailClosedRedactions)
 	return nil
 }
