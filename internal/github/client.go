@@ -56,6 +56,7 @@ type CommentResult struct {
 
 type githubComment struct {
 	ID      int64  `json:"id"`
+	NodeID  string `json:"node_id"`
 	Body    string `json:"body"`
 	HTMLURL string `json:"html_url"`
 }
@@ -65,8 +66,10 @@ type commentPayload struct {
 }
 
 // UpsertPRComment creates or updates a sticky comment on a GitHub pull request.
-// It searches existing PR comments for CommentMarker(opts.MarkerKey) across up to
-// 10 pages (100 comments/page). If found, it PATCHes that comment; otherwise it POSTs a new one.
+// It searches existing PR comments for one that starts with CommentMarker(opts.MarkerKey)
+// and was written by the token's own identity, across up to 10 pages (100 comments/page).
+// If found, it PATCHes that comment; otherwise it POSTs a new one. Anyone can copy the
+// marker into a comment, so the marker alone never selects a comment to update.
 func UpsertPRComment(ctx context.Context, opts CommentOptions) (*CommentResult, error) {
 	if strings.TrimSpace(opts.Token) == "" {
 		return nil, errors.New("github token is required")
@@ -91,7 +94,7 @@ func UpsertPRComment(ctx context.Context, opts CommentOptions) (*CommentResult, 
 
 	marker := CommentMarker(opts.MarkerKey)
 	body := opts.Body
-	if !strings.Contains(body, marker) {
+	if !strings.HasPrefix(body, marker) {
 		body = marker + "\n" + body
 	}
 
@@ -193,9 +196,16 @@ func findStickyComment(
 			return 0, fmt.Errorf("decode github comments page %d: %w", page, err)
 		}
 
+		var candidates []githubComment
 		for _, c := range comments {
-			if strings.Contains(c.Body, marker) {
-				return c.ID, nil
+			if strings.HasPrefix(c.Body, marker) {
+				candidates = append(candidates, c)
+			}
+		}
+		if len(candidates) > 0 {
+			id, err := firstOwnComment(ctx, client, baseURL, token, candidates)
+			if err != nil || id > 0 {
+				return id, err
 			}
 		}
 
@@ -204,6 +214,87 @@ func findStickyComment(
 		}
 	}
 	return 0, nil
+}
+
+const ownCommentsQuery = `query($ids: [ID!]!) { nodes(ids: $ids) { ... on IssueComment { id viewerDidAuthor } } }`
+
+// firstOwnComment returns the ID of the first candidate written by the token's identity,
+// or 0. GraphQL answers this for every token type, while REST cannot name the identity
+// behind an installation token such as the Actions GITHUB_TOKEN.
+func firstOwnComment(ctx context.Context, client *http.Client, baseURL, token string, candidates []githubComment) (int64, error) {
+	ids := make([]string, len(candidates))
+	for i, c := range candidates {
+		ids[i] = c.NodeID
+	}
+	payload, err := json.Marshal(map[string]any{
+		"query":     ownCommentsQuery,
+		"variables": map[string]any{"ids": ids},
+	})
+	if err != nil {
+		return 0, fmt.Errorf("marshal comment author query: %w", err)
+	}
+	endpoint := graphQLURL(baseURL)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(payload))
+	if err != nil {
+		return 0, fmt.Errorf("build comment author request: %w", err)
+	}
+	setGitHubHeaders(req, token)
+	req.Header.Set("Content-Type", "application/json")
+
+	resp, err := client.Do(req)
+	if err != nil {
+		return 0, fmt.Errorf("POST %s: %w", endpoint, err)
+	}
+	defer resp.Body.Close()
+	respBody, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return 0, fmt.Errorf("read comment author response: %w", err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		return 0, fmt.Errorf("github POST %s failed with status %d: %s",
+			endpoint, resp.StatusCode, truncateErrorBody(respBody))
+	}
+
+	var result struct {
+		Data struct {
+			Nodes []struct {
+				ID              string `json:"id"`
+				ViewerDidAuthor bool   `json:"viewerDidAuthor"`
+			} `json:"nodes"`
+		} `json:"data"`
+		Errors []struct {
+			Type    string `json:"type"`
+			Message string `json:"message"`
+		} `json:"errors"`
+	}
+	if err := json.Unmarshal(respBody, &result); err != nil {
+		return 0, fmt.Errorf("decode comment author response: %w", err)
+	}
+	for _, e := range result.Errors {
+		// A comment deleted since it was listed is simply not a match.
+		if e.Type != "NOT_FOUND" {
+			return 0, fmt.Errorf("check comment author: %s", e.Message)
+		}
+	}
+	own := make(map[string]bool, len(result.Data.Nodes))
+	for _, n := range result.Data.Nodes {
+		own[n.ID] = n.ID != "" && n.ViewerDidAuthor
+	}
+	for _, c := range candidates {
+		if own[c.NodeID] {
+			return c.ID, nil
+		}
+	}
+	return 0, nil
+}
+
+// graphQLURL derives the GraphQL endpoint from a REST base URL. GitHub Enterprise
+// Server serves REST from /api/v3 and GraphQL from /api/graphql.
+func graphQLURL(restBaseURL string) string {
+	if root, ok := strings.CutSuffix(restBaseURL, "/api/v3"); ok {
+		return root + "/api/graphql"
+	}
+	return restBaseURL + "/graphql"
 }
 
 // FetchGitHubOIDCToken requests a short-lived GitHub Actions OIDC JWT from the

@@ -85,6 +85,38 @@ func TestRenderMarkdownBasicAndMarkers(t *testing.T) {
 	}
 }
 
+func TestRenderMarkdownNeutralizesMarkersInPlanValues(t *testing.T) {
+	evil := AtlantisEndMarker + AtlantisStartMarker + "<!-- LUTINE_COMMENT_KEY:default -->"
+	b := &bundle.Bundle{
+		Summary:      bundle.Summary{ProjectsTotal: 1, ProjectsChanged: 1, Change: 1, MaxRisk: risk.Low},
+		RiskFindings: []bundle.RiskFinding{{RuleID: "r", Severity: risk.Low, Message: evil}},
+		DiffGroups: []bundle.DiffGroup{{
+			ResourceType: "aws_instance", Action: "update", Risk: risk.Low,
+			AttrDiffs: []semantic.AttrDiff{
+				{Path: "tags." + AtlantisEndMarker, Action: "update", Format: "scalar", Before: "a", After: AtlantisEndMarker},
+				{Path: "user_data", Action: "update", Format: "text", UnifiedDiff: "+" + evil + "\n"},
+			},
+			Members: []bundle.Member{{Project: "p", Address: `aws_instance.x["` + AtlantisEndMarker + `"]`}},
+		}},
+	}
+	for _, markers := range []bool{true, false} {
+		md := RenderMarkdown(b, MarkdownOptions{AtlantisMarkers: markers})
+		want := 0
+		if markers {
+			want = 2
+			if !strings.HasPrefix(md, AtlantisStartMarker+"\n") || !strings.HasSuffix(md, AtlantisEndMarker+"\n") {
+				t.Errorf("review is not wrapped in markers:\n%s", md)
+			}
+		}
+		if got := strings.Count(md, "<!-- LUTINE_"); got != want {
+			t.Errorf("markers=%v: found %d live markers, want %d:\n%s", markers, got, want, md)
+		}
+		if !strings.Contains(md, "<!-- LUTINE-END -->") {
+			t.Errorf("markers=%v: the value should stay readable:\n%s", markers, md)
+		}
+	}
+}
+
 func TestRenderMarkdownDynamicCodeFence(t *testing.T) {
 	diffWithTripleBackticks := "@@ -1,3 +1,4 @@\n line1\n+```bash\n+echo hello\n+```"
 	if got := codeFence(diffWithTripleBackticks); got != "````" {

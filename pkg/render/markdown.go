@@ -24,6 +24,23 @@ type MarkdownOptions struct {
 
 // RenderMarkdown produces a high-signal, single-comment GitHub/GitLab Markdown summary.
 func RenderMarkdown(b *bundle.Bundle, opts MarkdownOptions) string {
+	out := renderMarkdown(b, opts)
+	if !opts.AtlantisMarkers {
+		return neutralizeMarkers(out)
+	}
+	// Only the outer markers are ours. Any other came from a plan value and could make
+	// a consumer that splits on markers cut the review short.
+	body := strings.TrimSuffix(strings.TrimPrefix(out, AtlantisStartMarker+"\n"), AtlantisEndMarker+"\n")
+	return AtlantisStartMarker + "\n" + neutralizeMarkers(body) + AtlantisEndMarker + "\n"
+}
+
+// neutralizeMarkers breaks Lutine's HTML comment markers without changing the length of
+// s, so the byte budget still holds.
+func neutralizeMarkers(s string) string {
+	return strings.ReplaceAll(s, "<!-- LUTINE_", "<!-- LUTINE-")
+}
+
+func renderMarkdown(b *bundle.Bundle, opts MarkdownOptions) string {
 	maxBytes := opts.MaxBytes
 	if maxBytes <= 0 {
 		maxBytes = DefaultMaxBytes

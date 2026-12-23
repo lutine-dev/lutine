@@ -122,14 +122,29 @@ func TestUpsertPRComment_UpdateAcrossPagination(t *testing.T) {
 			}
 			if page == "2" {
 				comments := []githubComment{
-					{ID: 2001, Body: "another review"},
-					{ID: 2002, Body: "<!-- LUTINE_COMMENT_KEY:default -->\nold summary"},
+					{ID: 2000, NodeID: "IC_quote", Body: "see " + CommentMarker("")},
+					{ID: 2001, NodeID: "IC_other", Body: CommentMarker("") + "\nplanted by someone else"},
+					{ID: 2002, NodeID: "IC_own", Body: "<!-- LUTINE_COMMENT_KEY:default -->\nold summary"},
 					{ID: 2003, Body: "trailing note"},
 				}
 				_ = json.NewEncoder(w).Encode(comments)
 				return
 			}
 			t.Errorf("unexpected page requested: %s", page)
+		case r.Method == http.MethodPost && r.URL.Path == "/graphql":
+			var q struct {
+				Variables struct {
+					IDs []string `json:"ids"`
+				} `json:"variables"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&q); err != nil {
+				t.Fatalf("decode GraphQL body: %v", err)
+			}
+			// Comments that only quote the marker are not candidates.
+			if got := strings.Join(q.Variables.IDs, ","); got != "IC_other,IC_own" {
+				t.Errorf("GraphQL ids = %q", got)
+			}
+			_, _ = w.Write([]byte(`{"data":{"nodes":[{"id":"IC_other","viewerDidAuthor":false},{"id":"IC_own","viewerDidAuthor":true}]}}`))
 		case r.Method == http.MethodPatch && r.URL.Path == "/repos/acme/infra/issues/comments/2002":
 			gotPatch = true
 			var body commentPayload
@@ -209,6 +224,52 @@ func TestUpsertPRComment_CustomMarkerNoCollision(t *testing.T) {
 	}
 	if !gotPost || res.Updated || res.CommentID != 100 {
 		t.Fatalf("expected new comment (POST), got updated=%v id=%d", res.Updated, res.CommentID)
+	}
+}
+
+func TestUpsertPRComment_IgnoresOtherAuthors(t *testing.T) {
+	for name, tc := range map[string]struct {
+		graphQL  string
+		wantPost bool
+	}{
+		"another author":      {`{"data":{"nodes":[{"id":"IC_1","viewerDidAuthor":false}]}}`, true},
+		"deleted meanwhile":   {`{"data":{"nodes":[null]},"errors":[{"type":"NOT_FOUND","message":"gone"}]}`, true},
+		"author check failed": {`{"data":null,"errors":[{"type":"FORBIDDEN","message":"no access"}]}`, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			posted := false
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.Method + " " + r.URL.Path {
+				case "GET /repos/acme/infra/issues/7/comments":
+					_ = json.NewEncoder(w).Encode([]githubComment{{ID: 1, NodeID: "IC_1", Body: CommentMarker("") + "\nplanted"}})
+				case "POST /graphql":
+					_, _ = w.Write([]byte(tc.graphQL))
+				case "POST /repos/acme/infra/issues/7/comments":
+					posted = true
+					_, _ = w.Write([]byte(`{"id": 2}`))
+				default:
+					t.Errorf("unexpected request: %s %s", r.Method, r.URL)
+				}
+			}))
+			defer srv.Close()
+			res, err := UpsertPRComment(context.Background(), CommentOptions{
+				BaseURL: srv.URL, Token: "tok", Repo: "acme/infra", PRNumber: 7, Body: "review", HTTPClient: srv.Client(),
+			})
+			if posted != tc.wantPost || (err == nil) != tc.wantPost {
+				t.Fatalf("posted = %v, result = %+v, err = %v", posted, res, err)
+			}
+		})
+	}
+}
+
+func TestGraphQLURL(t *testing.T) {
+	for in, want := range map[string]string{
+		"https://api.github.com":         "https://api.github.com/graphql",
+		"https://ghe.example.com/api/v3": "https://ghe.example.com/api/graphql",
+	} {
+		if got := graphQLURL(in); got != want {
+			t.Errorf("graphQLURL(%q) = %q, want %q", in, got, want)
+		}
 	}
 }
 
