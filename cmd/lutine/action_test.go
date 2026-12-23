@@ -323,6 +323,7 @@ func TestCompositeActionReviewStepCriticalPlanAndOverrides(t *testing.T) {
 		res := runActionReviewStep(t, binPath, script, map[string]string{
 			"INPUT_PLANS":      "testdata/prod-eu-west-1.json",
 			"PR_AUTHOR":        "octocat",
+			"HEAD_SHA":         "cafe5678",
 			"INPUT_PUSH_URL":   srv.URL,
 			"INPUT_PUSH_TOKEN": "tok-123",
 		})
@@ -334,6 +335,9 @@ func TestCompositeActionReviewStepCriticalPlanAndOverrides(t *testing.T) {
 		}
 		if pushed.Context.Author != "octocat" {
 			t.Errorf("pushed Context.Author = %q, want octocat", pushed.Context.Author)
+		}
+		if pushed.Context.CommitSHA != "cafe5678" {
+			t.Errorf("pushed Context.CommitSHA = %q, want the pull request's head commit", pushed.Context.CommitSHA)
 		}
 		if err := pushed.Validate(); err != nil {
 			t.Errorf("pushed bundle failed validation: %v", err)
