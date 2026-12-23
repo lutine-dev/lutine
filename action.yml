@@ -15,7 +15,7 @@ inputs:
     required: false
     default: ""
   fail-on:
-    description: "Fail the workflow (exit code 2) if max risk >= threshold (low, medium, high, critical)."
+    description: "Fail the workflow (exit code 2) if max risk >= threshold (low, medium, high, critical, none, or off)."
     required: false
     default: ""
   paranoid:
@@ -186,7 +186,7 @@ runs:
 
         JSON_OUT="${INPUT_JSON_OUT:-bundle.v1.json}"
         mkdir -p "$(dirname "${JSON_OUT}")"
-        "${BIN}" render "${COMMON_ARGS[@]}" --format json --out "${JSON_OUT}" "${PLAN_FILES[@]}"
+        "${BIN}" render "${COMMON_ARGS[@]}" --fail-on none --format json --out "${JSON_OUT}" "${PLAN_FILES[@]}"
 
         if command -v jq >/dev/null 2>&1; then
           MAX_RISK="$(jq -r '.summary.max_risk // "low"' "${JSON_OUT}")"
@@ -203,7 +203,7 @@ runs:
         HTML_OUT="${INPUT_HTML_OUT}"
         if [[ -n "${HTML_OUT}" ]]; then
           mkdir -p "$(dirname "${HTML_OUT}")"
-          "${BIN}" render "${COMMON_ARGS[@]}" --format html --out "${HTML_OUT}" "${PLAN_FILES[@]}"
+          "${BIN}" render "${COMMON_ARGS[@]}" --fail-on none --format html --out "${HTML_OUT}" "${PLAN_FILES[@]}"
           echo "html-file=${HTML_OUT}" >> "$GITHUB_OUTPUT"
         else
           echo "html-file=" >> "$GITHUB_OUTPUT"
@@ -217,7 +217,7 @@ runs:
           elif [[ -n "${INPUT_PUSH_TOKEN}" ]]; then
             PUSH_ARGS+=( --token "${INPUT_PUSH_TOKEN}" )
           fi
-          PUSH_OUT="$("${BIN}" push "${PUSH_ARGS[@]}" "${COMMON_ARGS[@]}" "${PLAN_FILES[@]}")"
+          PUSH_OUT="$("${BIN}" push "${PUSH_ARGS[@]}" "${COMMON_ARGS[@]}" --fail-on none "${PLAN_FILES[@]}")"
           echo "${PUSH_OUT}"
           if [[ -z "${VIEW_URL}" ]] && command -v jq >/dev/null 2>&1; then
             PUSH_VIEW_URL="$(printf '%s' "${PUSH_OUT}" | jq -r '.view_url // empty' 2>/dev/null || true)"
@@ -247,6 +247,10 @@ runs:
         "${BIN}" render "${FINAL_ARGS[@]}" "${PLAN_FILES[@]}" > "${MD_TMP}"
         EXIT_CODE=$?
         set -e
+
+        if [[ "${EXIT_CODE}" -ne 0 && "${EXIT_CODE}" -ne 2 ]]; then
+          exit "${EXIT_CODE}"
+        fi
 
         cat "${MD_TMP}"
         if [[ "${INPUT_FORMAT}" == "markdown" || "${INPUT_FORMAT}" == "md" ]]; then
