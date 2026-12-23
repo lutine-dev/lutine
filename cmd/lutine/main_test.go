@@ -807,3 +807,107 @@ func TestRunRenderRejectsIncompatibleInputsAndFlagsDeferredPlans(t *testing.T) {
 		}
 	})
 }
+
+func TestRunRenderExplicitPlanNamesAndDuplicateRejection(t *testing.T) {
+	f1, f2 := fixturePaths(t)
+	raw1, err := os.ReadFile(f1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw2, err := os.ReadFile(f2)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Copy the two fixtures into nested directories using identical basenames (plan.json).
+	tmpDir := t.TempDir()
+	euDir := filepath.Join(tmpDir, "prod-eu-west-1")
+	usDir := filepath.Join(tmpDir, "prod-us-east-1")
+	if err := os.MkdirAll(euDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(usDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	euPlan := filepath.Join(euDir, "plan.json")
+	usPlan := filepath.Join(usDir, "plan.json")
+	if err := os.WriteFile(euPlan, raw1, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(usPlan, raw2, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("rejects duplicate derived project names", func(t *testing.T) {
+		var out, errBuf bytes.Buffer
+		code := run([]string{"render", "--fail-on", "critical", euPlan, usPlan}, strings.NewReader(""), &out, &errBuf)
+		if code != 1 {
+			t.Fatalf("expected exit 1 for duplicate project name 'plan', got %d (stderr: %s)", code, errBuf.String())
+		}
+		if !strings.Contains(errBuf.String(), `duplicate project name "plan"`) {
+			t.Fatalf("expected duplicate project name error, got: %s", errBuf.String())
+		}
+	})
+
+	t.Run("rejects --project with multiple inputs", func(t *testing.T) {
+		var out, errBuf bytes.Buffer
+		code := run([]string{"render", "--project", "prod-eu-west-1", f1, f2}, strings.NewReader(""), &out, &errBuf)
+		if code != 1 {
+			t.Fatalf("expected exit 1 for --project with multiple inputs, got %d (stderr: %s)", code, errBuf.String())
+		}
+		if !strings.Contains(errBuf.String(), "--project cannot be used with multiple plan inputs") {
+			t.Fatalf("unexpected error: %s", errBuf.String())
+		}
+	})
+
+	t.Run("rejects malformed --plan name=path and --project conflict", func(t *testing.T) {
+		badCases := []struct {
+			args    []string
+			wantSub string
+		}{
+			{[]string{"render", "--plan", "=foo.json"}, "project name before '=' cannot be empty"},
+			{[]string{"render", "--plan", "prod-eu-west-1="}, "plan path after '=' cannot be empty"},
+			{[]string{"render", "--project", "a", "--plan", "b=" + euPlan}, "--project cannot be combined"},
+			{[]string{"render", "--plan", "dup=" + euPlan, "--plan", "dup=" + usPlan}, `duplicate project name "dup"`},
+		}
+		for _, tc := range badCases {
+			var out, errBuf bytes.Buffer
+			code := run(tc.args, strings.NewReader(""), &out, &errBuf)
+			if code != 1 || !strings.Contains(errBuf.String(), tc.wantSub) {
+				t.Errorf("args=%v -> code=%d stderr=%q, want exit 1 containing %q", tc.args, code, errBuf.String(), tc.wantSub)
+			}
+		}
+	})
+
+	t.Run("explicit --plan name=path matches basename layout identically", func(t *testing.T) {
+		var baseOut, baseErr, namedOut, namedErr bytes.Buffer
+		baseCode := run([]string{"render", "--format", "json", "--fail-on", "critical", f1, f2}, strings.NewReader(""), &baseOut, &baseErr)
+		namedCode := run([]string{
+			"render", "--format", "json", "--fail-on", "critical",
+			"--plan", "prod-eu-west-1=" + euPlan,
+			"--plan", "prod-us-east-1=" + usPlan,
+		}, strings.NewReader(""), &namedOut, &namedErr)
+
+		if baseCode != 2 || namedCode != 2 {
+			t.Fatalf("expected exit 2 for both layouts, got base=%d (%s) named=%d (%s)", baseCode, baseErr.String(), namedCode, namedErr.String())
+		}
+
+		var baseBundle, namedBundle bundle.Bundle
+		if err := json.Unmarshal(baseOut.Bytes(), &baseBundle); err != nil {
+			t.Fatalf("unmarshal base bundle: %v", err)
+		}
+		if err := json.Unmarshal(namedOut.Bytes(), &namedBundle); err != nil {
+			t.Fatalf("unmarshal named bundle: %v", err)
+		}
+
+		if baseBundle.PlanHash != namedBundle.PlanHash {
+			t.Errorf("plan_hash mismatch: base=%s named=%s", baseBundle.PlanHash, namedBundle.PlanHash)
+		}
+		if !reflect.DeepEqual(baseBundle.RiskFindings, namedBundle.RiskFindings) {
+			t.Errorf("risk_findings mismatch:\nbase:  %+v\nnamed: %+v", baseBundle.RiskFindings, namedBundle.RiskFindings)
+		}
+		if !reflect.DeepEqual(baseBundle.Projects, namedBundle.Projects) {
+			t.Errorf("projects mismatch:\nbase:  %+v\nnamed: %+v", baseBundle.Projects, namedBundle.Projects)
+		}
+	})
+}

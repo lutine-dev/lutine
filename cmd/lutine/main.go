@@ -99,6 +99,7 @@ Examples:
   tofu show -json plan.tfplan | lutine render --project prod/eu-west-1 --atlantis-markers
   tofu show -json plan.tfplan | lutine scrub --project prod-eu-west-1 --out prod-eu-west-1.scrubbed.json
   lutine render --format html --out preview.html testdata/prod-eu-west-1.json testdata/prod-us-east-1.json
+  lutine render --plan prod-eu-west-1=prod-eu-west-1/plan.json --plan prod-us-east-1=prod-us-east-1/plan.json
   lutine render --github-comment --repo org/infra --pr 42 --fail-on high scrubbed-plans/*.scrubbed.json
   lutine push --server https://review.example.com --oidc --repo org/infra --pr 42 testdata/*.json
 `)
@@ -117,8 +118,8 @@ type buildPlanFlags struct {
 }
 
 func registerBuildFlags(fs *flag.FlagSet, bf *buildPlanFlags) {
-	fs.Var(&bf.planFlags, "plan", "Path to Terraform/OpenTofu JSON plan (repeatable; use '-' for stdin)")
-	fs.StringVar(&bf.projectName, "project", "", "Project name when reading a single plan or stdin")
+	fs.Var(&bf.planFlags, "plan", "Path or name=path to Terraform/OpenTofu JSON plan (repeatable; use '-' for stdin)")
+	fs.StringVar(&bf.projectName, "project", "", "Project name for a single plan or stdin (use --plan name=path for multiple plans)")
 	fs.StringVar(&bf.repo, "repo", "", "Repository name (e.g. org/infra)")
 	fs.IntVar(&bf.prNum, "pr", 0, "Pull request number")
 	fs.StringVar(&bf.commitSHA, "commit", "", "Commit SHA")
@@ -128,20 +129,65 @@ func registerBuildFlags(fs *flag.FlagSet, bf *buildPlanFlags) {
 	fs.StringVar(&bf.failOn, "fail-on", "", "Exit with code 2 if max risk >= threshold (low|medium|high|critical)")
 }
 
+type planSpec struct {
+	explicitName string
+	path         string
+}
+
+func parsePlanFlag(rawSpec string) (planSpec, error) {
+	if name, pth, hasEq := strings.Cut(rawSpec, "="); hasEq {
+		name = strings.TrimSpace(name)
+		pth = strings.TrimSpace(pth)
+		if name == "" {
+			return planSpec{}, fmt.Errorf("invalid --plan %q: project name before '=' cannot be empty", rawSpec)
+		}
+		if pth == "" {
+			return planSpec{}, fmt.Errorf("invalid --plan %q: plan path after '=' cannot be empty", rawSpec)
+		}
+		return planSpec{explicitName: name, path: pth}, nil
+	}
+	pth := strings.TrimSpace(rawSpec)
+	if pth == "" {
+		return planSpec{}, fmt.Errorf("invalid --plan: path cannot be empty")
+	}
+	return planSpec{path: pth}, nil
+}
+
 func loadAndBuildBundle(bf *buildPlanFlags, positional []string, stdin io.Reader) (*bundle.Bundle, *config.Config, error) {
 	cfg, err := config.LoadOptional(bf.configPath)
 	if err != nil {
 		return nil, nil, err
 	}
 
-	paths := append([]string(nil), bf.planFlags...)
-	paths = append(paths, positional...)
-	if len(paths) == 0 {
-		paths = []string{"-"}
+	specs := make([]planSpec, 0, len(bf.planFlags)+len(positional))
+	for _, rawSpec := range bf.planFlags {
+		sp, err := parsePlanFlag(rawSpec)
+		if err != nil {
+			return nil, nil, err
+		}
+		specs = append(specs, sp)
+	}
+	for _, pth := range positional {
+		specs = append(specs, planSpec{path: pth})
+	}
+	if len(specs) == 0 {
+		specs = []planSpec{{path: "-"}}
 	}
 
+	projectFlag := strings.TrimSpace(bf.projectName)
+	if projectFlag != "" {
+		if len(specs) > 1 {
+			return nil, nil, fmt.Errorf("--project cannot be used with multiple plan inputs (%d given); use --plan name=path for each input", len(specs))
+		}
+		if specs[0].explicitName != "" {
+			return nil, nil, fmt.Errorf("--project cannot be combined with explicit --plan name=path (%q)", specs[0].explicitName+"="+specs[0].path)
+		}
+	}
+
+	seenProjects := make(map[string]string, len(specs))
 	var inputs []dedup.ProjectInput
-	for _, pth := range paths {
+	for _, sp := range specs {
+		pth := sp.path
 		var (
 			raw []byte
 			err error
@@ -170,9 +216,12 @@ func loadAndBuildBundle(bf *buildPlanFlags, positional []string, stdin io.Reader
 			if bf.paranoid && !art.Paranoid {
 				scrubbed = scrub.ApplyParanoid(scrubbed)
 			}
-			name := art.Project
-			if bf.projectName != "" && len(paths) == 1 {
-				name = bf.projectName
+			name := sp.explicitName
+			if name == "" && projectFlag != "" {
+				name = projectFlag
+			}
+			if name == "" {
+				name = strings.TrimSpace(art.Project)
 			}
 			if name == "" {
 				if pth == "-" {
@@ -181,6 +230,11 @@ func loadAndBuildBundle(bf *buildPlanFlags, positional []string, stdin io.Reader
 					name = projectNameFromPath(pth)
 				}
 			}
+			if prev, dup := seenProjects[name]; dup {
+				return nil, nil, fmt.Errorf("duplicate project name %q (from %s and %s); assign distinct names with --plan name=path", name, prev, pth)
+			}
+			seenProjects[name] = pth
+
 			rawBytes := art.RawBytes
 			if rawBytes == 0 {
 				rawBytes = len(raw)
@@ -199,18 +253,22 @@ func loadAndBuildBundle(bf *buildPlanFlags, positional []string, stdin io.Reader
 		if err != nil {
 			return nil, nil, err
 		}
-		var name string
-		if pth == "-" {
-			name = bf.projectName
-			if name == "" {
+		name := sp.explicitName
+		if name == "" && projectFlag != "" {
+			name = projectFlag
+		}
+		if name == "" {
+			if pth == "-" {
 				name = "stdin"
-			}
-		} else {
-			name = bf.projectName
-			if name == "" || len(paths) > 1 {
+			} else {
 				name = projectNameFromPath(pth)
 			}
 		}
+		if prev, dup := seenProjects[name]; dup {
+			return nil, nil, fmt.Errorf("duplicate project name %q (from %s and %s); assign distinct names with --plan name=path", name, prev, pth)
+		}
+		seenProjects[name] = pth
+
 		scrubbed := scrub.Plan(p, scrub.Options{Paranoid: bf.paranoid})
 		inputs = append(inputs, dedup.ProjectInput{
 			Name:     name,
