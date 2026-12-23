@@ -335,3 +335,102 @@ func TestEvaluatePRAndWithConfig(t *testing.T) {
 		t.Fatalf("missing expected custom findings: %+v", customFindings)
 	}
 }
+
+func TestEvaluateResourceActionsReplacementsAndUnsupported(t *testing.T) {
+	normalDiff := []semantic.AttrDiff{{Path: "engine_version", Action: "update", Format: "scalar", Before: "14", After: "15"}}
+
+	cases := []struct {
+		name       string
+		resType    string
+		action     string
+		actions    []string
+		wantLevel  string
+		wantReason string
+	}{
+		{
+			name:       "stateful delete-create",
+			resType:    "aws_db_instance",
+			action:     "replace",
+			actions:    []string{"delete", "create"},
+			wantLevel:  Critical,
+			wantReason: "replace of stateful resource aws_db_instance",
+		},
+		{
+			name:       "stateful create-delete",
+			resType:    "aws_db_instance",
+			action:     "replace",
+			actions:    []string{"create", "delete"},
+			wantLevel:  Critical,
+			wantReason: "replace of stateful resource aws_db_instance",
+		},
+		{
+			name:       "stateful forget-create",
+			resType:    "aws_db_instance",
+			action:     "replace",
+			actions:    []string{"forget", "create"},
+			wantLevel:  Critical,
+			wantReason: "replace (forget from state + create, forget -> create) of stateful resource aws_db_instance",
+		},
+		{
+			name:       "stateful create-forget",
+			resType:    "aws_db_instance",
+			action:     "replace",
+			actions:    []string{"create", "forget"},
+			wantLevel:  Critical,
+			wantReason: "replace (forget from state + create, create -> forget) of stateful resource aws_db_instance",
+		},
+		{
+			name:       "non-stateful create-forget",
+			resType:    "aws_instance",
+			action:     "replace",
+			actions:    []string{"create", "forget"},
+			wantLevel:  High,
+			wantReason: "replace (forget from state + create, create -> forget) of aws_instance",
+		},
+		{
+			name:       "unsupported sequence non-stateful",
+			resType:    "aws_instance",
+			action:     "unsupported",
+			actions:    []string{"refresh", "update"},
+			wantLevel:  High,
+			wantReason: "unsupported action sequence [refresh, update] on aws_instance",
+		},
+		{
+			name:       "unsupported sequence stateful",
+			resType:    "aws_db_instance",
+			action:     "unsupported",
+			actions:    []string{"import"},
+			wantLevel:  Critical,
+			wantReason: "unsupported action sequence [import] on stateful resource aws_db_instance",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			lvl, reasons := EvaluateResourceActionsWithConfig(tc.resType, tc.action, tc.actions, normalDiff, nil)
+			if lvl != tc.wantLevel {
+				t.Fatalf("level = %q, want %q (reasons=%v)", lvl, tc.wantLevel, reasons)
+			}
+			if !strings.Contains(strings.Join(reasons, "; "), tc.wantReason) {
+				t.Fatalf("reasons %v do not contain %q", reasons, tc.wantReason)
+			}
+		})
+	}
+
+	// PR-level finding for unsupported action sequences.
+	findings := EvaluatePR([]bundle.DiffGroup{
+		{
+			ResourceType: "aws_instance",
+			Action:       "unsupported",
+			Actions:      []string{"refresh", "update"},
+			Risk:         High,
+			Members:      []bundle.Member{{Project: "prod-eu-west-1", Address: "aws_instance.odd"}},
+		},
+	})
+	if len(findings) != 1 || findings[0].RuleID != "unsupported-action-sequence" || findings[0].Severity != High {
+		t.Fatalf("expected unsupported-action-sequence finding at high, got %+v", findings)
+	}
+	if len(findings[0].Targets) != 1 || findings[0].Targets[0] != "prod-eu-west-1:aws_instance.odd [refresh,update]" {
+		t.Fatalf("unexpected targets: %+v", findings[0].Targets)
+	}
+}

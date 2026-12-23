@@ -567,3 +567,111 @@ func TestExampleGitHubActionsWorkflowScrubsBeforeUpload(t *testing.T) {
 		t.Fatalf("expected workflow to upload and consume `.scrubbed.json` artifacts")
 	}
 }
+
+func TestRunRenderAllFourReplacementVariantsAndUnsupportedActions(t *testing.T) {
+	variants := []struct {
+		name           string
+		actions        []string
+		wantForgetHint bool
+	}{
+		{name: "delete-create", actions: []string{"delete", "create"}, wantForgetHint: false},
+		{name: "create-delete", actions: []string{"create", "delete"}, wantForgetHint: false},
+		{name: "forget-create", actions: []string{"forget", "create"}, wantForgetHint: true},
+		{name: "create-forget", actions: []string{"create", "forget"}, wantForgetHint: true},
+	}
+
+	for _, tc := range variants {
+		t.Run(tc.name, func(t *testing.T) {
+			actionsJSON, _ := json.Marshal(tc.actions)
+			rawPlan := `{
+				"format_version": "1.2",
+				"terraform_version": "1.9.0",
+				"resource_changes": [
+					{
+						"address": "aws_db_instance.primary",
+						"type": "aws_db_instance",
+						"name": "primary",
+						"change": {
+							"actions": ` + string(actionsJSON) + `,
+							"before": {"engine_version": "14.6"},
+							"after": {"engine_version": "15.4"}
+						}
+					}
+				]
+			}`
+
+			// JSON output + --fail-on high must exit 2 and classify as critical replace.
+			var jsonOut, errBuf bytes.Buffer
+			code := run([]string{"render", "--format", "json", "--project", "staging-eu-west-1", "--fail-on", "high"}, strings.NewReader(rawPlan), &jsonOut, &errBuf)
+			if code != 2 {
+				t.Fatalf("variant %s: expected exit 2 with --fail-on high, got %d (stderr: %s)", tc.name, code, errBuf.String())
+			}
+
+			var b bundle.Bundle
+			if err := json.Unmarshal(jsonOut.Bytes(), &b); err != nil {
+				t.Fatalf("unmarshal bundle: %v", err)
+			}
+			if b.Summary.Replace != 1 || b.Summary.Add != 0 || b.Summary.Destroy != 0 {
+				t.Fatalf("variant %s: expected replace=1 add=0 destroy=0, got %+v", tc.name, b.Summary)
+			}
+			if b.Summary.MaxRisk != "critical" {
+				t.Fatalf("variant %s: expected max_risk=critical, got %q", tc.name, b.Summary.MaxRisk)
+			}
+			if len(b.DiffGroups) != 1 || b.DiffGroups[0].Action != "replace" || !reflect.DeepEqual(b.DiffGroups[0].Actions, tc.actions) {
+				t.Fatalf("variant %s: unexpected DiffGroups: %+v", tc.name, b.DiffGroups)
+			}
+			foundStateful := false
+			for _, rf := range b.RiskFindings {
+				if rf.RuleID == "stateful-destructive-change" && rf.Severity == "critical" {
+					foundStateful = true
+				}
+			}
+			if !foundStateful {
+				t.Fatalf("variant %s: expected critical stateful-destructive-change finding, got %+v", tc.name, b.RiskFindings)
+			}
+
+			// Markdown output distinguishes forget-based state removal from destroy-based replacement.
+			var mdOut bytes.Buffer
+			errBuf.Reset()
+			code = run([]string{"render", "--format", "markdown", "--project", "staging-eu-west-1", "--fail-on", "critical"}, strings.NewReader(rawPlan), &mdOut, &errBuf)
+			if code != 2 {
+				t.Fatalf("variant %s: expected exit 2 with --fail-on critical, got %d", tc.name, code)
+			}
+			wantLabel := "replace: " + strings.Join(tc.actions, " → ")
+			if !strings.Contains(mdOut.String(), wantLabel) {
+				t.Errorf("variant %s: expected markdown to contain %q\ngot:\n%s", tc.name, wantLabel, mdOut.String())
+			}
+			hasForgetNote := strings.Contains(mdOut.String(), "forget from state")
+			if hasForgetNote != tc.wantForgetHint {
+				t.Errorf("variant %s: forget note present=%v, want %v", tc.name, hasForgetNote, tc.wantForgetHint)
+			}
+		})
+	}
+
+	t.Run("unsupported action sequence fails high gate", func(t *testing.T) {
+		rawPlan := `{
+			"format_version": "1.2",
+			"terraform_version": "1.9.0",
+			"resource_changes": [
+				{
+					"address": "aws_instance.custom",
+					"type": "aws_instance",
+					"name": "custom",
+					"change": {
+						"actions": ["refresh", "update"],
+						"before": {"ami": "ami-1"},
+						"after": {"ami": "ami-2"}
+					}
+				}
+			]
+		}`
+		var out, errBuf bytes.Buffer
+		code := run([]string{"render", "--format", "json", "--project", "dev-eu-west-1", "--fail-on", "high"}, strings.NewReader(rawPlan), &out, &errBuf)
+		if code != 2 {
+			t.Fatalf("expected exit 2 for unsupported action sequence under --fail-on high, got %d (stderr: %s)", code, errBuf.String())
+		}
+		if !strings.Contains(out.String(), `"unsupported-action-sequence"`) {
+			t.Fatalf("expected unsupported-action-sequence finding in JSON output:\n%s", out.String())
+		}
+	})
+}

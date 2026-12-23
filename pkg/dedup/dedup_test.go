@@ -439,3 +439,104 @@ func TestBuildWithConfig(t *testing.T) {
 		t.Fatalf("expected critical multi-region-prod-change finding, got %+v", b.RiskFindings)
 	}
 }
+
+func TestReplacementOrdersDistinguishedAndUnsupportedFlagged(t *testing.T) {
+	// Ensure forget-based replacement and destroy-based replacement do not merge into one group.
+	pDeleteCreate := &plan.Plan{
+		FormatVersion: "1.2",
+		ResourceChanges: []plan.ResourceChange{
+			{
+				Address: "aws_db_instance.main",
+				Type:    "aws_db_instance",
+				Name:    "main",
+				Change: plan.Change{
+					Actions: []string{"delete", "create"},
+					Before:  map[string]any{"engine_version": "14.6"},
+					After:   map[string]any{"engine_version": "15.4"},
+				},
+			},
+		},
+	}
+	pCreateForget := &plan.Plan{
+		FormatVersion: "1.2",
+		ResourceChanges: []plan.ResourceChange{
+			{
+				Address: "aws_db_instance.main",
+				Type:    "aws_db_instance",
+				Name:    "main",
+				Change: plan.Change{
+					Actions: []string{"create", "forget"},
+					Before:  map[string]any{"engine_version": "14.6"},
+					After:   map[string]any{"engine_version": "15.4"},
+				},
+			},
+		},
+	}
+
+	b := Build([]ProjectInput{
+		{Name: "staging-eu-west-1", Scrubbed: scrub.Plan(pDeleteCreate, scrub.Options{})},
+		{Name: "staging-us-east-1", Scrubbed: scrub.Plan(pCreateForget, scrub.Options{})},
+	}, bundle.Context{})
+
+	if b.Summary.Replace != 2 || b.Summary.Add != 0 || b.Summary.Destroy != 0 {
+		t.Fatalf("expected Replace=2 Add=0 Destroy=0, got %+v", b.Summary)
+	}
+	if len(b.DiffGroups) != 2 {
+		t.Fatalf("expected destroy-replace and forget-replace to remain distinct DiffGroups, got %d", len(b.DiffGroups))
+	}
+	seenSeqs := map[string]bool{}
+	for _, g := range b.DiffGroups {
+		if g.Action != "replace" || g.Risk != risk.Critical {
+			t.Fatalf("expected critical replace group, got %+v", g)
+		}
+		seenSeqs[strings.Join(g.Actions, ",")] = true
+		if len(g.Members) != 1 || strings.Join(g.Members[0].Actions, ",") != strings.Join(g.Actions, ",") {
+			t.Fatalf("expected member Actions to match group Actions: %+v", g)
+		}
+	}
+	if !seenSeqs["delete,create"] || !seenSeqs["create,forget"] {
+		t.Fatalf("expected both original action sequences retained, got %+v", seenSeqs)
+	}
+
+	// Unsupported action sequences in resources and outputs must be surfaced and flagged.
+	pUnsupported := &plan.Plan{
+		FormatVersion: "1.2",
+		ResourceChanges: []plan.ResourceChange{
+			{
+				Address: "aws_instance.weird",
+				Type:    "aws_instance",
+				Name:    "weird",
+				Change: plan.Change{
+					Actions: []string{"refresh", "update"},
+					Before:  map[string]any{"tags": map[string]any{"a": "1"}},
+					After:   map[string]any{"tags": map[string]any{"a": "2"}},
+				},
+			},
+		},
+		OutputChanges: map[string]plan.Change{
+			"weird_out": {
+				Actions: []string{"mystery"},
+				Before:  "a",
+				After:   "b",
+			},
+		},
+	}
+	bu := Build([]ProjectInput{
+		{Name: "dev-eu-west-1", Scrubbed: scrub.Plan(pUnsupported, scrub.Options{})},
+	}, bundle.Context{})
+	if bu.Summary.MaxRisk != risk.High {
+		t.Fatalf("expected unsupported action sequence to raise max_risk=high, got %q", bu.Summary.MaxRisk)
+	}
+	if len(bu.DiffGroups) != 1 || bu.DiffGroups[0].Action != plan.ActionUnsupported {
+		t.Fatalf("expected unsupported DiffGroup, got %+v", bu.DiffGroups)
+	}
+	foundUnsupported := false
+	for _, rf := range bu.RiskFindings {
+		if rf.RuleID == "unsupported-action-sequence" && len(rf.Targets) == 2 {
+			foundUnsupported = true
+		}
+	}
+	if !foundUnsupported {
+		t.Fatalf("expected unsupported-action-sequence finding covering resource and output, got %+v", bu.RiskFindings)
+	}
+}

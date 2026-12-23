@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -66,6 +67,7 @@ func BuildWithConfig(inputs []ProjectInput, ctx bundle.Context, cfg *config.Conf
 
 	groupMap := make(map[string]*groupEntry)
 	driftGroupMap := make(map[string]*groupEntry)
+	var extraUnsupportedTargets []string
 
 	for _, in := range inputs {
 		reg := in.Region
@@ -107,7 +109,7 @@ func BuildWithConfig(inputs []ProjectInput, ctx bundle.Context, cfg *config.Conf
 		projectMutated := false
 		for _, rc := range in.Scrubbed.Plan.ResourceChanges {
 			act := plan.ActionKind(rc.Change.Actions)
-			if !plan.IsMutating(act) {
+			if !plan.IsMutating(act) && act != plan.ActionUnsupported {
 				continue
 			}
 			projectMutated = true
@@ -141,7 +143,7 @@ func BuildWithConfig(inputs []ProjectInput, ctx bundle.Context, cfg *config.Conf
 			for _, k := range outKeys {
 				ch := in.Scrubbed.Plan.OutputChanges[k]
 				act := plan.ActionKind(ch.Actions)
-				if !plan.IsMutating(act) {
+				if !plan.IsMutating(act) && act != plan.ActionUnsupported {
 					continue
 				}
 				d := buildOutputDiff(k, act, ch)
@@ -154,9 +156,14 @@ func BuildWithConfig(inputs []ProjectInput, ctx bundle.Context, cfg *config.Conf
 					Region:    reg,
 					Name:      k,
 					Action:    act,
+					Actions:   copyStrings(ch.Actions),
 					Sensitive: sens,
 					Diff:      d,
 				})
+				if act == plan.ActionUnsupported {
+					extraUnsupportedTargets = append(extraUnsupportedTargets,
+						fmtUnsupportedTarget(in.Name+":output."+k, ch.Actions))
+				}
 				ps.OutputsChanged++
 				b.Summary.OutputsChanged++
 				projectMutated = true
@@ -166,11 +173,15 @@ func BuildWithConfig(inputs []ProjectInput, ctx bundle.Context, cfg *config.Conf
 		// Process detected resource drift separately from planned mutations.
 		for _, rc := range in.Scrubbed.Plan.ResourceDrift {
 			act := plan.ActionKind(rc.Change.Actions)
-			if !plan.IsMutating(act) {
+			if !plan.IsMutating(act) && act != plan.ActionUnsupported {
 				continue
 			}
 			ps.Drift++
 			b.Summary.Drift++
+			if act == plan.ActionUnsupported {
+				extraUnsupportedTargets = append(extraUnsupportedTargets,
+					fmtUnsupportedTarget(in.Name+":drift:"+rc.Address, rc.Change.Actions))
+			}
 			addResourceToGroupMap(driftGroupMap, rc, act, in.Name, reg, env, cfg)
 		}
 
@@ -199,6 +210,33 @@ func BuildWithConfig(inputs []ProjectInput, ctx bundle.Context, cfg *config.Conf
 	})
 
 	b.RiskFindings = risk.EvaluatePRWithConfig(b.DiffGroups, cfg)
+	if len(extraUnsupportedTargets) > 0 {
+		merged := false
+		for i := range b.RiskFindings {
+			if b.RiskFindings[i].RuleID == "unsupported-action-sequence" {
+				b.RiskFindings[i].Targets = mergeUniqueSorted(b.RiskFindings[i].Targets, extraUnsupportedTargets)
+				b.RiskFindings[i].Message = fmtUnsupportedFindingMessage(len(b.RiskFindings[i].Targets))
+				merged = true
+				break
+			}
+		}
+		if !merged {
+			targets := mergeUniqueSorted(nil, extraUnsupportedTargets)
+			b.RiskFindings = append(b.RiskFindings, bundle.RiskFinding{
+				RuleID:   "unsupported-action-sequence",
+				Severity: risk.High,
+				Message:  fmtUnsupportedFindingMessage(len(targets)),
+				Targets:  targets,
+			})
+			sort.Slice(b.RiskFindings, func(i, j int) bool {
+				ri, rj := risk.Rank(b.RiskFindings[i].Severity), risk.Rank(b.RiskFindings[j].Severity)
+				if ri != rj {
+					return ri > rj
+				}
+				return b.RiskFindings[i].RuleID < b.RiskFindings[j].RuleID
+			})
+		}
+	}
 	for _, rf := range b.RiskFindings {
 		b.Summary.MaxRisk = risk.Max(b.Summary.MaxRisk, rf.Severity)
 	}
@@ -217,15 +255,17 @@ func addResourceToGroupMap(
 	cfg *config.Config,
 ) string {
 	attrDiffs := semantic.DiffChange(rc.Change)
-	rLevel, rReasons := risk.EvaluateResourceWithConfig(rc.Type, act, attrDiffs, cfg)
+	actionsCopy := copyStrings(rc.Change.Actions)
+	rLevel, rReasons := risk.EvaluateResourceActionsWithConfig(rc.Type, act, actionsCopy, attrDiffs, cfg)
 	replacePaths := plan.FormatReplacePaths(rc.Change.ReplacePaths)
 
-	fp := fingerprintChange(rc.Type, act, attrDiffs, project, reg)
+	fp := fingerprintChange(rc.Type, act, actionsCopy, attrDiffs, project, reg)
 	member := bundle.Member{
 		Project:      project,
 		Region:       reg,
 		Environment:  env,
 		Address:      rc.Address,
+		Actions:      actionsCopy,
 		ActionReason: rc.ActionReason,
 	}
 
@@ -251,6 +291,7 @@ func addResourceToGroupMap(
 				Fingerprint:    fp,
 				ResourceType:   rc.Type,
 				Action:         act,
+				Actions:        actionsCopy,
 				Risk:           rLevel,
 				RiskReasons:    rReasons,
 				FormattingOnly: allFmt,
@@ -454,7 +495,7 @@ func mergeUniqueSorted(existing, add []string) []string {
 	return out
 }
 
-func fingerprintChange(resourceType, action string, diffs []semantic.AttrDiff, project, region string) string {
+func fingerprintChange(resourceType, action string, actions []string, diffs []semantic.AttrDiff, project, region string) string {
 	type normAttr struct {
 		Path   string
 		Action string
@@ -474,13 +515,38 @@ func fingerprintChange(resourceType, action string, diffs []semantic.AttrDiff, p
 			Diff:   normalizeTokens(d.UnifiedDiff, project, region),
 		})
 	}
+	var seq []string
+	if action == "replace" || action == plan.ActionUnsupported {
+		seq = actions
+	}
 	raw, _ := json.Marshal(struct {
 		T string
 		A string
+		S []string `json:"S,omitempty"`
 		D []normAttr
-	}{T: resourceType, A: action, D: norm})
+	}{T: resourceType, A: action, S: seq, D: norm})
 	sum := sha256.Sum256(raw)
 	return hex.EncodeToString(sum[:12])
+}
+
+func copyStrings(in []string) []string {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]string, len(in))
+	copy(out, in)
+	return out
+}
+
+func fmtUnsupportedTarget(target string, actions []string) string {
+	if len(actions) == 0 {
+		return target
+	}
+	return target + " [" + strings.Join(actions, ",") + "]"
+}
+
+func fmtUnsupportedFindingMessage(count int) string {
+	return strconv.Itoa(count) + " resource(s) use an unsupported Terraform/OpenTofu action sequence"
 }
 
 func normalizeTokens(s, project, region string) string {
@@ -501,7 +567,7 @@ func actionPriority(act string) int {
 	switch act {
 	case "delete", "forget":
 		return 4
-	case "replace":
+	case "replace", plan.ActionUnsupported:
 		return 3
 	case "update":
 		return 2

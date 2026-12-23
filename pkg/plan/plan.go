@@ -48,12 +48,17 @@ type Change struct {
 	ReplacePaths    [][]any  `json:"replace_paths,omitempty"`
 }
 
+// ActionUnsupported is the canonical action kind returned for unrecognized
+// Terraform/OpenTofu action sequences.
+const ActionUnsupported = "unsupported"
+
 // ActionKind normalizes Terraform/OpenTofu action slices into a canonical action label.
+// Unrecognized action sequences return ActionUnsupported rather than falling back to actions[0].
 func ActionKind(actions []string) string {
 	switch {
 	case len(actions) == 0:
 		return "no-op"
-	case len(actions) == 2 && slices.Contains(actions, "delete") && slices.Contains(actions, "create"):
+	case IsReplaceActions(actions):
 		return "replace"
 	case slices.Equal(actions, []string{"create"}):
 		return "create"
@@ -68,8 +73,36 @@ func ActionKind(actions []string) string {
 	case slices.Equal(actions, []string{"forget"}):
 		return "forget"
 	default:
-		return actions[0]
+		return ActionUnsupported
 	}
+}
+
+// IsReplaceActions reports whether actions is one of the four Terraform/OpenTofu
+// replacement sequences: ["delete","create"], ["create","delete"],
+// ["forget","create"], or ["create","forget"].
+func IsReplaceActions(actions []string) bool {
+	if len(actions) != 2 {
+		return false
+	}
+	return (actions[0] == "delete" && actions[1] == "create") ||
+		(actions[0] == "create" && actions[1] == "delete") ||
+		(actions[0] == "forget" && actions[1] == "create") ||
+		(actions[0] == "create" && actions[1] == "forget")
+}
+
+// IsForgetReplaceActions reports whether actions represents a state-removal replacement
+// (["forget","create"] or ["create","forget"]) rather than a destroy-based replacement.
+func IsForgetReplaceActions(actions []string) bool {
+	if len(actions) != 2 {
+		return false
+	}
+	return (actions[0] == "forget" && actions[1] == "create") ||
+		(actions[0] == "create" && actions[1] == "forget")
+}
+
+// IsSupportedActions reports whether actions is a recognized Terraform/OpenTofu action sequence.
+func IsSupportedActions(actions []string) bool {
+	return ActionKind(actions) != ActionUnsupported
 }
 
 // IsMutating returns true if the action changes real infrastructure.

@@ -310,15 +310,22 @@ func omittedFooter(omitted int, kind, viewURL string) string {
 
 const detailsCloseTag = "\n</details>\n\n"
 
+func formatGroupAction(g bundle.DiffGroup) string {
+	if (g.Action == "replace" || g.Action == "unsupported") && len(g.Actions) > 0 {
+		return g.Action + ": " + strings.Join(g.Actions, " → ")
+	}
+	return g.Action
+}
+
 func renderGroupHeaderMarkdown(num int, g bundle.DiffGroup) string {
 	var sb strings.Builder
 	open := ""
-	if risk.Rank(g.Risk) >= risk.Rank(risk.High) || g.Action == "delete" || g.Action == "replace" {
+	if risk.Rank(g.Risk) >= risk.Rank(risk.High) || g.Action == "delete" || g.Action == "replace" || g.Action == "unsupported" {
 		open = " open"
 	}
 
 	title := fmt.Sprintf("%s **%d. %s (%s)** — %d resource(s)",
-		riskBadge(g.Risk), num, wrapInlineCode(g.ResourceType, 0), g.Action, len(g.Members))
+		riskBadge(g.Risk), num, wrapInlineCode(g.ResourceType, 0), formatGroupAction(g), len(g.Members))
 	if g.Parameterized {
 		title += " _(parameterized)_"
 	}
@@ -373,11 +380,11 @@ func renderGroupMarkdownWithBudget(num int, g bundle.DiffGroup, budget int) stri
 	if len(header)+len(detailsCloseTag) > budget {
 		// Fall back to minimal details/summary wrapper so group #1 is never blanked out.
 		open := ""
-		if risk.Rank(g.Risk) >= risk.Rank(risk.High) || g.Action == "delete" || g.Action == "replace" {
+		if risk.Rank(g.Risk) >= risk.Rank(risk.High) || g.Action == "delete" || g.Action == "replace" || g.Action == "unsupported" {
 			open = " open"
 		}
 		title := fmt.Sprintf("%s **%d. %s (%s)** — %d resource(s)",
-			riskBadge(g.Risk), num, wrapInlineCode(g.ResourceType, 0), g.Action, len(g.Members))
+			riskBadge(g.Risk), num, wrapInlineCode(g.ResourceType, 0), formatGroupAction(g), len(g.Members))
 		prefix := fmt.Sprintf("<details%s>\n<summary>", open)
 		suffix := "</summary>\n\n... (truncated)\n" + detailsCloseTag
 		avail := budget - len(prefix) - len(suffix)

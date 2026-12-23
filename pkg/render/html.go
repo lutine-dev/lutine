@@ -165,8 +165,15 @@ if (BUNDLE.risk_findings && BUNDLE.risk_findings.length) {
   ).join('');
 }
 
+function formatActionLabel(g) {
+  if ((g.action === 'replace' || g.action === 'unsupported') && g.actions && g.actions.length) {
+    return g.action + ': ' + g.actions.join(' → ');
+  }
+  return g.action;
+}
+
 function renderGroup(g) {
-  const open = (g.risk === 'critical' || g.risk === 'high' || g.action === 'delete' || g.action === 'replace') ? ' open' : '';
+  const open = (g.risk === 'critical' || g.risk === 'high' || g.action === 'delete' || g.action === 'replace' || g.action === 'unsupported') ? ' open' : '';
   const badges = [
     '<span class="badge ' + esc(g.risk || 'low') + '">' + esc(g.risk || 'low') + '</span>',
     g.parameterized ? '<span class="badge param">parameterized</span>' : '',
@@ -187,7 +194,7 @@ function renderGroup(g) {
     }
     return '<div class="attr-title">' + esc(d.path) + ': <code>' + esc(d.before) + '</code> → <code>' + esc(d.after) + '</code>' + replBadge + '</div>';
   }).join('');
-  return '<details class="group"' + open + '><summary><div>' + badges + ' <strong>' + esc(g.resource_type) + '</strong> (' + esc(g.action) + ')</div><div class="meta">' + members.length + ' target(s)</div></summary><div class="group-body">' + reasons + replacePaths + '<div class="targets">' + targets + '</div>' + diffs + '</div></details>';
+  return '<details class="group"' + open + '><summary><div>' + badges + ' <strong>' + esc(g.resource_type) + '</strong> (' + esc(formatActionLabel(g)) + ')</div><div class="meta">' + members.length + ' target(s)</div></summary><div class="group-body">' + reasons + replacePaths + '<div class="targets">' + targets + '</div>' + diffs + '</div></details>';
 }
 
 function renderOutputChange(oc) {

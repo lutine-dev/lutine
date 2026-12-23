@@ -7,6 +7,7 @@ import (
 
 	"github.com/lutine-dev/lutine/pkg/bundle"
 	"github.com/lutine-dev/lutine/pkg/config"
+	"github.com/lutine-dev/lutine/pkg/plan"
 	"github.com/lutine-dev/lutine/pkg/semantic"
 )
 
@@ -98,6 +99,13 @@ func EvaluateResource(resourceType, action string, diffs []semantic.AttrDiff) (s
 // EvaluateResourceWithConfig classifies a single resource change deterministically,
 // extending built-in classifications and applying overrides from cfg when provided.
 func EvaluateResourceWithConfig(resourceType, action string, diffs []semantic.AttrDiff, cfg *config.Config) (string, []string) {
+	return EvaluateResourceActionsWithConfig(resourceType, action, nil, diffs, cfg)
+}
+
+// EvaluateResourceActionsWithConfig classifies a single resource change deterministically,
+// using the original Terraform/OpenTofu action sequence to distinguish forget-based
+// replacements from destroy-based replacements and to flag unsupported sequences.
+func EvaluateResourceActionsWithConfig(resourceType, action string, actions []string, diffs []semantic.AttrDiff, cfg *config.Config) (string, []string) {
 	stateful := statefulFragments
 	security := securityBoundaryFragments
 	workload := workloadFragments
@@ -111,7 +119,7 @@ func EvaluateResourceWithConfig(resourceType, action string, diffs []semantic.At
 	level := Low
 	var reasons []string
 
-	// Formatting-only updates stay low risk unless action is destructive.
+	// Formatting-only updates stay low risk unless action is destructive or unsupported.
 	allFormattingOnly := len(diffs) > 0
 	hasSensitiveChange := false
 	for _, d := range diffs {
@@ -123,21 +131,50 @@ func EvaluateResourceWithConfig(resourceType, action string, diffs []semantic.At
 		}
 	}
 
-	if action == "delete" || action == "replace" {
+	switch action {
+	case "delete":
 		if containsAny(rt, stateful) {
 			level = Max(level, Critical)
-			reasons = append(reasons, fmt.Sprintf("%s of stateful resource %s", action, resourceType))
+			reasons = append(reasons, fmt.Sprintf("delete of stateful resource %s", resourceType))
 		} else {
 			level = Max(level, High)
-			reasons = append(reasons, fmt.Sprintf("%s of %s", action, resourceType))
+			reasons = append(reasons, fmt.Sprintf("delete of %s", resourceType))
 		}
-	} else if action == "forget" {
+	case "replace":
+		if plan.IsForgetReplaceActions(actions) {
+			seq := strings.Join(actions, " -> ")
+			if containsAny(rt, stateful) {
+				level = Max(level, Critical)
+				reasons = append(reasons, fmt.Sprintf("replace (forget from state + create, %s) of stateful resource %s", seq, resourceType))
+			} else {
+				level = Max(level, High)
+				reasons = append(reasons, fmt.Sprintf("replace (forget from state + create, %s) of %s", seq, resourceType))
+			}
+		} else {
+			if containsAny(rt, stateful) {
+				level = Max(level, Critical)
+				reasons = append(reasons, fmt.Sprintf("replace of stateful resource %s", resourceType))
+			} else {
+				level = Max(level, High)
+				reasons = append(reasons, fmt.Sprintf("replace of %s", resourceType))
+			}
+		}
+	case "forget":
 		if containsAny(rt, stateful) {
 			level = Max(level, Critical)
 			reasons = append(reasons, fmt.Sprintf("forget (remove from state) of stateful resource %s", resourceType))
 		} else {
 			level = Max(level, High)
 			reasons = append(reasons, fmt.Sprintf("forget (remove from state) of %s", resourceType))
+		}
+	case plan.ActionUnsupported:
+		seq := strings.Join(actions, ", ")
+		if containsAny(rt, stateful) {
+			level = Max(level, Critical)
+			reasons = append(reasons, fmt.Sprintf("unsupported action sequence [%s] on stateful resource %s", seq, resourceType))
+		} else {
+			level = Max(level, High)
+			reasons = append(reasons, fmt.Sprintf("unsupported action sequence [%s] on %s", seq, resourceType))
 		}
 	}
 
@@ -286,6 +323,34 @@ func EvaluatePRWithConfig(groups []bundle.DiffGroup, cfg *config.Config) []bundl
 			Severity: High,
 			Message:  fmt.Sprintf("%d IAM/policy/network boundary resource(s) modified", len(secTargets)),
 			Targets:  uniqueSorted(secTargets),
+		})
+	}
+
+	// 4. Unsupported Terraform/OpenTofu action sequences
+	var unsupportedTargets []string
+	unsupportedSev := High
+	for _, g := range groups {
+		if g.Action != plan.ActionUnsupported {
+			continue
+		}
+		if Rank(g.Risk) > Rank(unsupportedSev) {
+			unsupportedSev = g.Risk
+		}
+		seq := strings.Join(g.Actions, ",")
+		for _, m := range g.Members {
+			target := fmt.Sprintf("%s:%s", m.Project, m.Address)
+			if seq != "" {
+				target = fmt.Sprintf("%s [%s]", target, seq)
+			}
+			unsupportedTargets = append(unsupportedTargets, target)
+		}
+	}
+	if len(unsupportedTargets) > 0 {
+		findings = append(findings, bundle.RiskFinding{
+			RuleID:   "unsupported-action-sequence",
+			Severity: unsupportedSev,
+			Message:  fmt.Sprintf("%d resource(s) use an unsupported Terraform/OpenTofu action sequence", len(unsupportedTargets)),
+			Targets:  uniqueSorted(unsupportedTargets),
 		})
 	}
 

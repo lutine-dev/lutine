@@ -65,7 +65,8 @@ type RiskFinding struct {
 type DiffGroup struct {
 	Fingerprint    string              `json:"fingerprint"`
 	ResourceType   string              `json:"resource_type"`
-	Action         string              `json:"action"` // create, update, delete, replace, forget
+	Action         string              `json:"action"`            // create, update, delete, replace, forget, unsupported
+	Actions        []string            `json:"actions,omitempty"` // original Terraform/OpenTofu action sequence
 	Risk           string              `json:"risk"`
 	RiskReasons    []string            `json:"risk_reasons,omitempty"`
 	FormattingOnly bool                `json:"formatting_only,omitempty"`
@@ -81,17 +82,19 @@ type OutputChange struct {
 	Region    string            `json:"region,omitempty"`
 	Name      string            `json:"name"`
 	Action    string            `json:"action"`
+	Actions   []string          `json:"actions,omitempty"`
 	Sensitive bool              `json:"sensitive,omitempty"`
 	Diff      semantic.AttrDiff `json:"diff"`
 }
 
 // Member identifies one concrete resource instance belonging to a DiffGroup.
 type Member struct {
-	Project      string `json:"project"`
-	Region       string `json:"region,omitempty"`
-	Environment  string `json:"environment,omitempty"`
-	Address      string `json:"address"`
-	ActionReason string `json:"action_reason,omitempty"`
+	Project      string   `json:"project"`
+	Region       string   `json:"region,omitempty"`
+	Environment  string   `json:"environment,omitempty"`
+	Address      string   `json:"address"`
+	Actions      []string `json:"actions,omitempty"`
+	ActionReason string   `json:"action_reason,omitempty"`
 }
 
 // ProjectSummary summarizes counts for each input plan file / project.

@@ -100,28 +100,44 @@ func TestLoadReaderAndLoadFile(t *testing.T) {
 
 func TestActionKind(t *testing.T) {
 	tests := []struct {
-		name    string
-		actions []string
-		want    string
+		name           string
+		actions        []string
+		want           string
+		wantReplace    bool
+		wantForgetRepl bool
+		wantSupported  bool
 	}{
-		{name: "create", actions: []string{"create"}, want: "create"},
-		{name: "update", actions: []string{"update"}, want: "update"},
-		{name: "delete", actions: []string{"delete"}, want: "delete"},
-		{name: "delete-create replace", actions: []string{"delete", "create"}, want: "replace"},
-		{name: "create-delete replace", actions: []string{"create", "delete"}, want: "replace"},
-		{name: "no-op", actions: []string{"no-op"}, want: "no-op"},
-		{name: "read", actions: []string{"read"}, want: "read"},
-		{name: "forget", actions: []string{"forget"}, want: "forget"},
-		{name: "empty slice", actions: []string{}, want: "no-op"},
-		{name: "nil slice", actions: nil, want: "no-op"},
-		{name: "unknown action", actions: []string{"import"}, want: "import"},
-		{name: "unknown multi action", actions: []string{"refresh", "update"}, want: "refresh"},
+		{name: "create", actions: []string{"create"}, want: "create", wantSupported: true},
+		{name: "update", actions: []string{"update"}, want: "update", wantSupported: true},
+		{name: "delete", actions: []string{"delete"}, want: "delete", wantSupported: true},
+		{name: "delete-create replace", actions: []string{"delete", "create"}, want: "replace", wantReplace: true, wantSupported: true},
+		{name: "create-delete replace", actions: []string{"create", "delete"}, want: "replace", wantReplace: true, wantSupported: true},
+		{name: "forget-create replace", actions: []string{"forget", "create"}, want: "replace", wantReplace: true, wantForgetRepl: true, wantSupported: true},
+		{name: "create-forget replace", actions: []string{"create", "forget"}, want: "replace", wantReplace: true, wantForgetRepl: true, wantSupported: true},
+		{name: "no-op", actions: []string{"no-op"}, want: "no-op", wantSupported: true},
+		{name: "read", actions: []string{"read"}, want: "read", wantSupported: true},
+		{name: "forget", actions: []string{"forget"}, want: "forget", wantSupported: true},
+		{name: "empty slice", actions: []string{}, want: "no-op", wantSupported: true},
+		{name: "nil slice", actions: nil, want: "no-op", wantSupported: true},
+		{name: "unknown action", actions: []string{"import"}, want: ActionUnsupported, wantSupported: false},
+		{name: "unknown multi action", actions: []string{"refresh", "update"}, want: ActionUnsupported, wantSupported: false},
+		{name: "duplicate create action", actions: []string{"create", "create"}, want: ActionUnsupported, wantSupported: false},
+		{name: "delete-forget action", actions: []string{"delete", "forget"}, want: ActionUnsupported, wantSupported: false},
 	}
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			if got := ActionKind(tc.actions); got != tc.want {
 				t.Errorf("ActionKind(%v) = %q, want %q", tc.actions, got, tc.want)
+			}
+			if got := IsReplaceActions(tc.actions); got != tc.wantReplace {
+				t.Errorf("IsReplaceActions(%v) = %v, want %v", tc.actions, got, tc.wantReplace)
+			}
+			if got := IsForgetReplaceActions(tc.actions); got != tc.wantForgetRepl {
+				t.Errorf("IsForgetReplaceActions(%v) = %v, want %v", tc.actions, got, tc.wantForgetRepl)
+			}
+			if got := IsSupportedActions(tc.actions); got != tc.wantSupported {
+				t.Errorf("IsSupportedActions(%v) = %v, want %v", tc.actions, got, tc.wantSupported)
 			}
 		})
 	}
