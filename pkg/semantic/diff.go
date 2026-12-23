@@ -22,16 +22,16 @@ import (
 
 // AttrDiff represents a single changed attribute on a resource.
 type AttrDiff struct {
-	Path             string `json:"path"`
-	Action           string `json:"action"` // add, remove, update
-	Format           string `json:"format"` // scalar, json, yaml, hcl, text
-	Before           string `json:"before,omitempty"`
-	After            string `json:"after,omitempty"`
-	UnifiedDiff      string `json:"unified_diff,omitempty"`
-	AddedLines       int    `json:"added_lines,omitempty"`
-	RemovedLines     int    `json:"removed_lines,omitempty"`
-	TotalBeforeLines int    `json:"total_before_lines,omitempty"`
-	TotalAfterLines  int    `json:"total_after_lines,omitempty"`
+	Path              string `json:"path"`
+	Action            string `json:"action"` // add, remove, update
+	Format            string `json:"format"` // scalar, json, yaml, hcl, text
+	Before            string `json:"before,omitempty"`
+	After             string `json:"after,omitempty"`
+	UnifiedDiff       string `json:"unified_diff,omitempty"`
+	AddedLines        int    `json:"added_lines,omitempty"`
+	RemovedLines      int    `json:"removed_lines,omitempty"`
+	TotalBeforeLines  int    `json:"total_before_lines,omitempty"`
+	TotalAfterLines   int    `json:"total_after_lines,omitempty"`
 	FormattingOnly    bool   `json:"formatting_only,omitempty"`
 	Sensitive         bool   `json:"sensitive,omitempty"`
 	ForcesReplacement bool   `json:"forces_replacement,omitempty"`

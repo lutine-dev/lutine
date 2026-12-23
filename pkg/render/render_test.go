@@ -565,12 +565,12 @@ func TestRenderHTMLScriptEscapingAndNewFields(t *testing.T) {
 		PlanHash: "sha256:1234567890abcdef",
 		Context:  bundle.Context{Repo: "acme/infra", PRNumber: 7},
 		Summary: bundle.Summary{
-			ProjectsTotal:  2,
+			ProjectsTotal:   2,
 			ProjectsChanged: 1,
-			Replace:        1,
-			Drift:          1,
-			OutputsChanged: 1,
-			MaxRisk:        risk.Critical,
+			Replace:         1,
+			Drift:           1,
+			OutputsChanged:  1,
+			MaxRisk:         risk.Critical,
 		},
 		DiffGroups: []bundle.DiffGroup{
 			{

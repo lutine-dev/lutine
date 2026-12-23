@@ -19,12 +19,12 @@ const (
 	// DefaultAPIBaseURL is the default GitHub REST API base URL.
 	DefaultAPIBaseURL = "https://api.github.com"
 
-	githubAPIVersion    = "2022-11-28"
-	userAgent           = "lutine"
-	commentsPerPage     = 100
-	maxCommentPages     = 10
-	maxErrorBodyBytes   = 512
-	defaultHTTPTimeout  = 30 * time.Second
+	githubAPIVersion   = "2022-11-28"
+	userAgent          = "lutine"
+	commentsPerPage    = 100
+	maxCommentPages    = 10
+	maxErrorBodyBytes  = 512
+	defaultHTTPTimeout = 30 * time.Second
 )
 
 // CommentMarker returns the HTML comment marker used to identify a sticky PR comment.
