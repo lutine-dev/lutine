@@ -77,6 +77,10 @@ func RenderMarkdown(b *bundle.Bundle, opts MarkdownOptions) string {
 		headers = append(headers, "Outputs")
 		values = append(values, fmt.Sprintf("%d", outputsCount))
 	}
+	if b.Summary.DeferredChanges > 0 {
+		headers = append(headers, "Deferred")
+		values = append(values, fmt.Sprintf("%d", b.Summary.DeferredChanges))
+	}
 	headers = append(headers, "Sensitive Changes", "Redactions")
 	values = append(values,
 		fmt.Sprintf("%d", b.Summary.SensitiveChanges),
@@ -110,6 +114,13 @@ func RenderMarkdown(b *bundle.Bundle, opts MarkdownOptions) string {
 	if outputsCount > 0 {
 		metaParts = append(metaParts, fmt.Sprintf("Outputs: %d", outputsCount))
 	}
+	if b.Summary.Incomplete {
+		if b.Summary.DeferredChanges > 0 {
+			metaParts = append(metaParts, fmt.Sprintf("⚠️ **Incomplete plan** (%d deferred)", b.Summary.DeferredChanges))
+		} else {
+			metaParts = append(metaParts, "⚠️ **Incomplete plan**")
+		}
+	}
 	if opts.ViewURL != "" {
 		metaParts = append(metaParts, fmt.Sprintf("**[Open full interactive diff](%s)**", opts.ViewURL))
 	}
@@ -127,7 +138,11 @@ func RenderMarkdown(b *bundle.Bundle, opts MarkdownOptions) string {
 	}
 
 	if len(b.DiffGroups) == 0 && len(b.DriftGroups) == 0 && len(b.OutputChanges) == 0 {
-		sb.WriteString("_No infrastructure changes detected._\n")
+		if b.Summary.Incomplete {
+			sb.WriteString("_Plan is incomplete (deferred or partial changes reported); full impact cannot be verified._\n")
+		} else {
+			sb.WriteString("_No infrastructure changes detected._\n")
+		}
 		sb.WriteString(endMarker)
 		return sb.String()
 	}

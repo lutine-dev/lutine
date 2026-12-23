@@ -94,6 +94,16 @@ func TestParseArtifactRejectsInvalidAndUnsupported(t *testing.T) {
 			raw:  `{"schema_version":"scrubbed-plan.v1","raw_bytes":-5,"plan":{"format_version":"1.2"}}`,
 			want: "raw_bytes must be >= 0",
 		},
+		{
+			name: "unsupported plan format_version",
+			raw:  `{"schema_version":"scrubbed-plan.v1","plan":{"format_version":"2.0","resource_changes":[]}}`,
+			want: "unsupported Terraform/OpenTofu plan format_version",
+		},
+		{
+			name: "errored plan inside artifact",
+			raw:  `{"schema_version":"scrubbed-plan.v1","plan":{"format_version":"1.2","errored":true,"resource_changes":[]}}`,
+			want: "errored",
+		},
 	}
 
 	for _, tc := range cases {

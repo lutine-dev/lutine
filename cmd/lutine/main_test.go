@@ -675,3 +675,135 @@ func TestRunRenderAllFourReplacementVariantsAndUnsupportedActions(t *testing.T) 
 		}
 	})
 }
+
+func TestRunRenderRejectsIncompatibleInputsAndFlagsDeferredPlans(t *testing.T) {
+	rejected := []struct {
+		name    string
+		input   string
+		wantErr string
+	}{
+		{
+			name:    "state snapshot",
+			input:   `{"format_version":"1.0","terraform_version":"1.9.0","values":{"root_module":{"resources":[]}}}`,
+			wantErr: "state snapshot",
+		},
+		{
+			name:    "unsupported major format_version 2.0",
+			input:   `{"format_version":"2.0","terraform_version":"2.0.0","resource_changes":[]}`,
+			wantErr: "unsupported Terraform/OpenTofu plan format_version",
+		},
+		{
+			name:    "errored plan",
+			input:   `{"format_version":"1.2","terraform_version":"1.9.0","errored":true,"resource_changes":[]}`,
+			wantErr: "errored",
+		},
+	}
+
+	for _, tc := range rejected {
+		t.Run("reject "+tc.name, func(t *testing.T) {
+			var out, errBuf bytes.Buffer
+			code := run([]string{"render", "--fail-on", "medium"}, strings.NewReader(tc.input), &out, &errBuf)
+			if code != 1 {
+				t.Fatalf("expected exit 1 for %s, got %d (stdout=%q stderr=%q)", tc.name, code, out.String(), errBuf.String())
+			}
+			if !strings.Contains(errBuf.String(), tc.wantErr) {
+				t.Errorf("stderr = %q, want substring %q", errBuf.String(), tc.wantErr)
+			}
+		})
+	}
+
+	t.Run("legitimate no-op, output-only, and drift-only plans stay clean", func(t *testing.T) {
+		cases := []struct {
+			name string
+			raw  string
+		}{
+			{
+				name: "no-op",
+				raw:  `{"format_version":"1.2","terraform_version":"1.9.0","applyable":false,"complete":true,"errored":false,"resource_changes":[]}`,
+			},
+			{
+				name: "output-only",
+				raw:  `{"format_version":"1.2","output_changes":{"endpoint":{"actions":["create"],"before":null,"after":"https://api.example.com"}}}`,
+			},
+			{
+				name: "drift-only",
+				raw:  `{"format_version":"1.2","resource_drift":[{"address":"aws_instance.app","type":"aws_instance","name":"app","change":{"actions":["update"],"before":{"tags":{"a":"1"}},"after":{"tags":{"a":"2"}}}}]}`,
+			},
+		}
+		for _, tc := range cases {
+			var out, errBuf bytes.Buffer
+			code := run([]string{"render", "--format", "json", "--fail-on", "medium"}, strings.NewReader(tc.raw), &out, &errBuf)
+			if code != 0 {
+				t.Fatalf("%s: expected exit 0, got %d (stderr: %s)", tc.name, code, errBuf.String())
+			}
+			var b bundle.Bundle
+			if err := json.Unmarshal(out.Bytes(), &b); err != nil {
+				t.Fatalf("%s: unmarshal: %v", tc.name, err)
+			}
+			if b.Summary.Incomplete {
+				t.Errorf("%s: expected incomplete=false", tc.name)
+			}
+		}
+	})
+
+	t.Run("deferred plan flagged through direct render and scrub fan-in", func(t *testing.T) {
+		deferredPlan := `{
+			"format_version": "1.2",
+			"terraform_version": "1.9.0",
+			"complete": false,
+			"resource_changes": [],
+			"deferred_changes": [
+				{
+					"reason": "provider_config_unknown",
+					"resource_change": {
+						"address": "kubernetes_deployment.api",
+						"type": "kubernetes_deployment",
+						"name": "api",
+						"change": {
+							"actions": ["create"],
+							"after": {"secret": "DEFERRED_MARKER_MUST_NOT_LEAK"}
+						}
+					}
+				}
+			]
+		}`
+
+		tmpDir := t.TempDir()
+		scrubPath := filepath.Join(tmpDir, "prod-eu-west-1.scrubbed.json")
+		var out, errBuf bytes.Buffer
+		if code := run([]string{"scrub", "--project", "prod-eu-west-1", "--out", scrubPath}, strings.NewReader(deferredPlan), &out, &errBuf); code != 0 {
+			t.Fatalf("scrub deferred plan exited %d: %s", code, errBuf.String())
+		}
+		artBytes, err := os.ReadFile(scrubPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(string(artBytes), "DEFERRED_MARKER_MUST_NOT_LEAK") {
+			t.Fatalf("raw deferred change payload leaked into scrubbed artifact")
+		}
+
+		// Render scrubbed artifact with --fail-on medium must flag incomplete-plan and exit 2.
+		out.Reset()
+		errBuf.Reset()
+		code := run([]string{"render", "--format", "json", "--fail-on", "medium", scrubPath}, strings.NewReader(""), &out, &errBuf)
+		if code != 2 {
+			t.Fatalf("expected exit 2 for deferred plan under --fail-on medium, got %d (stderr: %s)", code, errBuf.String())
+		}
+		var b bundle.Bundle
+		if err := json.Unmarshal(out.Bytes(), &b); err != nil {
+			t.Fatalf("unmarshal bundle: %v", err)
+		}
+		if !b.Summary.Incomplete || b.Summary.DeferredChanges != 1 || b.Summary.MaxRisk != "medium" {
+			t.Fatalf("unexpected deferred bundle summary: %+v", b.Summary)
+		}
+		foundIncomplete := false
+		for _, rf := range b.RiskFindings {
+			if rf.RuleID == "incomplete-plan" && rf.Severity == "medium" {
+				foundIncomplete = true
+			}
+		}
+		if !foundIncomplete {
+			t.Fatalf("expected incomplete-plan risk finding, got %+v", b.RiskFindings)
+		}
+	})
+}

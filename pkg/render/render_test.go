@@ -528,6 +528,45 @@ func TestRenderMarkdownEmptyNoOpPlan(t *testing.T) {
 	}
 }
 
+func TestRenderMarkdownAndHTMLIncompleteDeferredPlan(t *testing.T) {
+	b := &bundle.Bundle{
+		Summary: bundle.Summary{
+			ProjectsTotal:   1,
+			Incomplete:      true,
+			DeferredChanges: 2,
+			MaxRisk:         risk.Medium,
+		},
+		RiskFindings: []bundle.RiskFinding{
+			{
+				RuleID:   "incomplete-plan",
+				Severity: risk.Medium,
+				Message:  "Incomplete plan: 2 deferred change(s) across 1 project(s); full impact cannot be verified until a follow-up plan/apply",
+				Targets:  []string{"prod-eu-west-1:aws_eks_cluster.main (resource_config_unknown)"},
+			},
+		},
+	}
+
+	md := RenderMarkdown(b, MarkdownOptions{})
+	if strings.Contains(md, "_No infrastructure changes detected._") {
+		t.Errorf("incomplete plan must not claim no infrastructure changes detected:\n%s", md)
+	}
+	for _, want := range []string{"| Deferred |", "Incomplete plan", "`incomplete-plan`", "Plan is incomplete"} {
+		if !strings.Contains(md, want) {
+			t.Errorf("expected incomplete markdown to contain %q\ngot:\n%s", want, md)
+		}
+	}
+
+	htmlOut, err := RenderHTML(b)
+	if err != nil {
+		t.Fatalf("RenderHTML: %v", err)
+	}
+	for _, want := range []string{`"incomplete":true`, `"deferred_changes":2`, "incomplete plan"} {
+		if !strings.Contains(htmlOut, want) {
+			t.Errorf("expected incomplete HTML to contain %q", want)
+		}
+	}
+}
+
 func TestRenderHTMLTitleWithAndWithoutPR(t *testing.T) {
 	withPR := &bundle.Bundle{
 		Context: bundle.Context{Repo: "acme/infra", PRNumber: 42},

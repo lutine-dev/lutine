@@ -19,9 +19,41 @@ import (
 type Plan struct {
 	FormatVersion    string            `json:"format_version"`
 	TerraformVersion string            `json:"terraform_version"`
+	Errored          bool              `json:"errored,omitempty"`
+	Complete         *bool             `json:"complete,omitempty"`
+	DeferredChanges  []DeferredChange  `json:"deferred_changes,omitempty"`
 	ResourceChanges  []ResourceChange  `json:"resource_changes"`
 	OutputChanges    map[string]Change `json:"output_changes"`
 	ResourceDrift    []ResourceChange  `json:"resource_drift"`
+}
+
+// DeferredChange captures a deferred resource action reported by Terraform/OpenTofu.
+// Only resource metadata and deferral reason are retained; raw change payloads are omitted.
+type DeferredChange struct {
+	Reason         string               `json:"reason,omitempty"`
+	ResourceChange DeferredResourceMeta `json:"resource_change,omitempty"`
+}
+
+// DeferredResourceMeta holds identifying metadata for a deferred resource change.
+type DeferredResourceMeta struct {
+	Address       string `json:"address,omitempty"`
+	ModuleAddress string `json:"module_address,omitempty"`
+	Mode          string `json:"mode,omitempty"`
+	Type          string `json:"type,omitempty"`
+	Name          string `json:"name,omitempty"`
+	ProviderName  string `json:"provider_name,omitempty"`
+}
+
+// IsIncomplete reports whether the plan indicates deferred or partial work
+// (either deferred_changes is non-empty or complete is explicitly false).
+func (p *Plan) IsIncomplete() bool {
+	if p == nil {
+		return false
+	}
+	if len(p.DeferredChanges) > 0 {
+		return true
+	}
+	return p.Complete != nil && !*p.Complete
 }
 
 // ResourceChange captures a single planned change to a managed or data resource.
@@ -213,18 +245,110 @@ func LoadFile(path string) (*Plan, int, error) {
 	return LoadReader(f)
 }
 
+// ValidateFormatVersion checks that format_version is a supported Terraform/OpenTofu
+// JSON plan version ("MAJOR.MINOR" with major version 0 or 1).
+func ValidateFormatVersion(v string) error {
+	v = strings.TrimSpace(v)
+	if v == "" {
+		return fmt.Errorf("input does not look like a Terraform/OpenTofu JSON plan (missing format_version)")
+	}
+	majorStr, minorStr, ok := strings.Cut(v, ".")
+	if !ok || majorStr == "" || minorStr == "" || strings.Contains(minorStr, ".") {
+		return fmt.Errorf("invalid Terraform/OpenTofu plan format_version %q (expected MAJOR.MINOR)", v)
+	}
+	if !isAllASCIIDigits(majorStr) || !isAllASCIIDigits(minorStr) {
+		return fmt.Errorf("invalid Terraform/OpenTofu plan format_version %q (expected numeric MAJOR.MINOR)", v)
+	}
+	major, err := strconv.Atoi(majorStr)
+	if err != nil {
+		return fmt.Errorf("invalid Terraform/OpenTofu plan format_version %q: %w", v, err)
+	}
+	if major != 0 && major != 1 {
+		return fmt.Errorf("unsupported Terraform/OpenTofu plan format_version %q (supported major versions: 0.x, 1.x)", v)
+	}
+	return nil
+}
+
+func isAllASCIIDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// Validate verifies plan format_version compatibility and rejects errored plans.
+func Validate(p *Plan) error {
+	if p == nil {
+		return fmt.Errorf("nil plan")
+	}
+	if err := ValidateFormatVersion(p.FormatVersion); err != nil {
+		return err
+	}
+	if p.Errored {
+		return fmt.Errorf("plan is marked errored (errored: true); refusing to produce a clean review")
+	}
+	return nil
+}
+
+var planIndicatorKeys = []string{
+	"resource_changes",
+	"output_changes",
+	"resource_drift",
+	"planned_values",
+	"configuration",
+	"prior_state",
+	"deferred_changes",
+	"applyable",
+	"complete",
+	"errored",
+	"relevant_attributes",
+	"checks",
+	"variables",
+}
+
+func isJSONNull(raw json.RawMessage) bool {
+	return strings.TrimSpace(string(raw)) == "null"
+}
+
 // LoadReader reads and parses a Terraform/OpenTofu JSON plan from an io.Reader.
 func LoadReader(r io.Reader) (*Plan, int, error) {
 	raw, err := io.ReadAll(r)
 	if err != nil {
 		return nil, 0, fmt.Errorf("read plan: %w", err)
 	}
+	var top map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &top); err != nil {
+		return nil, len(raw), fmt.Errorf("parse plan JSON: %w", err)
+	}
+	if top == nil {
+		return nil, len(raw), fmt.Errorf("input does not look like a Terraform/OpenTofu JSON plan (expected JSON object)")
+	}
+	if rawVals, hasValues := top["values"]; hasValues && !isJSONNull(rawVals) {
+		return nil, len(raw), fmt.Errorf("input is a Terraform/OpenTofu state snapshot (contains top-level \"values\"), not a plan")
+	}
+
 	var p Plan
 	if err := json.Unmarshal(raw, &p); err != nil {
 		return nil, len(raw), fmt.Errorf("parse plan JSON: %w", err)
 	}
-	if p.FormatVersion == "" && len(p.ResourceChanges) == 0 && len(p.OutputChanges) == 0 {
-		return nil, len(raw), fmt.Errorf("input does not look like a Terraform/OpenTofu JSON plan (missing format_version)")
+	if err := Validate(&p); err != nil {
+		return nil, len(raw), err
+	}
+
+	hasPlanSection := false
+	for _, k := range planIndicatorKeys {
+		if _, ok := top[k]; ok {
+			hasPlanSection = true
+			break
+		}
+	}
+	if !hasPlanSection {
+		return nil, len(raw), fmt.Errorf("input does not look like a Terraform/OpenTofu JSON plan (missing plan sections)")
 	}
 	return &p, len(raw), nil
 }

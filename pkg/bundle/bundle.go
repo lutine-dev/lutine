@@ -46,6 +46,8 @@ type Summary struct {
 	Replace             int    `json:"replace"`
 	Drift               int    `json:"drift,omitempty"`
 	OutputsChanged      int    `json:"outputs_changed,omitempty"`
+	Incomplete          bool   `json:"incomplete,omitempty"`
+	DeferredChanges     int    `json:"deferred_changes,omitempty"`
 	MaxRisk             string `json:"max_risk"`
 	SensitiveChanges    int    `json:"sensitive_changes"`
 	SecondaryRedactions int    `json:"secondary_redactions"`
@@ -109,6 +111,8 @@ type ProjectSummary struct {
 	Replace          int    `json:"replace"`
 	Drift            int    `json:"drift,omitempty"`
 	OutputsChanged   int    `json:"outputs_changed,omitempty"`
+	Incomplete       bool   `json:"incomplete,omitempty"`
+	DeferredChanges  int    `json:"deferred_changes,omitempty"`
 	RawBytes         int    `json:"raw_bytes"`
 }
 

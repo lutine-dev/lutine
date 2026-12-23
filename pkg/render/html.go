@@ -139,7 +139,9 @@ document.getElementById('title').textContent = ctx.repo
   ? (ctx.pr_number > 0 ? (ctx.repo + ' #' + ctx.pr_number) : ctx.repo)
   : 'Plan Review';
 document.getElementById('meta').textContent = 'hash ' + (BUNDLE.plan_hash || '').slice(0, 19) + ' · ' + fmtBytes(s.raw_bytes || 0) + ' -> ' + fmtBytes(s.compact_bytes || 0);
-document.getElementById('max-risk').innerHTML = '<span class="badge ' + esc(maxRisk) + '">' + esc(maxRisk) + ' risk</span>';
+document.getElementById('max-risk').innerHTML =
+  (s.incomplete ? '<span class="badge medium">incomplete plan</span> ' : '') +
+  '<span class="badge ' + esc(maxRisk) + '">' + esc(maxRisk) + ' risk</span>';
 
 const driftCount = s.drift || (BUNDLE.drift_groups ? BUNDLE.drift_groups.reduce((n, g) => n + ((g.members && g.members.length) || 0), 0) : 0);
 const outputsCount = s.outputs_changed || (BUNDLE.output_changes ? BUNDLE.output_changes.length : 0);
@@ -153,6 +155,7 @@ const cards = [
 ];
 if (driftCount > 0) cards.push(['Drift', driftCount]);
 if (outputsCount > 0) cards.push(['Outputs', outputsCount]);
+if (s.deferred_changes > 0) cards.push(['Deferred', s.deferred_changes]);
 cards.push(['Sensitive Δ', s.sensitive_changes || 0]);
 cards.push(['Redacted', s.secondary_redactions || 0]);
 document.getElementById('cards').innerHTML = cards.map(([k,v]) => '<div class="card"><div class="label">'+esc(k)+'</div><div class="val">'+esc(v)+'</div></div>').join('');
@@ -221,7 +224,9 @@ function draw() {
   const emptyGroupsMsg = allGroups.length === 0
     ? ((BUNDLE.drift_groups && BUNDLE.drift_groups.length) || (BUNDLE.output_changes && BUNDLE.output_changes.length)
         ? '<div class="meta">No planned resource changes.</div>'
-        : '<div class="meta">No infrastructure changes detected.</div>')
+        : (s.incomplete
+            ? '<div class="meta">Plan is incomplete (deferred or partial changes reported); full impact cannot be verified.</div>'
+            : '<div class="meta">No infrastructure changes detected.</div>'))
     : '<div class="meta">No matching diff groups.</div>';
   document.getElementById('groups').innerHTML = groups.map(renderGroup).join('') || emptyGroupsMsg;
 

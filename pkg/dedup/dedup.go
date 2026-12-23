@@ -68,6 +68,8 @@ func BuildWithConfig(inputs []ProjectInput, ctx bundle.Context, cfg *config.Conf
 	groupMap := make(map[string]*groupEntry)
 	driftGroupMap := make(map[string]*groupEntry)
 	var extraUnsupportedTargets []string
+	var incompleteTargets []string
+	incompleteProjects := 0
 
 	for _, in := range inputs {
 		reg := in.Region
@@ -95,6 +97,27 @@ func BuildWithConfig(inputs []ProjectInput, ctx bundle.Context, cfg *config.Conf
 			Environment:      env,
 			TerraformVersion: in.Scrubbed.Plan.TerraformVersion,
 			RawBytes:         in.RawBytes,
+		}
+		if in.Scrubbed.Plan.IsIncomplete() {
+			ps.Incomplete = true
+			ps.DeferredChanges = len(in.Scrubbed.Plan.DeferredChanges)
+			b.Summary.Incomplete = true
+			b.Summary.DeferredChanges += ps.DeferredChanges
+			incompleteProjects++
+			if len(in.Scrubbed.Plan.DeferredChanges) > 0 {
+				for _, dc := range in.Scrubbed.Plan.DeferredChanges {
+					t := in.Name
+					if dc.ResourceChange.Address != "" {
+						t += ":" + dc.ResourceChange.Address
+					}
+					if dc.Reason != "" {
+						t += " (" + dc.Reason + ")"
+					}
+					incompleteTargets = append(incompleteTargets, t)
+				}
+			} else {
+				incompleteTargets = append(incompleteTargets, in.Name+" (complete: false)")
+			}
 		}
 		b.Summary.RawBytes += in.RawBytes
 		b.Summary.SensitiveChanges += in.Scrubbed.Report.SensitiveChanges
@@ -228,14 +251,28 @@ func BuildWithConfig(inputs []ProjectInput, ctx bundle.Context, cfg *config.Conf
 				Message:  fmtUnsupportedFindingMessage(len(targets)),
 				Targets:  targets,
 			})
-			sort.Slice(b.RiskFindings, func(i, j int) bool {
-				ri, rj := risk.Rank(b.RiskFindings[i].Severity), risk.Rank(b.RiskFindings[j].Severity)
-				if ri != rj {
-					return ri > rj
-				}
-				return b.RiskFindings[i].RuleID < b.RiskFindings[j].RuleID
-			})
 		}
+	}
+	if incompleteProjects > 0 {
+		msg := "Incomplete plan (complete: false) across " + strconv.Itoa(incompleteProjects) + " project(s); full impact cannot be verified"
+		if b.Summary.DeferredChanges > 0 {
+			msg = "Incomplete plan: " + strconv.Itoa(b.Summary.DeferredChanges) + " deferred change(s) across " + strconv.Itoa(incompleteProjects) + " project(s); full impact cannot be verified until a follow-up plan/apply"
+		}
+		b.RiskFindings = append(b.RiskFindings, bundle.RiskFinding{
+			RuleID:   "incomplete-plan",
+			Severity: risk.Medium,
+			Message:  msg,
+			Targets:  mergeUniqueSorted(nil, incompleteTargets),
+		})
+	}
+	if len(b.RiskFindings) > 1 {
+		sort.Slice(b.RiskFindings, func(i, j int) bool {
+			ri, rj := risk.Rank(b.RiskFindings[i].Severity), risk.Rank(b.RiskFindings[j].Severity)
+			if ri != rj {
+				return ri > rj
+			}
+			return b.RiskFindings[i].RuleID < b.RiskFindings[j].RuleID
+		})
 	}
 	for _, rf := range b.RiskFindings {
 		b.Summary.MaxRisk = risk.Max(b.Summary.MaxRisk, rf.Severity)

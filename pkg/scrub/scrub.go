@@ -126,6 +126,9 @@ func Plan(p *plan.Plan, opts Options) *ScrubbedPlan {
 	out := &plan.Plan{
 		FormatVersion:    p.FormatVersion,
 		TerraformVersion: p.TerraformVersion,
+		Errored:          p.Errored,
+		Complete:         copyBoolPtr(p.Complete),
+		DeferredChanges:  copyDeferredChanges(p.DeferredChanges),
 		ResourceChanges:  make([]plan.ResourceChange, 0, len(p.ResourceChanges)),
 		OutputChanges:    make(map[string]plan.Change, len(p.OutputChanges)),
 		ResourceDrift:    make([]plan.ResourceChange, 0, len(p.ResourceDrift)),

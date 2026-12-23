@@ -69,10 +69,30 @@ func ParseArtifact(raw []byte) (*Artifact, bool, error) {
 	if art.Plan.FormatVersion == "" && len(art.Plan.ResourceChanges) == 0 && len(art.Plan.OutputChanges) == 0 {
 		return nil, true, fmt.Errorf("invalid scrubbed plan artifact: empty plan payload (missing format_version)")
 	}
+	if err := plan.Validate(art.Plan); err != nil {
+		return nil, true, fmt.Errorf("invalid scrubbed plan artifact: %w", err)
+	}
 	if art.RawBytes < 0 {
 		return nil, true, fmt.Errorf("invalid scrubbed plan artifact: raw_bytes must be >= 0")
 	}
 	return &art, true, nil
+}
+
+func copyBoolPtr(b *bool) *bool {
+	if b == nil {
+		return nil
+	}
+	v := *b
+	return &v
+}
+
+func copyDeferredChanges(in []plan.DeferredChange) []plan.DeferredChange {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]plan.DeferredChange, len(in))
+	copy(out, in)
+	return out
 }
 
 // ApplyParanoid upgrades a previously scrubbed (non-paranoid) ScrubbedPlan into paranoid
@@ -87,6 +107,9 @@ func ApplyParanoid(sp *ScrubbedPlan) *ScrubbedPlan {
 	out := &plan.Plan{
 		FormatVersion:    p.FormatVersion,
 		TerraformVersion: p.TerraformVersion,
+		Errored:          p.Errored,
+		Complete:         copyBoolPtr(p.Complete),
+		DeferredChanges:  copyDeferredChanges(p.DeferredChanges),
 		ResourceChanges:  make([]plan.ResourceChange, 0, len(p.ResourceChanges)),
 		OutputChanges:    make(map[string]plan.Change, len(p.OutputChanges)),
 		ResourceDrift:    make([]plan.ResourceChange, 0, len(p.ResourceDrift)),
