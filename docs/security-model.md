@@ -52,6 +52,17 @@ Instead, choose one of two safe patterns:
 1. **Scrubbed-intermediate fan-in (recommended for matrix jobs):** Pipe `tofu show -json plan.tfplan` directly into `lutine scrub --project <name> --out <name>.scrubbed.json` on each worker (adding `--paranoid` where zero raw values may leave the worker), remove `plan.tfplan`, upload only the `scrubbed-plan.v1` artifact, and combine all `*.scrubbed.json` files in the central review job (`lutine render` / `lutine push`). Combining `scrubbed-plan.v1` artifacts preserves rotation signals, scrub counts/findings, raw byte metrics, project identity, `plan_hash`, and multi-region risk findings.
 2. **Single-runner review:** Run planning and `lutine render` on the same runner with no intermediate artifact upload.
 
+## Configuration Trust Boundary (`.lutine.yaml`)
+
+When `--config` is omitted, Lutine auto-discovers `.lutine.yaml` from the current working directory. In pull-request CI pipelines, the working directory usually contains the untrusted PR head checkout, which means a pull request could edit `.lutine.yaml` to weaken `defaults.fail_on`, add permissive `risk.overrides`, or alter `environments` so `multi-region-prod-change` no longer fires.
+
+To protect the risk gate against self-weakening pull requests:
+
+1. **Load config from a trusted ref:** In CI, read `.lutine.yaml` from the base/default branch (for example `git show "origin/${GITHUB_BASE_REF}:.lutine.yaml" > "${RUNNER_TEMP}/lutine.yaml"` and pass `--config "${RUNNER_TEMP}/lutine.yaml"`) or from a separate central policy repository rather than from the PR head tree.
+2. **Require code-owner review:** Add `.lutine.yaml` and `.github/workflows/**` to `CODEOWNERS` and enforce required code-owner approvals on the protected default branch.
+3. **Pin `--fail-on` in the workflow:** Pass an explicit `--fail-on <level>` (or `fail-on:` input in `action.yml`) in the protected CI workflow so changes to `defaults.fail_on` cannot relax the exit gate. Pass `--fail-on none` or `--fail-on off` only when intentionally disabling the gate for a specific non-gating command.
+4. **Fail-closed schema decoding:** Lutine decodes `.lutine.yaml` strictly (`KnownFields(true)`), rejecting misspelled or unknown keys (such as `defaults.fail-on`, `default:`, or `risk.override:`) with exit code `1` rather than silently ignoring them.
+
 ## Plan Integrity (`plan_hash`)
 
 - Each `bundle.v1.json` carries a deterministic SHA-256 `plan_hash` over its canonical scrubbed diffs, risk findings, and project summaries.

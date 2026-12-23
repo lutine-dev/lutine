@@ -180,6 +180,26 @@ func TestParseValidationErrors(t *testing.T) {
 			yaml:    "defaults:\n  max_bytes: -1\n",
 			wantSub: "defaults.max_bytes must be >= 0",
 		},
+		{
+			name:    "unknown key defaults.fail-on",
+			yaml:    "defaults:\n  fail-on: low\n",
+			wantSub: "field fail-on not found",
+		},
+		{
+			name:    "unknown top-level default block",
+			yaml:    "default:\n  fail_on: low\n",
+			wantSub: "field default not found",
+		},
+		{
+			name:    "unknown key risk.override",
+			yaml:    "risk:\n  override:\n    - resource_type: aws_s3_bucket\n      risk: low\n",
+			wantSub: "field override not found",
+		},
+		{
+			name:    "multiple YAML documents rejected",
+			yaml:    "defaults:\n  fail_on: high\n---\ndefaults:\n  fail_on: low\n",
+			wantSub: "multiple YAML documents",
+		},
 	}
 
 	for _, tc := range cases {
@@ -192,6 +212,13 @@ func TestParseValidationErrors(t *testing.T) {
 				t.Fatalf("expected error containing %q, got %q", tc.wantSub, err.Error())
 			}
 		})
+	}
+
+	// Empty / comment-only YAML and explicit off/none fail_on values are valid.
+	for _, valid := range []string{"", "# comments only\n", "defaults:\n  fail_on: none\n", "defaults:\n  fail_on: OFF\n"} {
+		if _, err := Parse([]byte(valid)); err != nil {
+			t.Fatalf("Parse(%q) unexpected error: %v", valid, err)
+		}
 	}
 
 	var nilCfg *Config

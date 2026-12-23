@@ -126,7 +126,7 @@ func registerBuildFlags(fs *flag.FlagSet, bf *buildPlanFlags) {
 	fs.StringVar(&bf.runner, "runner", "", "Runner name (atlantis, github-actions, spacelift, etc.)")
 	fs.StringVar(&bf.configPath, "config", "", "Path to .lutine.yaml config file (auto-discovered if present)")
 	fs.BoolVar(&bf.paranoid, "paranoid", false, "Replace all scalar leaf values with type/length placeholders")
-	fs.StringVar(&bf.failOn, "fail-on", "", "Exit with code 2 if max risk >= threshold (low|medium|high|critical)")
+	fs.StringVar(&bf.failOn, "fail-on", "", "Exit with code 2 if max risk >= threshold (low|medium|high|critical|none|off)")
 }
 
 type planSpec struct {
@@ -288,18 +288,29 @@ func loadAndBuildBundle(bf *buildPlanFlags, positional []string, stdin io.Reader
 }
 
 func resolveFailOn(flagVal string, cfg *config.Config) (string, error) {
-	threshold := strings.TrimSpace(flagVal)
-	if threshold == "" && cfg != nil {
-		threshold = strings.TrimSpace(cfg.Defaults.FailOn)
+	if rawFlag := strings.TrimSpace(flagVal); rawFlag != "" {
+		lower := strings.ToLower(rawFlag)
+		if lower == "none" || lower == "off" {
+			return "", nil
+		}
+		if !risk.IsValid(lower) {
+			return "", fmt.Errorf("invalid --fail-on value %q (expected low, medium, high, critical, none, or off)", rawFlag)
+		}
+		return lower, nil
 	}
-	if threshold == "" {
-		return "", nil
+	if cfg != nil {
+		if rawCfg := strings.TrimSpace(cfg.Defaults.FailOn); rawCfg != "" {
+			lower := strings.ToLower(rawCfg)
+			if lower == "none" || lower == "off" {
+				return "", nil
+			}
+			if !risk.IsValid(lower) {
+				return "", fmt.Errorf("invalid defaults.fail_on value %q (expected low, medium, high, critical, none, or off)", rawCfg)
+			}
+			return lower, nil
+		}
 	}
-	lower := strings.ToLower(threshold)
-	if !risk.IsValid(lower) {
-		return "", fmt.Errorf("invalid --fail-on value %q (expected low, medium, high, or critical)", threshold)
-	}
-	return lower, nil
+	return "", nil
 }
 
 func runRender(args []string, stdin io.Reader, stdout, stderr io.Writer) error {

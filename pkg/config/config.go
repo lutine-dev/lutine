@@ -1,8 +1,10 @@
 package config
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"regexp"
 	"strings"
@@ -126,10 +128,22 @@ func LoadOptional(path string) (*Config, error) {
 }
 
 // Parse unmarshals and validates YAML configuration bytes.
+// Unknown YAML fields are rejected strictly so typos cannot silently disable gates.
 func Parse(raw []byte) (*Config, error) {
 	var cfg Config
-	if err := yaml.Unmarshal(raw, &cfg); err != nil {
-		return nil, fmt.Errorf("parse config YAML: %w", err)
+	dec := yaml.NewDecoder(bytes.NewReader(raw))
+	dec.KnownFields(true)
+	if err := dec.Decode(&cfg); err != nil {
+		if !errors.Is(err, io.EOF) {
+			return nil, fmt.Errorf("parse config YAML: %w", err)
+		}
+	} else {
+		var extra any
+		if err := dec.Decode(&extra); err == nil {
+			return nil, fmt.Errorf("parse config YAML: multiple YAML documents are not supported")
+		} else if !errors.Is(err, io.EOF) {
+			return nil, fmt.Errorf("parse config YAML: %w", err)
+		}
 	}
 	if err := cfg.Validate(); err != nil {
 		return nil, err
@@ -165,13 +179,17 @@ func (c *Config) Validate() error {
 			return fmt.Errorf("risk.overrides[%d]: invalid risk level %q (use low, medium, high, or critical)", i, ov.Risk)
 		}
 	}
-	if c.Defaults.FailOn != "" && !isValidRiskLevel(strings.ToLower(c.Defaults.FailOn)) {
-		return fmt.Errorf("defaults.fail_on: invalid risk level %q (use low, medium, high, or critical)", c.Defaults.FailOn)
+	if failOn := strings.ToLower(strings.TrimSpace(c.Defaults.FailOn)); failOn != "" && !isValidFailOn(failOn) {
+		return fmt.Errorf("defaults.fail_on: invalid risk level %q (use low, medium, high, critical, none, or off)", c.Defaults.FailOn)
 	}
 	if c.Defaults.MaxBytes < 0 {
 		return fmt.Errorf("defaults.max_bytes must be >= 0")
 	}
 	return nil
+}
+
+func isValidFailOn(level string) bool {
+	return isValidRiskLevel(level) || level == "none" || level == "off"
 }
 
 func isValidRiskLevel(level string) bool {

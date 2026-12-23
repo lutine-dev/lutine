@@ -960,3 +960,49 @@ environments:
 		t.Fatalf("preprod/nonprod must not trigger multi-region-prod-change:\n%s", out.String())
 	}
 }
+
+func TestRunRenderStrictConfigAndFailOnNoneOff(t *testing.T) {
+	f1, f2 := fixturePaths(t)
+	tmpDir := t.TempDir()
+
+	// Misspelled keys in .lutine.yaml must fail with exit 1 rather than silently disabling the gate.
+	for _, tc := range []struct {
+		name string
+		yaml string
+	}{
+		{"defaults.fail-on", "defaults:\n  fail-on: low\n"},
+		{"top-level default", "default:\n  fail_on: low\n"},
+		{"risk.override", "risk:\n  override:\n    - resource_type: aws_iam_policy\n      risk: low\n"},
+	} {
+		t.Run("rejects "+tc.name, func(t *testing.T) {
+			cfgPath := filepath.Join(tmpDir, strings.ReplaceAll(tc.name, " ", "_")+".yaml")
+			if err := os.WriteFile(cfgPath, []byte(tc.yaml), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			var out, errBuf bytes.Buffer
+			code := run([]string{"render", "--config", cfgPath, f1, f2}, strings.NewReader(""), &out, &errBuf)
+			if code != 1 {
+				t.Fatalf("expected exit 1 for %s, got %d (stderr: %s)", tc.name, code, errBuf.String())
+			}
+			if !strings.Contains(errBuf.String(), "not found") {
+				t.Errorf("expected unknown-field error, got: %s", errBuf.String())
+			}
+		})
+	}
+
+	// Config with defaults.fail_on: critical triggers exit 2 by default,
+	// while --fail-on none and --fail-on off explicitly clear the inherited threshold.
+	exCfg := filepath.Join("..", "..", "examples", ".lutine.yaml")
+	var out, errBuf bytes.Buffer
+	if code := run([]string{"render", "--config", exCfg, f1, f2}, strings.NewReader(""), &out, &errBuf); code != 2 {
+		t.Fatalf("expected exit 2 inheriting defaults.fail_on: critical, got %d (stderr: %s)", code, errBuf.String())
+	}
+
+	for _, offVal := range []string{"none", "off", "NONE", "Off"} {
+		out.Reset()
+		errBuf.Reset()
+		if code := run([]string{"render", "--config", exCfg, "--fail-on", offVal, f1, f2}, strings.NewReader(""), &out, &errBuf); code != 0 {
+			t.Fatalf("expected exit 0 with --fail-on %s overriding config fail_on, got %d (stderr: %s)", offVal, code, errBuf.String())
+		}
+	}
+}

@@ -1,5 +1,7 @@
 # .lutine.yaml — Project-specific environment, region, risk, and CLI defaults
 # Auto-discovered from the current working directory, or passed via `--config <path>`.
+# Security note: protect this file with CODEOWNERS or load it from the base branch in CI
+# so pull requests cannot weaken risk overrides or defaults.fail_on. Unknown keys fail closed.
 
 # Map project/workspace names to canonical environment names.
 # Entries in `match` are checked in order:
@@ -89,7 +91,7 @@ risk:
 
 # Optional CLI defaults (explicit CLI flags always take precedence).
 defaults:
-  # Exit with code 2 when max risk >= threshold (low | medium | high | critical).
+  # Exit with code 2 when max risk >= threshold (low | medium | high | critical | none | off).
   fail_on: critical
   # Maximum Markdown comment byte budget (safely under GitHub's 65,536-byte limit).
   max_bytes: 55000
