@@ -1,13 +1,28 @@
 version: 2
 updates:
-  - package-ecosystem: "gomod"
-    directory: "/"
+  # Keeps the pinned SHAs and their version comments current. The cooldown gives a
+  # compromised release time to be noticed; security updates are not delayed by it.
+  - package-ecosystem: github-actions
+    directories: ["/", "/examples/github-actions"]
     schedule:
-      interval: "weekly"
+      interval: weekly
+    cooldown:
+      default-days: 7
     open-pull-requests-limit: 5
-
-  - package-ecosystem: "github-actions"
-    directory: "/"
+    groups:
+      actions:
+        patterns: ["*"]
+  - package-ecosystem: gomod
+    directory: /
     schedule:
-      interval: "weekly"
+      interval: weekly
+    cooldown:
+      default-days: 7
+    open-pull-requests-limit: 5
+  - package-ecosystem: docker
+    directory: /
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
     open-pull-requests-limit: 5

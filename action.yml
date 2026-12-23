@@ -84,6 +84,7 @@ outputs:
 runs:
   using: "composite"
   steps:
+    # GITHUB_PATH only ever receives a fixed directory that holds nothing but lutine.
     - name: Resolve or download verified lutine binary
       id: detect
       shell: bash
@@ -91,7 +92,7 @@ runs:
         INPUT_VERSION: ${{ inputs.version }}
         ACTION_REF: ${{ github.action_ref }}
         ACTION_REPO: ${{ github.action_repository || 'lutine-dev/lutine' }}
-      run: |
+      run: | # zizmor: ignore[github-env]
         set -euo pipefail
 
         SEMVER_RE='^v?([0-9]+\.[0-9]+\.[0-9]+([+-][0-9A-Za-z.-]+)?)$'
@@ -178,11 +179,13 @@ runs:
             tar -xzf "${ARCHIVE}" lutine
           )
 
-          BIN_PATH="${RUNNER_TEMP}/lutine"
+          BIN_DIR="${RUNNER_TEMP}/lutine-bin"
+          mkdir -p "${BIN_DIR}"
+          BIN_PATH="${BIN_DIR}/lutine"
           mv "${DL_DIR}/lutine" "${BIN_PATH}"
           chmod +x "${BIN_PATH}"
 
-          echo "${RUNNER_TEMP}" >> "$GITHUB_PATH"
+          echo "${BIN_DIR}" >> "$GITHUB_PATH"
           echo "bin=${BIN_PATH}" >> "$GITHUB_OUTPUT"
           echo "need_build=false" >> "$GITHUB_OUTPUT"
           echo "need_go=false" >> "$GITHUB_OUTPUT"
@@ -197,11 +200,12 @@ runs:
           echo "need_go=true" >> "$GITHUB_OUTPUT"
         fi
 
-    - name: Setup Go 1.25
+    - name: Setup Go
       if: steps.detect.outputs.need_go == 'true'
-      uses: actions/setup-go@v5
+      uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
       with:
-        go-version: "1.25"
+        go-version: "1.26.12" # keep in step with the toolchain line in go.mod
+        cache: false
 
     - name: Build lutine from action repository
       if: steps.detect.outputs.need_build == 'true'
@@ -210,9 +214,11 @@ runs:
       env:
         ACTION_PATH: ${{ github.action_path }}
         INPUT_VERSION: ${{ inputs.version }}
-      run: |
+      run: | # zizmor: ignore[github-env]
         set -euo pipefail
-        BIN_PATH="${RUNNER_TEMP}/lutine"
+        BIN_DIR="${RUNNER_TEMP}/lutine-bin"
+        mkdir -p "${BIN_DIR}"
+        BIN_PATH="${BIN_DIR}/lutine"
         LDFLAGS="-s -w"
         if [[ -n "${INPUT_VERSION}" ]]; then
           LDFLAGS="${LDFLAGS} -X main.version=${INPUT_VERSION}"
@@ -222,7 +228,7 @@ runs:
           go build -trimpath -ldflags="${LDFLAGS}" -o "${BIN_PATH}" ./cmd/lutine
         )
         chmod +x "${BIN_PATH}"
-        echo "${RUNNER_TEMP}" >> "$GITHUB_PATH"
+        echo "${BIN_DIR}" >> "$GITHUB_PATH"
         echo "bin=${BIN_PATH}" >> "$GITHUB_OUTPUT"
 
     - name: Run Lutine review
@@ -312,7 +318,8 @@ runs:
           if [[ "${INPUT_PUSH_OIDC}" == "true" ]]; then
             PUSH_ARGS+=( --oidc )
           elif [[ -n "${INPUT_PUSH_TOKEN}" ]]; then
-            PUSH_ARGS+=( --token "${INPUT_PUSH_TOKEN}" )
+            # Tokens go through the environment: arguments are visible to other processes.
+            export LUTINE_TOKEN="${INPUT_PUSH_TOKEN}"
           fi
           PUSH_OUT="$("${BIN}" push "${PUSH_ARGS[@]}")"
           echo "${PUSH_OUT}"
@@ -329,9 +336,9 @@ runs:
           FINAL_ARGS+=( --view-url "${VIEW_URL}" )
         fi
         if [[ "${INPUT_GITHUB_COMMENT}" == "true" && -n "${PR_NUMBER}" && -n "${INPUT_GITHUB_TOKEN}" ]]; then
+          export GITHUB_TOKEN="${INPUT_GITHUB_TOKEN}"
           FINAL_ARGS+=(
             --github-comment
-            --github-token "${INPUT_GITHUB_TOKEN}"
             --comment-key "${INPUT_COMMENT_KEY}"
           )
         fi

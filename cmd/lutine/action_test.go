@@ -305,6 +305,9 @@ func TestCompositeActionReviewStepCriticalPlanAndOverrides(t *testing.T) {
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if r.Method == http.MethodPost && r.URL.Path == "/api/v1/bundles" {
 				pushCount++
+				if got := r.Header.Get("Authorization"); got != "Bearer tok-123" {
+					t.Errorf("push Authorization = %q, want the push-token input", got)
+				}
 				if err := json.NewDecoder(r.Body).Decode(&pushed); err != nil {
 					t.Errorf("decode pushed bundle: %v", err)
 				}

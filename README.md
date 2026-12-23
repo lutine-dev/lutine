@@ -50,6 +50,13 @@ go run ./cmd/lutine push --server https://review.example.com --oidc --repo acme/
 - **GitHub Actions**: Use the composite [action.yml](action.yml) or see [examples/github-actions/terraform-plan-review.yml](examples/github-actions/terraform-plan-review.yml).
 - **Atlantis (Zero Fork)**: See [examples/atlantis/repos.yaml](examples/atlantis/repos.yaml) and [examples/atlantis/README.md](examples/atlantis/README.md).
 
+### Pinning and verifying
+
+Lutine runs next to your raw plan JSON, so pin it to something that cannot move:
+
+- **GitHub Action:** use the full commit SHA, `uses: lutine-dev/lutine@<sha> # vX.Y.Z`. Pinned this way, the action builds `lutine` from that exact commit. If you also set `version:`, it downloads that release instead and checks it against the release's own `checksums.txt`.
+- **Release archives and container image:** releases after `v0.1.0` carry signed build provenance. Verify it with `gh attestation verify <archive> --repo lutine-dev/lutine`, or `gh attestation verify oci://ghcr.io/lutine-dev/lutine:<version> --repo lutine-dev/lutine`.
+
 ## Documentation & Community
 
 - [Architecture](docs/architecture.md) — Zero-secret-egress pipeline, `bundle.v1.json` contract, and runner integrations.

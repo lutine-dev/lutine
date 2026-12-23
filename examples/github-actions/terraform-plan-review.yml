@@ -11,6 +11,10 @@
 #   Alternatively, if you do not need parallel matrix runners, run planning and
 #   `lutine render` on the same runner with no intermediate artifact upload at all.
 #
+# Supply chain:
+#   Every action is pinned to a commit SHA, because tags can be moved. Dependabot and
+#   Renovate update the SHA and the version comment together.
+#
 # Why fan-in? Combining scrubbed regional artifacts once in the review job enables:
 #   1. Cross-region diff deduplication (N identical regional changes -> 1 DiffGroup)
 #   2. Multi-region production blast-radius detection (`multi-region-prod-change`)
@@ -28,17 +32,20 @@ concurrency:
   group: tf-plan-${{ github.ref }}
   cancel-in-progress: true
 
-permissions:
-  contents: read
+permissions: {}
 
 env:
-  # Pin to an explicit released version (e.g. "0.1.0") in production workflows.
+  # Update the version and both checksums together, from checksums.txt in the release.
   LUTINE_VERSION: "0.1.0"
+  LUTINE_SHA256_AMD64: 8c00ae36e6795223eb8dc555d2215f9cc71142de13cb42815c886d6ee84b8867
+  LUTINE_SHA256_ARM64: e96b6687012f32ff5e2e73b143a8a56e6f6288c4de28101f167b9af9137c41a3
 
 jobs:
   plan:
     name: Plan (${{ matrix.project }})
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     strategy:
       fail-fast: false
       matrix:
@@ -51,10 +58,12 @@ jobs:
             dir: infra/staging/eu-west-1
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Setup OpenTofu
-        uses: opentofu/setup-opentofu@v1
+        uses: opentofu/setup-opentofu@a1320f892987e89d278cc92dc5adc984fb93aca4 # v2.0.2
         with:
           tofu_version: 1.9.0
 
@@ -64,28 +73,28 @@ jobs:
           set -euo pipefail
           ARCH="$(uname -m)"
           case "${ARCH}" in
-            x86_64)  GOARCH="amd64" ;;
-            aarch64) GOARCH="arm64" ;;
+            x86_64)  GOARCH="amd64"; EXPECTED="${LUTINE_SHA256_AMD64}" ;;
+            aarch64) GOARCH="arm64"; EXPECTED="${LUTINE_SHA256_ARM64}" ;;
             *) echo "Unsupported arch: ${ARCH}" >&2; exit 1 ;;
           esac
           ARCHIVE="lutine_${LUTINE_VERSION}_linux_${GOARCH}.tar.gz"
           BASE_URL="https://github.com/lutine-dev/lutine/releases/download/v${LUTINE_VERSION}"
           curl -fsSL -o "${RUNNER_TEMP}/${ARCHIVE}" "${BASE_URL}/${ARCHIVE}"
-          curl -fsSL -o "${RUNNER_TEMP}/checksums.txt" "${BASE_URL}/checksums.txt"
-          (
-            cd "${RUNNER_TEMP}"
-            grep "  ${ARCHIVE}\$" checksums.txt | sha256sum -c -
-            tar -xzf "${ARCHIVE}" lutine
-            chmod +x lutine
-          )
-          echo "${RUNNER_TEMP}" >> "$GITHUB_PATH"
+          echo "${EXPECTED}  ${RUNNER_TEMP}/${ARCHIVE}" | sha256sum -c -
+          mkdir -p "${RUNNER_TEMP}/lutine-bin"
+          tar -xzf "${RUNNER_TEMP}/${ARCHIVE}" -C "${RUNNER_TEMP}/lutine-bin" lutine
+          echo "${RUNNER_TEMP}/lutine-bin" >> "$GITHUB_PATH"
 
       - name: Configure cloud credentials
+        env:
+          PROJECT: ${{ matrix.project }}
         run: |
-          echo "Configure OIDC / cloud auth for ${{ matrix.project }} here"
+          echo "Configure OIDC / cloud auth for ${PROJECT} here"
 
       - name: Run OpenTofu plan and scrub locally
         working-directory: ${{ matrix.dir }}
+        env:
+          PROJECT: ${{ matrix.project }}
         run: |
           set -euo pipefail
           tofu init -input=false
@@ -94,12 +103,12 @@ jobs:
           # Add `--paranoid` to replace all remaining scalar leaf values with type/length placeholders.
           tofu show -json plan.tfplan \
             | lutine scrub \
-                --project "${{ matrix.project }}" \
-                --out "${{ runner.temp }}/${{ matrix.project }}.scrubbed.json"
+                --project "${PROJECT}" \
+                --out "${RUNNER_TEMP}/${PROJECT}.scrubbed.json"
           rm -f plan.tfplan
 
       - name: Upload scrubbed intermediate plan artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: lutine-scrubbed-${{ matrix.project }}
           path: ${{ runner.temp }}/${{ matrix.project }}.scrubbed.json
@@ -112,14 +121,16 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
-      pull-requests: write
-      id-token: write # Needed only if push-oidc: true is enabled
+      pull-requests: write # upsert the sticky comment
+      # id-token: write # uncomment only together with push-oidc below
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Download scrubbed regional plan artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: lutine-scrubbed-*
           path: scrubbed-plans
@@ -127,7 +138,7 @@ jobs:
 
       - name: Generate unified plan review & upsert sticky PR comment
         id: lutine
-        uses: lutine-dev/lutine@v0.1.0
+        uses: lutine-dev/lutine@f3914d754a9c5f32df074d3457d75a485de2936e # v0.1.0
         with:
           plans: "scrubbed-plans/*.scrubbed.json"
           # Protect .lutine.yaml via CODEOWNERS or load it from the base branch in untrusted PR workflows.
@@ -145,7 +156,7 @@ jobs:
 
       - name: Upload interactive HTML review and scrubbed bundle
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: lutine-review
           path: |
@@ -155,6 +166,9 @@ jobs:
 
       - name: Print review metadata
         if: always()
+        env:
+          MAX_RISK: ${{ steps.lutine.outputs.max-risk }}
+          PLAN_HASH: ${{ steps.lutine.outputs.plan-hash }}
         run: |
-          echo "Max risk:  ${{ steps.lutine.outputs.max-risk }}"
-          echo "Plan hash: ${{ steps.lutine.outputs.plan-hash }}"
+          echo "Max risk:  ${MAX_RISK}"
+          echo "Plan hash: ${PLAN_HASH}"
