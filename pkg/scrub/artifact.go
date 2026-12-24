@@ -76,13 +76,14 @@ func ParseArtifact(raw []byte) (*Artifact, bool, error) {
 	if art.RawBytes < 0 {
 		return nil, true, fmt.Errorf("invalid scrubbed plan artifact: raw_bytes must be >= 0")
 	}
-	if art.PlanDigest != "" && !isValidSHA256Digest(art.PlanDigest) {
+	if art.PlanDigest != "" && !IsValidSHA256Digest(art.PlanDigest) {
 		return nil, true, fmt.Errorf("invalid scrubbed plan artifact: invalid plan_digest %q", art.PlanDigest)
 	}
 	return &art, true, nil
 }
 
-func isValidSHA256Digest(s string) bool {
+// IsValidSHA256Digest reports whether s has the canonical "sha256:<64-lowercase-hex>" form.
+func IsValidSHA256Digest(s string) bool {
 	hexPart, ok := strings.CutPrefix(s, "sha256:")
 	if !ok || len(hexPart) != 64 {
 		return false
@@ -311,8 +312,6 @@ func paranoidLeaf(val any) any {
 }
 
 func isPreservedSentinel(s string) bool {
-	if s == SensitiveSentinel || s == SensitiveChangedSentinel {
-		return true
-	}
-	return strings.HasPrefix(s, "[REDACTED:") && strings.HasSuffix(s, "]") && strings.IndexByte(s, ']') == len(s)-1
+	loc := markerRe.FindStringIndex(s)
+	return loc != nil && loc[0] == 0 && loc[1] == len(s)
 }

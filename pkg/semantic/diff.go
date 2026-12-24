@@ -3,11 +3,11 @@ package semantic
 import (
 	"bytes"
 	"encoding/json"
-	"errors"
 	"fmt"
-	"io"
+	"maps"
 	"reflect"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 
@@ -20,7 +20,8 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
-// AttrDiff represents a single changed attribute on a resource.
+// AttrDiff represents a single changed attribute on a resource, or a whole list element that was
+// added or removed. A list index in Path is the new one, except for removed elements.
 type AttrDiff struct {
 	Path              string `json:"path"`
 	Action            string `json:"action"` // add, remove, update
@@ -37,86 +38,92 @@ type AttrDiff struct {
 	ForcesReplacement bool   `json:"forces_replacement,omitempty"`
 }
 
+const knownAfterApply = "(known after apply)"
+
 // DiffChange extracts only changed attributes from a scrubbed Change,
 // using semantic JSON/YAML/HCL diffing for multi-line or large string blobs.
 func DiffChange(ch plan.Change) []AttrDiff {
-	var diffs []AttrDiff
-	walkDiff("", ch.Before, ch.After, ch.AfterUnknown, &diffs)
-	if len(ch.ReplacePaths) > 0 {
-		replacePaths := make([]string, 0, len(ch.ReplacePaths))
-		for _, rp := range ch.ReplacePaths {
-			if formatted := formatReplacePath(rp); formatted != "" {
-				replacePaths = append(replacePaths, formatted)
-			}
-		}
-		for i := range diffs {
-			if matchesReplacePath(diffs[i].Path, replacePaths) {
-				diffs[i].ForcesReplacement = true
-			}
-		}
+	before, after := plan.CanonicalNumbers(ch.Before), plan.CanonicalNumbers(ch.After)
+	w := walker{whole: before == nil || after == nil}
+	w.walk(diffPath{}, before, after, ch.AfterUnknown, ch.AfterSensitive)
+	for _, rp := range plan.FormatReplacePaths(ch.ReplacePaths) {
+		w.markForcesReplacement(rp)
 	}
-	sort.Slice(diffs, func(i, j int) bool {
+	var diffs []AttrDiff
+	for _, e := range w.entries {
+		diffs = append(diffs, e.diff)
+	}
+	sort.SliceStable(diffs, func(i, j int) bool {
 		return diffs[i].Path < diffs[j].Path
 	})
 	return diffs
 }
 
-func formatReplacePath(parts []any) string {
-	var b strings.Builder
-	for _, part := range parts {
-		switch p := part.(type) {
-		case string:
-			if b.Len() > 0 {
-				b.WriteByte('.')
-			}
-			b.WriteString(p)
-		case int:
-			fmt.Fprintf(&b, "[%d]", p)
-		case int64:
-			fmt.Fprintf(&b, "[%d]", p)
-		case float64:
-			fmt.Fprintf(&b, "[%d]", int64(p))
-		default:
-			if b.Len() > 0 {
-				b.WriteByte('.')
-			}
-			fmt.Fprintf(&b, "%v", p)
-		}
-	}
-	return b.String()
+// diffPath locates a value in before and in after. The two differ below a list element that was
+// matched at another index.
+type diffPath struct {
+	before, after string
 }
 
-func matchesReplacePath(path string, replacePaths []string) bool {
-	for _, rp := range replacePaths {
-		if rp == "" {
-			continue
-		}
-		if path == rp || strings.HasPrefix(path, rp+".") || strings.HasPrefix(path, rp+"[") {
-			return true
-		}
+func (p diffPath) key(k string) diffPath {
+	if p.after == "" {
+		return diffPath{k, k}
 	}
-	return false
+	return diffPath{p.before + "." + k, p.after + "." + k}
 }
 
-func walkDiff(path string, before, after, unknown any, out *[]AttrDiff) {
+func (p diffPath) index(before, after int) diffPath {
+	return diffPath{fmt.Sprintf("%s[%d]", p.before, before), fmt.Sprintf("%s[%d]", p.after, after)}
+}
+
+// related reports whether rp is this path, an ancestor of it, or inside it.
+func (p diffPath) related(rp string) bool {
+	return isWithin(p.before, rp) || isWithin(p.after, rp) || isWithin(rp, p.before) || isWithin(rp, p.after)
+}
+
+func isWithin(path, parent string) bool {
+	rest, ok := strings.CutPrefix(path, parent)
+	return ok && (parent == "" || rest == "" || rest[0] == '.' || rest[0] == '[')
+}
+
+type walker struct {
+	whole   bool // the resource itself is created or deleted: list every attribute
+	entries []walkEntry
+}
+
+type walkEntry struct {
+	path diffPath
+	diff AttrDiff
+}
+
+func (w *walker) add(p diffPath, d AttrDiff) {
+	d.Path = p.after
+	w.entries = append(w.entries, walkEntry{p, d})
+}
+
+// markForcesReplacement flags the entries that a replace path refers to. Terraform compares lists
+// by index, so the path may name an element that was only shifted here and has no entry; the change
+// that shifted it is then elsewhere in the same list.
+func (w *walker) markForcesReplacement(rp string) {
+	for {
+		found := false
+		for i := range w.entries {
+			if w.entries[i].path.related(rp) {
+				w.entries[i].diff.ForcesReplacement = true
+				found = true
+			}
+		}
+		list := strings.LastIndexByte(rp, '[')
+		if found || list <= 0 {
+			return
+		}
+		rp = rp[:list]
+	}
+}
+
+func (w *walker) walk(p diffPath, before, after, unknown, sensitive any) {
 	if isTrueBool(unknown) {
-		bStr := formatScalar(before)
-		if before == nil {
-			*out = append(*out, AttrDiff{
-				Path:   path,
-				Action: "add",
-				Format: "scalar",
-				After:  "(known after apply)",
-			})
-		} else {
-			*out = append(*out, AttrDiff{
-				Path:   path,
-				Action: "update",
-				Format: "scalar",
-				Before: bStr,
-				After:  "(known after apply)",
-			})
-		}
+		w.addUnknown(p, before, containsTrue(sensitive))
 		return
 	}
 
@@ -125,26 +132,11 @@ func walkDiff(path string, before, after, unknown any, out *[]AttrDiff) {
 	am, aIsMap := after.(map[string]any)
 	um, uIsMap := unknown.(map[string]any)
 	if (bIsMap || before == nil) && (aIsMap || after == nil) && (bIsMap || aIsMap || uIsMap) {
-		if reflect.DeepEqual(before, after) && !hasUnknown(unknown) {
+		if reflect.DeepEqual(before, after) && !containsTrue(unknown) {
 			return
 		}
-		keys := unionKeys(bm, am, um)
-		for _, k := range keys {
-			var bv, av, uv any
-			if bIsMap {
-				bv = bm[k]
-			}
-			if aIsMap {
-				av = am[k]
-			}
-			if uIsMap {
-				uv = um[k]
-			}
-			child := k
-			if path != "" {
-				child = path + "." + k
-			}
-			walkDiff(child, bv, av, uv, out)
+		for _, k := range unionKeys(bm, am, um) {
+			w.walk(p.key(k), bm[k], am[k], um[k], metaKey(sensitive, k))
 		}
 		return
 	}
@@ -154,41 +146,31 @@ func walkDiff(path string, before, after, unknown any, out *[]AttrDiff) {
 	as, aIsSlice := after.([]any)
 	us, uIsSlice := unknown.([]any)
 	if (bIsSlice || before == nil) && (aIsSlice || after == nil) && (bIsSlice || aIsSlice || uIsSlice) {
-		if reflect.DeepEqual(before, after) && !hasUnknown(unknown) {
+		if reflect.DeepEqual(before, after) && !containsTrue(unknown) {
 			return
 		}
-		maxLen := max(len(bs), len(as), len(us))
-		for i := 0; i < maxLen; i++ {
-			var bv, av, uv any
-			if i < len(bs) {
-				bv = bs[i]
-			}
-			if i < len(as) {
-				av = as[i]
-			}
-			if i < len(us) {
-				uv = us[i]
-			}
-			walkDiff(fmt.Sprintf("%s[%d]", path, i), bv, av, uv, out)
+		if !w.whole {
+			w.diffList(p, bs, as, us, sensitive)
+			return
+		}
+		for i := range max(len(bs), len(as), len(us)) {
+			w.walk(p.index(i, i), valueAt(bs, i), valueAt(as, i), valueAt(us, i), metaIndex(sensitive, i))
 		}
 		return
 	}
 
 	if reflect.DeepEqual(before, after) {
+		// A masked block looks the same on both sides even if part of it is not known yet.
+		if containsTrue(unknown) {
+			w.addUnknown(p, before, sensitiveUnknown(unknown, sensitive))
+		}
 		return
 	}
 
 	// Sensitive sentinel short-circuit
 	if isSensitiveVal(before) || isSensitiveVal(after) {
-		act := "update"
-		if before == nil {
-			act = "add"
-		} else if after == nil {
-			act = "remove"
-		}
-		*out = append(*out, AttrDiff{
-			Path:      path,
-			Action:    act,
+		w.add(p, AttrDiff{
+			Action:    changeAction(before, after),
 			Format:    "scalar",
 			Before:    formatScalar(before),
 			After:     formatScalar(after),
@@ -203,32 +185,44 @@ func walkDiff(path string, before, after, unknown any, out *[]AttrDiff) {
 	if (bIsStr || before == nil) && (aIsStr || after == nil) && (bIsStr || aIsStr) {
 		if isBlob(bStr) || isBlob(aStr) {
 			d := DiffBlob(bStr, aStr)
-			d.Path = path
-			if before == nil {
-				d.Action = "add"
-			} else if after == nil {
-				d.Action = "remove"
-			} else {
-				d.Action = "update"
-			}
-			*out = append(*out, d)
+			d.Action = changeAction(before, after)
+			w.add(p, d)
 			return
 		}
 	}
 
-	act := "update"
-	if before == nil {
-		act = "add"
-	} else if after == nil {
-		act = "remove"
-	}
-	*out = append(*out, AttrDiff{
-		Path:   path,
-		Action: act,
+	w.add(p, AttrDiff{
+		Action: changeAction(before, after),
 		Format: "scalar",
 		Before: formatScalar(before),
 		After:  formatScalar(after),
 	})
+}
+
+// addUnknown reports a value that is only known after apply. What it replaces can no longer be
+// compared, so the entry is sensitive if either side is.
+func (w *walker) addUnknown(p diffPath, before any, sensitive bool) {
+	d := AttrDiff{
+		Action:    changeAction(before, knownAfterApply),
+		Format:    "scalar",
+		After:     knownAfterApply,
+		Sensitive: sensitive || containsString(before, scrub.HasRedaction),
+	}
+	if before != nil {
+		d.Before = formatScalar(before)
+	}
+	w.add(p, d)
+}
+
+func changeAction(before, after any) string {
+	switch {
+	case before == nil:
+		return "add"
+	case after == nil:
+		return "remove"
+	default:
+		return "update"
+	}
 }
 
 // DiffBlob auto-detects JSON, YAML, or HCL embedded inside string attributes,
@@ -306,15 +300,27 @@ func canonicalJSON(s string) (string, bool) {
 	if !strings.HasPrefix(trimmed, "{") && !strings.HasPrefix(trimmed, "[") {
 		return "", false
 	}
-	var v any
-	if err := json.Unmarshal([]byte(trimmed), &v); err != nil {
-		return "", false
-	}
-	out, err := json.MarshalIndent(v, "", "  ")
+	v, err := plan.DecodeJSON([]byte(trimmed))
 	if err != nil {
 		return "", false
 	}
-	return string(out) + "\n", true
+	out, err := marshalJSON(v, "  ")
+	if err != nil {
+		return "", false
+	}
+	return out + "\n", true
+}
+
+// marshalJSON encodes v for display: "<", ">" and "&" stay readable instead of becoming \u003e.
+func marshalJSON(v any, indent string) (string, error) {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	enc.SetIndent("", indent)
+	if err := enc.Encode(v); err != nil {
+		return "", err
+	}
+	return strings.TrimSuffix(buf.String(), "\n"), nil
 }
 
 func canonicalHCL(s string) (string, bool) {
@@ -348,28 +354,8 @@ func canonicalYAML(s string) (string, bool) {
 		return "", false
 	}
 
-	dec := yaml.NewDecoder(strings.NewReader(trimmed))
-	var docs []any
-	for {
-		var v any
-		err := dec.Decode(&v)
-		if errors.Is(err, io.EOF) {
-			break
-		}
-		if err != nil {
-			return "", false
-		}
-		if v == nil {
-			continue
-		}
-		switch v.(type) {
-		case map[string]any, []any:
-			docs = append(docs, v)
-		default:
-			return "", false
-		}
-	}
-	if len(docs) == 0 {
+	docs, ok := scrub.ParseYAMLDocs(trimmed)
+	if !ok {
 		return "", false
 	}
 
@@ -553,11 +539,11 @@ func formatScalar(v any) string {
 	case string:
 		return x
 	default:
-		b, err := json.Marshal(x)
+		text, err := marshalJSON(x, "")
 		if err != nil {
 			return fmt.Sprintf("%v", v)
 		}
-		return string(b)
+		return text
 	}
 }
 
@@ -591,19 +577,122 @@ func isTrueBool(v any) bool {
 	return ok && b
 }
 
-func hasUnknown(v any) bool {
-	switch x := v.(type) {
+// containsTrue reports whether after_unknown or after_sensitive metadata marks anything.
+func containsTrue(meta any) bool {
+	switch x := meta.(type) {
 	case bool:
 		return x
 	case map[string]any:
 		for _, cv := range x {
-			if hasUnknown(cv) {
+			if containsTrue(cv) {
+				return true
+			}
+		}
+	case []any:
+		return slices.ContainsFunc(x, containsTrue)
+	}
+	return false
+}
+
+// metaKey and metaIndex return the metadata of one child. A bare true covers the whole subtree.
+func metaKey(meta any, k string) any {
+	if m, ok := meta.(map[string]any); ok {
+		return m[k]
+	}
+	return isTrueBool(meta)
+}
+
+func metaIndex(meta any, i int) any {
+	if m, ok := meta.([]any); ok {
+		return valueAt(m, i)
+	}
+	return isTrueBool(meta)
+}
+
+func valueAt(list []any, i int) any {
+	if i < len(list) {
+		return list[i]
+	}
+	return nil
+}
+
+// sensitiveUnknown reports whether any part marked unknown is marked sensitive as well.
+func sensitiveUnknown(unknown, sensitive any) bool {
+	switch u := unknown.(type) {
+	case bool:
+		return u && containsTrue(sensitive)
+	case map[string]any:
+		for k, cu := range u {
+			if sensitiveUnknown(cu, metaKey(sensitive, k)) {
+				return true
+			}
+		}
+	case []any:
+		for i, cu := range u {
+			if sensitiveUnknown(cu, metaIndex(sensitive, i)) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// withUnknown returns v with "(known after apply)" in place of every part marked unknown.
+func withUnknown(v, unknown any) any {
+	if !containsTrue(unknown) {
+		return v
+	}
+	switch u := unknown.(type) {
+	case map[string]any:
+		m, ok := v.(map[string]any)
+		if !ok && v != nil {
+			return v
+		}
+		out := make(map[string]any, len(m)+len(u))
+		maps.Copy(out, m)
+		for k, cu := range u {
+			if containsTrue(cu) {
+				out[k] = withUnknown(m[k], cu)
+			}
+		}
+		return out
+	case []any:
+		l, ok := v.([]any)
+		if !ok && v != nil {
+			return v
+		}
+		out := make([]any, max(len(l), len(u)))
+		for i := range out {
+			out[i] = withUnknown(valueAt(l, i), valueAt(u, i))
+		}
+		return out
+	}
+	return knownAfterApply
+}
+
+func isContainer(v any) bool {
+	switch v.(type) {
+	case map[string]any, []any:
+		return true
+	default:
+		return false
+	}
+}
+
+// containsString reports whether match accepts any string value in v.
+func containsString(v any, match func(string) bool) bool {
+	switch x := v.(type) {
+	case string:
+		return match(x)
+	case map[string]any:
+		for _, cv := range x {
+			if containsString(cv, match) {
 				return true
 			}
 		}
 	case []any:
 		for _, cv := range x {
-			if hasUnknown(cv) {
+			if containsString(cv, match) {
 				return true
 			}
 		}

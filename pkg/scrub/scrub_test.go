@@ -921,3 +921,211 @@ func TestIsSecretKeyClassification(t *testing.T) {
 		}
 	}
 }
+
+func scrubNote(t *testing.T, key, before, after string) (string, string, Report) {
+	t.Helper()
+	res := Plan(&plan.Plan{ResourceChanges: []plan.ResourceChange{{
+		Address: "example_app.cfg",
+		Change: plan.Change{
+			Actions: []string{"update"},
+			Before:  map[string]any{key: before},
+			After:   map[string]any{key: after},
+		},
+	}}}, Options{})
+	ch := res.Plan.ResourceChanges[0].Change
+	return ch.Before.(map[string]any)[key].(string), ch.After.(map[string]any)[key].(string), res.Report
+}
+
+func TestScrubSecretsThatLookLikePlaceholders(t *testing.T) {
+	// secret is the part that must not survive.
+	cases := []struct{ value, secret string }{
+		{"<s3cr3t!", "s3cr3t"},
+		{"<s3cr3t!>", "s3cr3t"},
+		{"<token>hunter2", "hunter2"},
+		{"[REDACTED:vault-token]hunter2", "hunter2"},
+		{"hunter2[REDACTED:vault-token]", "hunter2"},
+		{"[REDACTED:hunter2", "hunter2"},
+		{"[SENSITIVE]hunter2", "hunter2"},
+		{"[SENSITIVEhunter2", "hunter2"},
+		{"${hunter2", "hunter2"},
+		{"${var.prefix}hunter2", "hunter2"},
+		{"$(hunter2", "hunter2"},
+		{"$(prefix)hunter2", "hunter2"},
+		{"{{hunter2", "hunter2"},
+		{"{{.Prefix}}hunter2", "hunter2"},
+		{"var.hunter2!x", "hunter2"},
+		{"data.hunter2+x/y==", "hunter2"},
+	}
+	for _, c := range cases {
+		for name, text := range map[string]string{
+			"quoted":            `app db_password = "%s" end`,
+			"unquoted":          "app db_password=%s end",
+			"escaped":           `echo "{\"db_password\":\"%s\"}"`,
+			"connection string": "dsn postgres://app:%s@db.internal/app",
+		} {
+			if name == "connection string" && strings.ContainsAny(c.value, "/") {
+				continue
+			}
+			in := strings.Replace(text, "%s", c.value, 1)
+			if got, _, _ := scrubNote(t, "note", in, in); strings.Contains(got, c.secret) {
+				t.Errorf("%s: %q leaked as %q", name, in, got)
+			}
+		}
+		if got, _, _ := scrubNote(t, "db_password", c.value, c.value); got != "[REDACTED:secret-key]" {
+			t.Errorf("db_password = %q scrubbed to %q", c.value, got)
+		}
+	}
+}
+
+func TestScrubKeepsPlaceholdersAndReferences(t *testing.T) {
+	values := []string{
+		"<token>", "<YOUR_API_KEY>", "[REDACTED:vault-token]", "[SENSITIVE]",
+		"${var.db_password}", "${user}:${pass}", "${{ secrets.DB_PASSWORD }}",
+		"$(cat /run/secrets/db)", "$DB_PASSWORD",
+		"{{ .Values.password }}", "{{{ password }}}", `{{ with secret "kv/db" }}{{ .Data.pass }}{{ end }}`,
+		"var.db_password", "local.creds[0].password", "module.db.password", "data.vault_generic_secret.db.data",
+	}
+	for _, v := range values {
+		if got, _, _ := scrubNote(t, "db_password", v, v); got != v {
+			t.Errorf("db_password = %q scrubbed to %q", v, got)
+		}
+		for _, text := range []string{`app db_password = "%s" end`, "app db_password=%s end", "app password: %s, end"} {
+			in := strings.Replace(text, "%s", v, 1)
+			if got, _, rep := scrubNote(t, "note", in, in); got != in || rep.SecondaryRedactions != 0 {
+				t.Errorf("%q scrubbed to %q", in, got)
+			}
+		}
+	}
+	for _, in := range []string{
+		"curl -H \"Authorization: Bearer $(cat /run/token)\"",
+		"TOKEN=$(curl -s \\\n  https://auth.internal/v1)",
+		"<b>Password:</b> ask the platform team",
+		"password = <<EOT\nsee wiki\nEOT",
+		"password = [\"a\", \"b\"]",
+	} {
+		if got, _, _ := scrubNote(t, "note", in, in); got != in {
+			t.Errorf("%q scrubbed to %q", in, got)
+		}
+	}
+}
+
+// Text an earlier rule already redacted in part must keep its context, and a change inside or next to
+// that part must stay visible.
+func TestScrubPartlyRedactedValues(t *testing.T) {
+	tokenA, tokenB := "ghp_"+strings.Repeat("a", 36), "ghp_"+strings.Repeat("b", 36)
+	cases := []struct {
+		name, before, after   string
+		wantBefore, wantAfter string
+	}{
+		{
+			name:       "connection string under a secret key keeps its host",
+			before:     "DB_SECRET=postgres://app:one@db1.internal:5432/app",
+			after:      "DB_SECRET=postgres://app:two@db2.internal:5432/app",
+			wantBefore: "DB_SECRET=postgres://app:[REDACTED:connection-string-credential]@db1.internal:5432/app",
+			wantAfter:  "DB_SECRET=postgres://app:[REDACTED:connection-string-credential:changed]@db2.internal:5432/app",
+		},
+		{
+			name:       "token inside a longer secret",
+			before:     "v1 db_password=ab-AKIAIOSFODNN7EXAMPLE-cd",
+			after:      "v2 db_password=ab-AKIAIOSFODNN7ROTATED-cd",
+			wantBefore: "v1 db_password=[REDACTED:inline-secret-assignment]",
+			wantAfter:  "v2 db_password=[REDACTED:inline-secret-assignment:changed]",
+		},
+		{
+			name:       "unchanged token inside a longer secret",
+			before:     "v1 db_password=ab-AKIAIOSFODNN7EXAMPLE-cd",
+			after:      "v2 db_password=ab-AKIAIOSFODNN7EXAMPLE-cd",
+			wantBefore: "v1 db_password=[REDACTED:inline-secret-assignment]",
+			wantAfter:  "v2 db_password=[REDACTED:inline-secret-assignment]",
+		},
+		{
+			name:       "token inside a connection string password",
+			before:     "v1 postgres://app:ab-AKIAIOSFODNN7EXAMPLE-cd@db",
+			after:      "v2 postgres://app:ab-AKIAIOSFODNN7ROTATED-cd@db",
+			wantBefore: "v1 postgres://app:[REDACTED:connection-string-credential]@db",
+			wantAfter:  "v2 postgres://app:[REDACTED:connection-string-credential:changed]@db",
+		},
+		{
+			name:       "token as the user name of a URL",
+			before:     "git clone https://" + tokenA + "@github.com/acme/v1",
+			after:      "git clone https://" + tokenB + "@github.com/acme/v2",
+			wantBefore: "git clone https://[REDACTED:github-token]@github.com/acme/v1",
+			wantAfter:  "git clone https://[REDACTED:github-token:changed]@github.com/acme/v2",
+		},
+		{
+			name:       "token as the user name next to a password",
+			before:     "https://" + tokenA + ":one@github.com",
+			after:      "https://" + tokenA + ":two@github.com",
+			wantBefore: "https://[REDACTED:github-token]:[REDACTED:connection-string-credential]@github.com",
+			wantAfter:  "https://[REDACTED:github-token]:[REDACTED:connection-string-credential:changed]@github.com",
+		},
+		{
+			name:       "key swallowed by the previous value",
+			before:     "password=${password: hunter2",
+			after:      "password=${password: hunter3",
+			wantBefore: "password=[REDACTED:inline-secret-assignment] [REDACTED:inline-secret-assignment]",
+			wantAfter:  "password=[REDACTED:inline-secret-assignment] [REDACTED:inline-secret-assignment:changed]",
+		},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			before, after, _ := scrubNote(t, "note", c.before, c.after)
+			if before != c.wantBefore || after != c.wantAfter {
+				t.Errorf("got\n%s\n%s\nwant\n%s\n%s", before, after, c.wantBefore, c.wantAfter)
+			}
+		})
+	}
+}
+
+func TestScrubComparesNumbersByExactValue(t *testing.T) {
+	raw := `{
+		"format_version": "1.2",
+		"resource_changes": [{
+			"address": "a.b", "type": "a", "name": "b",
+			"change": {
+				"actions": ["update"],
+				"before": {"pin": 9007199254740992, "same_pin": 1.0, "id": 9007199254740992, "same": 1},
+				"after": {"pin": 9007199254740993, "same_pin": 1, "id": 9007199254740993, "same": 1e0},
+				"before_sensitive": {"pin": true, "same_pin": true},
+				"after_sensitive": {"pin": true, "same_pin": true}
+			}
+		}]
+	}`
+	p, _, err := plan.LoadReader(strings.NewReader(raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]any{"pin": SensitiveChangedSentinel, "same_pin": SensitiveSentinel, "id": "[number:changed]", "same": "[number]"}
+	if got := Plan(p, Options{Paranoid: true}).Plan.ResourceChanges[0].Change.After; !reflect.DeepEqual(got, want) {
+		t.Errorf("paranoid after = %v, want %v", got, want)
+	}
+
+	res := Plan(p, Options{})
+	encoded, err := json.Marshal(NewArtifact("p", "", "", 1, Options{}, res))
+	if err != nil {
+		t.Fatal(err)
+	}
+	art, _, err := ParseArtifact(encoded)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(art.Plan.ResourceChanges, res.Plan.ResourceChanges) {
+		t.Errorf("artifact changed the plan:\n got %v\nwant %v", art.Plan.ResourceChanges, res.Plan.ResourceChanges)
+	}
+	upgraded := ApplyParanoid(&ScrubbedPlan{Plan: art.Plan, Report: art.Report})
+	if got := upgraded.Plan.ResourceChanges[0].Change.After; !reflect.DeepEqual(got, want) {
+		t.Errorf("upgraded artifact after = %v, want %v", got, want)
+	}
+}
+
+func TestScrubKeepsLongNumbersInRedactedYAML(t *testing.T) {
+	before, after, _ := scrubNote(t, "values",
+		"password: hunter2\nwei: 36893488147419103232\nport: 80\n",
+		"password: hunter2\nwei: 36893488147419103233\nport: 80\n")
+	if !strings.Contains(before, "36893488147419103232") || !strings.Contains(after, "36893488147419103233") {
+		t.Errorf("number was rounded:\n%s\n%s", before, after)
+	}
+	if !strings.Contains(after, "port: 80\n") {
+		t.Errorf("ordinary number changed: %s", after)
+	}
+}

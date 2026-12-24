@@ -133,17 +133,7 @@ func DigestBytes(raw []byte) string {
 
 // IsValidSHA256Digest reports whether s has the canonical "sha256:<64-lowercase-hex>" form.
 func IsValidSHA256Digest(s string) bool {
-	hexPart, ok := strings.CutPrefix(s, "sha256:")
-	if !ok || len(hexPart) != 64 {
-		return false
-	}
-	for i := 0; i < len(hexPart); i++ {
-		c := hexPart[i]
-		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
-			return false
-		}
-	}
-	return true
+	return scrub.IsValidSHA256Digest(s)
 }
 
 // ComputePlanHash returns a deterministic SHA-256 digest of the canonical scrubbed review
@@ -235,8 +225,8 @@ func Parse(raw []byte) (*Bundle, error) {
 }
 
 // Validate verifies the bundle schema version, recomputes and checks plan_hash,
-// verifies summary counts and project metadata, and confirms summary.max_risk
-// matches the highest severity across diff_groups and risk_findings.
+// verifies summary counts (against projects and group members) and project metadata, and
+// confirms summary.max_risk matches the highest severity across diff_groups and risk_findings.
 func (b *Bundle) Validate() error {
 	if b == nil {
 		return errors.New("nil bundle")
@@ -322,16 +312,30 @@ func (b *Bundle) Validate() error {
 	}
 
 	expectedMaxRisk := "low"
+	members := make(map[string]int)
 	for i, g := range b.DiffGroups {
 		if err := validateGroup("diff_groups", i, g); err != nil {
 			return err
 		}
 		expectedMaxRisk = maxRisk(expectedMaxRisk, g.Risk)
+		members[g.Action] += len(g.Members)
 	}
+	// The summary has no counter for unsupported actions.
+	if destroyed := members["delete"] + members["forget"]; b.Summary.Add != members["create"] ||
+		b.Summary.Change != members["update"] || b.Summary.Replace != members["replace"] || b.Summary.Destroy != destroyed {
+		return fmt.Errorf("bundle summary counts (add %d, change %d, replace %d, destroy %d) do not match diff_groups members (%d, %d, %d, %d)",
+			b.Summary.Add, b.Summary.Change, b.Summary.Replace, b.Summary.Destroy,
+			members["create"], members["update"], members["replace"], destroyed)
+	}
+	driftMembers := 0
 	for i, g := range b.DriftGroups {
 		if err := validateGroup("drift_groups", i, g); err != nil {
 			return err
 		}
+		driftMembers += len(g.Members)
+	}
+	if b.Summary.Drift != driftMembers {
+		return fmt.Errorf("bundle summary.drift (%d) does not match drift_groups members (%d)", b.Summary.Drift, driftMembers)
 	}
 	if len(b.OutputChanges) != b.Summary.OutputsChanged {
 		return fmt.Errorf("bundle summary.outputs_changed (%d) does not match output_changes length (%d)", b.Summary.OutputsChanged, len(b.OutputChanges))

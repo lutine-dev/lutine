@@ -65,9 +65,19 @@ type secretRule struct {
 
 var (
 	envVarPlaceholderRe = regexp.MustCompile(`^\$[A-Z][A-Z0-9_]{1,}$`)
-	connStringCredRe    = regexp.MustCompile(`([A-Za-z][A-Za-z0-9+.-]{1,20}://)([^:@/\s"'<>\\]*):([^@/\s"'<>\\]+)@`)
-	httpAuthHeaderRe    = regexp.MustCompile(`(?i)\b(?:authorization|proxy-authorization)(?:\\["']|["'])?\s*[:=]\s*(?:\\["']|["'])?(?:bearer|basic|token)\s+([^\s"',;}{\\<>]{4,})`)
-	inlineSecretKeyRe   = regexp.MustCompile(`(?i)(?:^|[^A-Za-z0-9_:])(?:\\["']|["'])?([A-Za-z0-9_.-]*?(?:password|passwd|passphrase|pwd|pass|secret|token|key|credentials?|creds)(?:[_-]?(?:value|val|string|str|data|text|plain|plaintext|raw|body|content|payload|hash|digest|b64|base64|hex|bytes|binary|pem|pkcs8|openssh))?)(?:\\["']|["'])?\s*[:=]\s*`)
+	// refPlaceholderRe allows an unclosed index because an unquoted value ends at a quote or "]".
+	refPlaceholderRe   = regexp.MustCompile(`^(?:var|local|env|data|module)\.[A-Za-z0-9_.\[\]*"'-]+$`)
+	anglePlaceholderRe = regexp.MustCompile(`^<[A-Za-z0-9_.-]+>$`)
+	markerRe           = regexp.MustCompile(`\[(?:SENSITIVE|REDACTED:[a-z0-9-]+)(?::changed)?\]`)
+	paranoidLeafRe     = regexp.MustCompile(`^\[(?:string:\d+|number|bool|value)(?::changed)?\]$`)
+	// redactedConnStringRe matches a connection string that is safe apart from its redacted password.
+	redactedConnStringRe = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9+.-]{1,20}://[^:@/\s]*:\[REDACTED:connection-string-credential\]@[A-Za-z0-9.:_-]+(?:/[A-Za-z0-9_.-]*)?$`)
+	// markupRe matches what follows "password:" or "password =" without being its value: a closing
+	// tag or a heredoc opener.
+	markupRe          = regexp.MustCompile(`^(?:</[A-Za-z][A-Za-z0-9]*>|<<[-~]?["']?[A-Za-z_][A-Za-z0-9_]*["']?[ \t]*\r?\n)`)
+	connStringCredRe  = regexp.MustCompile(`([A-Za-z][A-Za-z0-9+.-]{1,20}://)([^:@/\s"'<>\\]*):([^@/\s"'\\]+)@`)
+	httpAuthHeaderRe  = regexp.MustCompile(`(?i)\b(?:authorization|proxy-authorization)(?:\\["']|["'])?\s*[:=]\s*(?:\\["']|["'])?(?:bearer|basic|token)\s+([^\s"',;}{\\<>]{4,})`)
+	inlineSecretKeyRe = regexp.MustCompile(`(?i)(?:^|[^A-Za-z0-9_:])(?:\\["']|["'])?([A-Za-z0-9_.-]*?(?:password|passwd|passphrase|pwd|pass|secret|token|key|credentials?|creds)(?:[_-]?(?:value|val|string|str|data|text|plain|plaintext|raw|body|content|payload|hash|digest|b64|base64|hex|bytes|binary|pem|pkcs8|openssh))?)(?:\\["']|["'])?\s*[:=]\s*`)
 )
 
 var defaultSecretRules = []secretRule{
@@ -472,9 +482,8 @@ type redactedSlot struct {
 }
 
 type rawReplacement struct {
-	start    int
-	end      int
-	rawValue string
+	start int
+	end   int
 }
 
 func scrubStringPairDepth(resource, path, before, after string, opts Options, rep *Report, depth int) (string, string) {
@@ -667,11 +676,7 @@ func scanAndRedactStringSlots(resource, path, input string, rep *Report) (string
 		case rule.valueGroup == 0:
 			matches := rule.re.FindAllStringIndex(out, -1)
 			for _, loc := range matches {
-				repls = append(repls, rawReplacement{
-					start:    loc[0],
-					end:      loc[1],
-					rawValue: out[loc[0]:loc[1]],
-				})
+				repls = append(repls, rawReplacement{start: loc[0], end: loc[1]})
 			}
 		default:
 			indices := rule.re.FindAllStringSubmatchIndex(out, -1)
@@ -688,11 +693,7 @@ func scanAndRedactStringSlots(resource, path, input string, rep *Report) (string
 				if len(candidate) < 12 && shannonEntropy(candidate) < 3.0 {
 					continue
 				}
-				repls = append(repls, rawReplacement{
-					start:    gStart,
-					end:      gEnd,
-					rawValue: candidate,
-				})
+				repls = append(repls, rawReplacement{start: gStart, end: gEnd})
 			}
 		}
 
@@ -715,9 +716,17 @@ func scanAndRedactStringSlots(resource, path, input string, rep *Report) (string
 				newSpans = append(newSpans, sp)
 				si++
 			}
+			// A match may cover values an earlier rule already redacted. Restore them in the raw
+			// value, or a secret that changed only in that part would compare as unchanged.
+			var raw strings.Builder
+			rawFrom := r.start
 			for si < len(spans) && spans[si].start < r.end {
+				raw.WriteString(out[rawFrom:spans[si].start])
+				raw.WriteString(spans[si].rawValue)
+				rawFrom = spans[si].end
 				si++
 			}
+			raw.WriteString(out[rawFrom:r.end])
 			b.WriteString(out[last:r.start])
 			newStart := b.Len()
 			b.WriteString(placeholder)
@@ -726,7 +735,7 @@ func scanAndRedactStringSlots(resource, path, input string, rep *Report) (string
 				start:    newStart,
 				end:      newEnd,
 				ruleID:   rule.id,
-				rawValue: r.rawValue,
+				rawValue: raw.String(),
 			})
 			delta += len(placeholder) - (r.end - r.start)
 			last = r.end
@@ -751,9 +760,24 @@ func scanAndRedactStringSlots(resource, path, input string, rep *Report) (string
 
 func findConnectionStringCredentials(input string) []rawReplacement {
 	indices := connStringCredRe.FindAllStringSubmatchIndex(input, -1)
+	var markers [][]int
+	if len(indices) > 0 {
+		markers = markerRe.FindAllStringIndex(input, -1)
+	}
 	var repls []rawReplacement
 	for _, loc := range indices {
 		pStart, pEnd := loc[6], loc[7]
+		// A user name that is already redacted contains a colon of its own
+		// (https://[REDACTED:github-token]@host): the password starts after the marker, if at all.
+		for len(markers) > 0 && markers[0][1] <= pStart {
+			markers = markers[1:]
+		}
+		if len(markers) > 0 && markers[0][0] < pStart {
+			pStart = markers[0][1]
+			if input[pStart] == ':' {
+				pStart++
+			}
+		}
 		if pStart < 0 || pEnd <= pStart {
 			continue
 		}
@@ -761,11 +785,7 @@ func findConnectionStringCredentials(input string) []rawReplacement {
 		if isPlaceholder(candidate) {
 			continue
 		}
-		repls = append(repls, rawReplacement{
-			start:    pStart,
-			end:      pEnd,
-			rawValue: candidate,
-		})
+		repls = append(repls, rawReplacement{start: pStart, end: pEnd})
 	}
 	return repls
 }
@@ -773,20 +793,25 @@ func findConnectionStringCredentials(input string) []rawReplacement {
 func findHTTPAuthHeaders(input string) []rawReplacement {
 	indices := httpAuthHeaderRe.FindAllStringSubmatchIndex(input, -1)
 	var repls []rawReplacement
+	minStart := 0
 	for _, loc := range indices {
 		vStart, vEnd := loc[2], loc[3]
-		if vStart < 0 || vEnd <= vStart {
+		if vStart < minStart || vEnd <= vStart {
 			continue
+		}
+		// The pattern stops at whitespace, which $(cat /run/token) may contain.
+		if end := referenceEnd(input, vStart); end > vEnd {
+			vEnd = end
+			for vEnd < len(input) && !strings.ContainsRune(" \t\r\n\"',;}{\\<>", rune(input[vEnd])) {
+				vEnd++
+			}
 		}
 		candidate := input[vStart:vEnd]
 		if isPlaceholder(candidate) {
 			continue
 		}
-		repls = append(repls, rawReplacement{
-			start:    vStart,
-			end:      vEnd,
-			rawValue: candidate,
-		})
+		repls = append(repls, rawReplacement{start: vStart, end: vEnd})
+		minStart = vEnd
 	}
 	return repls
 }
@@ -797,9 +822,10 @@ func findInlineSecretAssignments(input string) []rawReplacement {
 	minStart := 0
 
 	for _, loc := range indices {
-		matchStart, sepEnd := loc[0], loc[1]
+		sepEnd := loc[1]
 		keyStart, keyEnd := loc[2], loc[3]
-		if matchStart < minStart || keyStart < 0 || keyEnd <= keyStart || sepEnd >= len(input) {
+		// A key inside the previous value still counts if its own value lies beyond it.
+		if sepEnd < minStart || keyStart < 0 || keyEnd <= keyStart || sepEnd >= len(input) {
 			continue
 		}
 		keyName := input[keyStart:keyEnd]
@@ -814,11 +840,7 @@ func findInlineSecretAssignments(input string) []rawReplacement {
 		if !isSecretKeyValueCandidate(keyName, candidate) {
 			continue
 		}
-		repls = append(repls, rawReplacement{
-			start:    valStart,
-			end:      valEnd,
-			rawValue: candidate,
-		})
+		repls = append(repls, rawReplacement{start: valStart, end: valEnd})
 		minStart = valEnd
 	}
 	return repls
@@ -864,6 +886,14 @@ func parseAssignedValueSpan(input string, pos int) (int, int, bool) {
 	if input[pos] == '"' || input[pos] == '\'' {
 		q := input[pos]
 		valStart := pos + 1
+		// A template may contain the same quote: "{{ with secret "kv/db" }}{{ .Data.pass }}{{ end }}".
+		tmplEnd := valStart
+		for end := referenceEnd(input, tmplEnd); end > 0; end = referenceEnd(input, tmplEnd) {
+			tmplEnd = end
+		}
+		if tmplEnd < len(input) && input[tmplEnd] == q && tmplEnd > valStart {
+			return valStart, tmplEnd, true
+		}
 		for i := valStart; i < len(input); {
 			if input[i] == '\n' || input[i] == '\r' {
 				return 0, 0, false
@@ -880,16 +910,29 @@ func parseAssignedValueSpan(input string, pos int) (int, int, bool) {
 		return 0, 0, false
 	}
 
-	// Do not treat nested objects/arrays as scalar values.
-	if input[pos] == '{' || input[pos] == '[' {
+	// Do not treat nested objects/arrays as scalar values, unlike templates and markers.
+	rest := input[pos:]
+	if (rest[0] == '{' || rest[0] == '[') &&
+		!strings.HasPrefix(rest, "{{") && !strings.HasPrefix(rest, "[REDACTED:") && !strings.HasPrefix(rest, "[SENSITIVE") {
+		return 0, 0, false
+	}
+	if markupRe.MatchString(rest) {
 		return 0, 0, false
 	}
 
-	// Unquoted value: stop at whitespace or common delimiters.
+	// Unquoted value: stop at whitespace or common delimiters outside markers and templates.
 	valStart := pos
 	i := valStart
 	for i < len(input) {
+		if end := referenceEnd(input, i); end > 0 {
+			i = end
+			continue
+		}
 		c := input[i]
+		if input[valStart] == '<' && (c == '<' || c == '>') {
+			i++
+			continue
+		}
 		if c == ' ' || c == '\t' || c == '\r' || c == '\n' ||
 			c == ',' || c == ';' || c == '}' || c == ']' || c == ')' ||
 			c == '&' || c == '#' || c == '"' || c == '\'' || c == '<' || c == '>' {
@@ -1020,10 +1063,7 @@ func isSecretKey(key string) bool {
 
 func isSecretKeyValueCandidate(key, val string) bool {
 	trimmed := strings.TrimSpace(val)
-	if trimmed == "" || isPlaceholder(trimmed) {
-		return false
-	}
-	if strings.Contains(trimmed, "[REDACTED:") {
+	if trimmed == "" || isPlaceholder(trimmed) || redactedConnStringRe.MatchString(trimmed) {
 		return false
 	}
 	switch strings.ToLower(trimmed) {
@@ -1083,33 +1123,47 @@ func tryParseYAMLBlob(s string) ([]any, bool) {
 	if !strings.Contains(s, "\n") || !strings.Contains(s, ":") {
 		return nil, false
 	}
+	return ParseYAMLDocs(s)
+}
+
+// ParseYAMLDocs decodes the non-empty documents of a YAML stream. It returns false unless there is
+// at least one and all of them are maps or lists.
+func ParseYAMLDocs(s string) ([]any, bool) {
 	dec := yaml.NewDecoder(strings.NewReader(s))
 	var docs []any
-	hasStructured := false
 	for {
-		var doc any
-		err := dec.Decode(&doc)
+		var node yaml.Node
+		err := dec.Decode(&node)
 		if err == io.EOF {
-			break
+			return docs, len(docs) > 0
 		}
 		if err != nil {
 			return nil, false
 		}
-		if doc == nil {
-			continue
+		keepInexactNumbers(&node)
+		var doc any
+		if err := node.Decode(&doc); err != nil {
+			return nil, false
 		}
 		switch doc.(type) {
+		case nil:
 		case map[string]any, []any:
-			hasStructured = true
+			docs = append(docs, doc)
 		default:
 			return nil, false
 		}
-		docs = append(docs, doc)
 	}
-	if !hasStructured || len(docs) == 0 {
-		return nil, false
+}
+
+// keepInexactNumbers turns numbers that float64 would round (integers beyond 64 bits, long
+// decimals) into strings, so that two different ones never look equal.
+func keepInexactNumbers(n *yaml.Node) {
+	if n.Kind == yaml.ScalarNode && n.ShortTag() == "!!float" && !plan.SurvivesFloat64(n.Value) {
+		n.Tag = "!!str"
 	}
-	return docs, true
+	for _, c := range n.Content {
+		keepInexactNumbers(c)
+	}
 }
 
 func marshalYAMLDocs(docs []any) (string, error) {
@@ -1128,19 +1182,83 @@ func marshalYAMLDocs(docs []any) (string, error) {
 	return buf.String(), nil
 }
 
+// isPlaceholder reports whether s holds no secret text of its own: it is a reference such as
+// var.password, $PASSWORD or <password>, or a sequence of scrub markers and templates. Text next to
+// a marker or template may be a secret, so anything but separators disqualifies it.
 func isPlaceholder(s string) bool {
-	return strings.HasPrefix(s, "[REDACTED:") ||
-		strings.HasPrefix(s, "[SENSITIVE") ||
-		strings.HasPrefix(s, "${") ||
-		strings.HasPrefix(s, "$(") ||
-		strings.HasPrefix(s, "{{") ||
-		strings.HasPrefix(s, "var.") ||
-		strings.HasPrefix(s, "local.") ||
-		strings.HasPrefix(s, "env.") ||
-		strings.HasPrefix(s, "data.") ||
-		strings.HasPrefix(s, "module.") ||
-		strings.HasPrefix(s, "<") ||
-		envVarPlaceholderRe.MatchString(s)
+	if envVarPlaceholderRe.MatchString(s) || refPlaceholderRe.MatchString(s) || anglePlaceholderRe.MatchString(s) {
+		return true
+	}
+	if referenceEnd(s, 0) < 0 {
+		return false
+	}
+	for i := 0; i < len(s); {
+		if end := referenceEnd(s, i); end > 0 {
+			i = end
+			continue
+		}
+		if !strings.ContainsRune(" \t\r\n:/.,_@|=-", rune(s[i])) {
+			return false
+		}
+		i++
+	}
+	return true
+}
+
+// maxReferenceLen bounds the search for the end of a template, so that input full of unclosed
+// ones is not scanned quadratically.
+const maxReferenceLen = 1024
+
+// referenceEnd returns the end of the scrub marker or template reference (${...}, $(...), {{...}})
+// that starts at pos, or -1 if there is none.
+func referenceEnd(s string, pos int) int {
+	if pos >= len(s) || (s[pos] != '[' && s[pos] != '$' && s[pos] != '{') {
+		return -1
+	}
+	rest := s[pos:min(len(s), pos+maxReferenceLen)]
+	switch {
+	case rest[0] == '[':
+		if loc := markerRe.FindStringIndex(rest[:min(len(rest), 128)]); loc != nil && loc[0] == 0 {
+			return pos + loc[1]
+		}
+	case strings.HasPrefix(rest, "{{"):
+		if i := strings.Index(rest, "}}"); i >= 0 {
+			if strings.HasPrefix(rest, "{{{") && strings.HasPrefix(rest[i:], "}}}") {
+				i++
+			}
+			return pos + i + 2
+		}
+	case strings.HasPrefix(rest, "${"), strings.HasPrefix(rest, "$("):
+		opening, closing := rest[1], byte('}')
+		if opening == '(' {
+			closing = ')'
+		}
+		depth := 0
+		for i := 1; i < len(rest); i++ {
+			switch rest[i] {
+			case opening:
+				depth++
+			case closing:
+				if depth--; depth == 0 {
+					return pos + i + 1
+				}
+			}
+		}
+	}
+	return -1
+}
+
+// HasMarker reports whether s is, or contains, a value the scrubber replaced. A marker describes the
+// change between one position in before and the same position in after, so equal markers taken from
+// different positions say nothing about whether the values behind them are equal.
+func HasMarker(s string) bool {
+	return HasRedaction(s) || paranoidLeafRe.MatchString(s)
+}
+
+// HasRedaction is HasMarker for secrets only, leaving out the paranoid placeholders that replace
+// every value.
+func HasRedaction(s string) bool {
+	return strings.Contains(s, "[REDACTED:") || strings.Contains(s, "[SENSITIVE")
 }
 
 func shannonEntropy(s string) float64 {

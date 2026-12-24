@@ -318,9 +318,9 @@ func TestDiffChangeSlicesCreateUpdateDelete(t *testing.T) {
 		if dPolicy.Action != "update" || dPolicy.Format != "json" || !strings.Contains(dPolicy.UnifiedDiff, `"s3:ListBucket"`) {
 			t.Fatalf("unexpected ingress[0].policy update diff: %+v", dPolicy)
 		}
-		dPort1 := findDiffByPath(t, diffs, "ingress[1].port")
-		if dPort1.Action != "add" || dPort1.After != "443" {
-			t.Fatalf("unexpected ingress[1].port diff: %+v", dPort1)
+		dRule := findDiffByPath(t, diffs, "ingress[1]")
+		if dRule.Action != "add" || dRule.Format != "json" || !strings.Contains(dRule.UnifiedDiff, `+  "port": 443`) {
+			t.Fatalf("unexpected ingress[1] diff: %+v", dRule)
 		}
 	})
 
@@ -404,7 +404,7 @@ func TestDiffChangeComputedAfterUnknown(t *testing.T) {
 	wantPaths := []string{
 		"computed_only_block.arn",
 		"endpoints[0].ip",
-		"endpoints[1].ip",
+		"endpoints[1]",
 		"etag",
 		"generated_ids[0]",
 		"id",
@@ -431,9 +431,9 @@ func TestDiffChangeComputedAfterUnknown(t *testing.T) {
 	if dArn.Action != "add" || dArn.After != "(known after apply)" {
 		t.Fatalf("unexpected computed_only_block.arn diff: %+v", dArn)
 	}
-	dEP1 := findDiffByPath(t, diffs, "endpoints[1].ip")
-	if dEP1.Action != "add" || dEP1.After != "(known after apply)" {
-		t.Fatalf("unexpected endpoints[1].ip diff: %+v", dEP1)
+	dEP1 := findDiffByPath(t, diffs, "endpoints[1]")
+	if dEP1.Action != "add" || !strings.Contains(dEP1.UnifiedDiff, `+  "ip": "(known after apply)"`) {
+		t.Fatalf("unexpected endpoints[1] diff: %+v", dEP1)
 	}
 	dGen := findDiffByPath(t, diffs, "generated_ids[0]")
 	if dGen.Action != "add" || dGen.After != "(known after apply)" {
@@ -572,5 +572,115 @@ func TestDiffChangeSensitiveAndRedactedSentinels(t *testing.T) {
 	if !strings.Contains(dJSON.UnifiedDiff, `[REDACTED:aws-access-key]`) ||
 		!strings.Contains(dJSON.UnifiedDiff, `-"region": "us-east-1"`) && !strings.Contains(dJSON.UnifiedDiff, `-  "region": "us-east-1"`) {
 		t.Fatalf("unexpected config_json unified diff:\n%s", dJSON.UnifiedDiff)
+	}
+}
+
+// diffPlan runs a change through the same steps as the CLI: decode, scrub, diff.
+func diffPlan(t *testing.T, opts scrub.Options, change string) []AttrDiff {
+	t.Helper()
+	p, _, err := plan.LoadReader(strings.NewReader(
+		`{"format_version":"1.2","resource_changes":[{"address":"a.b","type":"a","name":"b","change":` + change + `}]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return DiffChange(scrub.Plan(p, opts).Plan.ResourceChanges[0].Change)
+}
+
+func TestDiffChangeSensitiveBecomingUnknown(t *testing.T) {
+	diffs := diffPlan(t, scrub.Options{}, `{
+		"actions": ["update"],
+		"before": {
+			"password": "old", "flagged_after": "old", "api_token": "unmarked-token", "plain": "x",
+			"note": "user=app password=hunter2", "block": {"secret": "old", "size": 1}
+		},
+		"after": {"plain": null},
+		"after_unknown": {
+			"password": true, "flagged_after": true, "api_token": true, "plain": true, "note": true, "block": true, "created": true
+		},
+		"before_sensitive": {"password": true, "block": {"secret": true}},
+		"after_sensitive": {"flagged_after": true, "created": true}
+	}`)
+	want := map[string]bool{
+		"password": true, "flagged_after": true, "api_token": true, "note": true, "block": true, "created": true, "plain": false,
+	}
+	if len(diffs) != len(want) {
+		t.Fatalf("got paths %v", diffPaths(diffs))
+	}
+	for path, sensitive := range want {
+		d := findDiffByPath(t, diffs, path)
+		if d.Sensitive != sensitive || d.After != "(known after apply)" {
+			t.Errorf("%s: got %+v, want Sensitive=%v", path, d, sensitive)
+		}
+	}
+}
+
+func TestDiffChangeMaskedBlockWithUnknownPart(t *testing.T) {
+	diffs := diffPlan(t, scrub.Options{}, `{
+		"actions": ["update"],
+		"before": {"conf": {"size": 1}},
+		"after": {"conf": {"size": 1}},
+		"after_unknown": {"conf": {"id": true}},
+		"before_sensitive": {"conf": true},
+		"after_sensitive": {"conf": true}
+	}`)
+	if len(diffs) != 1 || diffs[0].Path != "conf" || !diffs[0].Sensitive || diffs[0].After != "(known after apply)" {
+		t.Fatalf("got %+v", diffs)
+	}
+}
+
+func TestDiffChangeNumberPrecision(t *testing.T) {
+	diffs := diffPlan(t, scrub.Options{}, `{
+		"actions": ["update"],
+		"before": {
+			"id": 9007199254740992, "same": 1, "ratio": 1.5, "big": 1e3,
+			"json": "{\"id\":9007199254740992,\"n\":1.0}",
+			"json_same": "{\"n\":1.0,\"m\":1e0}",
+			"yaml": "wei: 36893488147419103232\nport: 80\n",
+			"huge_same": "{\"n\":1e999999999}"
+		},
+		"after": {
+			"id": 9007199254740993, "same": 1.0, "ratio": 2.50, "big": 2e3,
+			"json": "{\"id\":9007199254740993,\"n\":1}",
+			"json_same": "{\"n\":1,\"m\":1}",
+			"yaml": "wei: 36893488147419103233\nport: 80\n",
+			"huge_same": "{\"n\":10e999999998}"
+		}
+	}`)
+	for path, want := range map[string][2]string{
+		"id": {"9007199254740992", "9007199254740993"}, "ratio": {"1.5", "2.5"}, "big": {"1000", "2000"},
+	} {
+		if d := findDiffByPath(t, diffs, path); d.Before != want[0] || d.After != want[1] {
+			t.Errorf("%s: %s -> %s, want %v", path, d.Before, d.After, want)
+		}
+	}
+	for path, want := range map[string]string{"json": `"id": 9007199254740993`, "yaml": "36893488147419103233"} {
+		if d := findDiffByPath(t, diffs, path); d.FormattingOnly || !strings.Contains(d.UnifiedDiff, want) || d.AddedLines != 1 {
+			t.Errorf("%s: change not shown: %+v", path, d)
+		}
+	}
+	for _, path := range []string{"json_same", "huge_same"} {
+		if d := findDiffByPath(t, diffs, path); !d.FormattingOnly {
+			t.Errorf("%s: equal numbers reported as a change: %+v", path, d)
+		}
+	}
+	if len(diffs) != 7 {
+		t.Errorf("got paths %v", diffPaths(diffs))
+	}
+}
+
+func TestDiffChangeDoesNotEscapeHTML(t *testing.T) {
+	diffs := diffPlan(t, scrub.Options{}, `{
+		"actions": ["update"],
+		"before": {"query": "{\"expr\":\"a > 1\"}", "mixed": "x", "rules": []},
+		"after": {"query": "{\"expr\":\"a > 1 && b < 2\"}", "mixed": ["a && b"], "rules": [{"expr": "a > 1"}]}
+	}`)
+	if d := findDiffByPath(t, diffs, "query"); !strings.Contains(d.UnifiedDiff, `+  "expr": "a > 1 && b < 2"`) {
+		t.Errorf("query: %s", d.UnifiedDiff)
+	}
+	if d := findDiffByPath(t, diffs, "mixed"); d.After != `["a && b"]` {
+		t.Errorf("mixed: %s", d.After)
+	}
+	if d := findDiffByPath(t, diffs, "rules[0]"); !strings.Contains(d.UnifiedDiff, `"a > 1"`) {
+		t.Errorf("rules[0]: %s", d.UnifiedDiff)
 	}
 }
