@@ -955,6 +955,11 @@ func TestScrubSecretsThatLookLikePlaceholders(t *testing.T) {
 		{"{{.Prefix}}hunter2", "hunter2"},
 		{"var.hunter2!x", "hunter2"},
 		{"data.hunter2+x/y==", "hunter2"},
+		{"vault:hunter2", "hunter2"},
+		{"vault:v1:hunter2", "hunter2"},
+		{"vault:secret/app hunter2", "hunter2"},
+		{"arn:aws:hunter2", "hunter2"},
+		{"sm://hunter2!", "hunter2"},
 	}
 	for _, c := range cases {
 		for name, text := range map[string]string{
@@ -962,8 +967,11 @@ func TestScrubSecretsThatLookLikePlaceholders(t *testing.T) {
 			"unquoted":          "app db_password=%s end",
 			"escaped":           `echo "{\"db_password\":\"%s\"}"`,
 			"connection string": "dsn postgres://app:%s@db.internal/app",
+			"header":            `curl -H "Authorization: Bearer %s" https://api.internal`,
 		} {
-			if name == "connection string" && strings.ContainsAny(c.value, "/") {
+			if name == "connection string" && strings.ContainsAny(c.value, "/ ") ||
+				name == "header" && strings.ContainsAny(c.value, "< ") ||
+				name == "unquoted" && strings.Contains(c.value, " ") {
 				continue
 			}
 			in := strings.Replace(text, "%s", c.value, 1)
@@ -984,6 +992,9 @@ func TestScrubKeepsPlaceholdersAndReferences(t *testing.T) {
 		"$(cat /run/secrets/db)", "$DB_PASSWORD",
 		"{{ .Values.password }}", "{{{ password }}}", `{{ with secret "kv/db" }}{{ .Data.pass }}{{ end }}`,
 		"var.db_password", "local.creds[0].password", "module.db.password", "data.vault_generic_secret.db.data",
+		"arn:aws:secretsmanager:eu-west-1:123456789012:secret:app/db-AbCdEf", "arn:aws:iam::123456789012:role/app",
+		"vault:secret/data/app#password", "vault:v1:" + strings.Repeat("aB3+", 10) + "==",
+		"sm://db-password", "sm://acme-prod/db-password",
 	}
 	for _, v := range values {
 		if got, _, _ := scrubNote(t, "db_password", v, v); got != v {
@@ -998,6 +1009,9 @@ func TestScrubKeepsPlaceholdersAndReferences(t *testing.T) {
 	}
 	for _, in := range []string{
 		"curl -H \"Authorization: Bearer $(cat /run/token)\"",
+		"Authorization: Bearer ${TOKEN}\nAccept: */*",
+		"send it (Authorization: Bearer ${TOKEN}) or `Authorization: Bearer {{ .Token }}`",
+		"Authorization: Bearer ${{ secrets.TOKEN }}, or Authorization: Bearer {token}",
 		"TOKEN=$(curl -s \\\n  https://auth.internal/v1)",
 		"<b>Password:</b> ask the platform team",
 		"password = <<EOT\nsee wiki\nEOT",

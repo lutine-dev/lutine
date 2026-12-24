@@ -68,15 +68,22 @@ var (
 	// refPlaceholderRe allows an unclosed index because an unquoted value ends at a quote or "]".
 	refPlaceholderRe   = regexp.MustCompile(`^(?:var|local|env|data|module)\.[A-Za-z0-9_.\[\]*"'-]+$`)
 	anglePlaceholderRe = regexp.MustCompile(`^<[A-Za-z0-9_.-]+>$`)
-	markerRe           = regexp.MustCompile(`\[(?:SENSITIVE|REDACTED:[a-z0-9-]+)(?::changed)?\]`)
-	paranoidLeafRe     = regexp.MustCompile(`^\[(?:string:\d+|number|bool|value)(?::changed)?\]$`)
+	// secretRefRe matches the address of a secret that is stored elsewhere (an AWS ARN, a Vault path or
+	// a Google Secret Manager name), and Vault transit ciphertext, which is at least 28 bytes long.
+	secretRefRe = regexp.MustCompile(`(?i)^(?:` +
+		`arn:aws:[a-z0-9-]+:[a-z0-9*-]*:(?:\d{12}|aws|\*)?:[a-z0-9_+=,.@:/*!-]+|` +
+		`vault:(?://)?[\w.-]+(?:/[\w.-]+)+/?(?:[?#:][\w.=&-]+)*|` +
+		`vault:v\d+:[a-z0-9+/]{38,}={0,2}|` +
+		`sm://[\w.:-]+(?:/[\w.-]+)*(?:#[\w.-]+)?)$`)
+	markerRe       = regexp.MustCompile(`\[(?:SENSITIVE|REDACTED:[a-z0-9-]+)(?::changed)?\]`)
+	paranoidLeafRe = regexp.MustCompile(`^\[(?:string:\d+|number|bool|value)(?::changed)?\]$`)
 	// redactedConnStringRe matches a connection string that is safe apart from its redacted password.
 	redactedConnStringRe = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9+.-]{1,20}://[^:@/\s]*:\[REDACTED:connection-string-credential\]@[A-Za-z0-9.:_-]+(?:/[A-Za-z0-9_.-]*)?$`)
 	// markupRe matches what follows "password:" or "password =" without being its value: a closing
 	// tag or a heredoc opener.
 	markupRe          = regexp.MustCompile(`^(?:</[A-Za-z][A-Za-z0-9]*>|<<[-~]?["']?[A-Za-z_][A-Za-z0-9_]*["']?[ \t]*\r?\n)`)
 	connStringCredRe  = regexp.MustCompile(`([A-Za-z][A-Za-z0-9+.-]{1,20}://)([^:@/\s"'<>\\]*):([^@/\s"'\\]+)@`)
-	httpAuthHeaderRe  = regexp.MustCompile(`(?i)\b(?:authorization|proxy-authorization)(?:\\["']|["'])?\s*[:=]\s*(?:\\["']|["'])?(?:bearer|basic|token)\s+([^\s"',;}{\\<>]{4,})`)
+	httpAuthHeaderRe  = regexp.MustCompile(`(?i)\b(?:authorization|proxy-authorization)(?:\\["']|["'])?\s*[:=]\s*(?:\\["']|["'])?(?:bearer|basic|token)\s+`)
 	inlineSecretKeyRe = regexp.MustCompile(`(?i)(?:^|[^A-Za-z0-9_:])(?:\\["']|["'])?([A-Za-z0-9_.-]*?(?:password|passwd|passphrase|pwd|pass|secret|token|key|credentials?|creds)(?:[_-]?(?:value|val|string|str|data|text|plain|plaintext|raw|body|content|payload|hash|digest|b64|base64|hex|bytes|binary|pem|pkcs8|openssh))?)(?:\\["']|["'])?\s*[:=]\s*`)
 )
 
@@ -791,29 +798,43 @@ func findConnectionStringCredentials(input string) []rawReplacement {
 }
 
 func findHTTPAuthHeaders(input string) []rawReplacement {
-	indices := httpAuthHeaderRe.FindAllStringSubmatchIndex(input, -1)
 	var repls []rawReplacement
 	minStart := 0
-	for _, loc := range indices {
-		vStart, vEnd := loc[2], loc[3]
-		if vStart < minStart || vEnd <= vStart {
+	for _, loc := range httpAuthHeaderRe.FindAllStringIndex(input, -1) {
+		vStart := loc[1]
+		if vStart < minStart {
 			continue
 		}
-		// The pattern stops at whitespace, which $(cat /run/token) may contain.
-		if end := referenceEnd(input, vStart); end > vEnd {
-			vEnd = end
-			for vEnd < len(input) && !strings.ContainsRune(" \t\r\n\"',;}{\\<>", rune(input[vEnd])) {
-				vEnd++
-			}
+		vEnd := headerValueEnd(input, vStart)
+		if vEnd-vStart < 4 || isPlaceholder(input[vStart:vEnd]) {
+			continue
 		}
-		candidate := input[vStart:vEnd]
-		if isPlaceholder(candidate) {
+		// Closing punctuation after a template belongs to the text around it, as in (... Bearer ${TOKEN}).
+		if end := referenceEnd(input, vStart); end > 0 && strings.Trim(input[end:vEnd], ")]`") == "" {
 			continue
 		}
 		repls = append(repls, rawReplacement{start: vStart, end: vEnd})
 		minStart = vEnd
 	}
 	return repls
+}
+
+// headerValueEnd returns the end of the credentials that start at pos. Templates belong to them, even
+// with spaces inside, as in $(cat /run/token), and so does the opening of an unclosed one.
+func headerValueEnd(input string, pos int) int {
+	for pos < len(input) {
+		switch end := referenceEnd(input, pos); {
+		case end > 0:
+			pos = end
+		case strings.HasPrefix(input[pos:], "${"), strings.HasPrefix(input[pos:], "{{"):
+			pos += 2
+		case strings.IndexByte(" \t\r\n\f\"',;}{\\<>", input[pos]) >= 0:
+			return pos
+		default:
+			pos++
+		}
+	}
+	return pos
 }
 
 func findInlineSecretAssignments(input string) []rawReplacement {
@@ -1063,17 +1084,11 @@ func isSecretKey(key string) bool {
 
 func isSecretKeyValueCandidate(key, val string) bool {
 	trimmed := strings.TrimSpace(val)
-	if trimmed == "" || isPlaceholder(trimmed) || redactedConnStringRe.MatchString(trimmed) {
+	if trimmed == "" || isPlaceholder(trimmed) || secretRefRe.MatchString(trimmed) || redactedConnStringRe.MatchString(trimmed) {
 		return false
 	}
 	switch strings.ToLower(trimmed) {
 	case "true", "false", "null", "nil", "none":
-		return false
-	}
-	lower := strings.ToLower(trimmed)
-	if strings.HasPrefix(lower, "arn:aws:") ||
-		strings.HasPrefix(lower, "vault:") ||
-		strings.HasPrefix(lower, "sm://") {
 		return false
 	}
 	if strings.EqualFold(strings.TrimSpace(key), "pwd") && strings.HasPrefix(trimmed, "/") {
