@@ -72,7 +72,7 @@ const (
 	bracketPair = `[A-Za-z_][\w.-]*(?:\s+[:=]|[:=]>?(?:$|[\s"'{\[]))`
 
 	// secretName and secretSep are the name and the separator in inlineSecretKeyRe.
-	secretName = `[A-Za-z0-9_.-]*?(?:password|passwd|passphrase|pwd|pass|secret|token|key|credentials?|creds)(?:[_-]?(?:value|val|string|str|data|text|plain|plaintext|raw|body|content|payload|hash|digest|b64|base64|hex|bytes|binary|pem|pkcs8|openssh))?`
+	secretName = `[A-Za-z0-9_.-]*?(?:password|passwd|passphrase|pwd|pass|secret|token|secret[_-]?key[_-]?base|key|credentials?|creds)(?:[_-]?(?:value|val|string|str|data|text|plain|plaintext|raw|body|content|payload|hash|digest|b64|base64|hex|bytes|binary|pem|pkcs8|openssh))?`
 	secretSep  = `\s*[?+!]?[:=]\s*`
 )
 
@@ -1519,6 +1519,7 @@ var (
 	directSecretTailTokens = map[string]struct{}{
 		"password": {}, "passwd": {}, "passphrase": {}, "pwd": {},
 		"dbpass": {}, "userpass": {}, "adminpass": {}, "pgpass": {},
+		"dbpassword": {}, "userpassword": {}, "adminpassword": {}, "rootpassword": {}, "pgpassword": {},
 		"secret": {}, "token": {},
 		"apikey": {}, "privatekey": {}, "secretkey": {}, "accesskey": {}, "authkey": {},
 		"apitoken": {}, "authtoken": {}, "accesstoken": {}, "clientsecret": {},
@@ -1530,7 +1531,7 @@ var (
 		"api": {}, "private": {}, "secret": {}, "access": {}, "signing": {},
 		"encryption": {}, "decryption": {}, "master": {}, "auth": {}, "client": {},
 		"hmac": {}, "aes": {}, "license": {}, "webhook": {}, "session": {},
-		"account": {}, "pass": {},
+		"account": {}, "pass": {}, "jwt": {}, "fernet": {},
 	}
 	secretPassCompoundPrefixes = map[string]struct{}{
 		"db": {}, "database": {}, "user": {}, "admin": {}, "root": {},
@@ -1538,6 +1539,7 @@ var (
 		"ldap": {}, "bind": {}, "mysql": {}, "postgres": {}, "pg": {},
 		"sql": {}, "mongo": {}, "ftp": {}, "ssh": {}, "http": {},
 		"basic": {}, "app": {}, "service": {}, "client": {}, "vault": {},
+		"default": {}, "mail": {}, "email": {},
 	}
 )
 
@@ -1570,6 +1572,10 @@ func isSecretKey(key string) bool {
 			return ok
 		}
 		if last == "auth" && prev == "basic" {
+			return true
+		}
+		// SECRET_KEY_BASE is the master secret of a Rails application.
+		if last == "base" && prev == "key" && n >= 3 && tokens[n-3] == "secret" {
 			return true
 		}
 	}

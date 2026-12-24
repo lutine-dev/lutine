@@ -898,6 +898,7 @@ func TestIsSecretKeyClassification(t *testing.T) {
 		"api_key", "apikey", "apiKey", "x-api-key", "private_key", "private_key_pem",
 		"secret_access_key", "signing_key", "encryption_key", "master_key",
 		"credentials", "basic_auth", "authorization", "db.password",
+		"PGPASSWORD", "dbpassword", "SECRET_KEY_BASE", "RABBITMQ_DEFAULT_PASS", "MAIL_PASS", "JWT_KEY", "FERNET_KEY",
 	}
 	for _, k := range shouldMatch {
 		if !isSecretKey(k) {
@@ -914,6 +915,7 @@ func TestIsSecretKeyClassification(t *testing.T) {
 		"token_ttl", "token_type", "token_policies", "http_tokens", "token_url",
 		"api_key_id", "api_key_header", "private_key_algorithm", "credentials_file",
 		"bypass", "compass", "passport", "enable_password", "use_token",
+		"api_key_base", "nopassword",
 	}
 	for _, k := range shouldNotMatch {
 		if isSecretKey(k) {
