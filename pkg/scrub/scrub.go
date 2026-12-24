@@ -63,6 +63,10 @@ type secretRule struct {
 	fullToken  bool // true for self-identifying secret token formats (AWS, GitHub, Vault, PEM, etc.)
 }
 
+// htmlTag matches any closing tag, but only the opening tags that are common in text: "<x>" may be
+// part of a password.
+const htmlTag = `(?:</[A-Za-z][\w:.-]*\s*>|<(?i:a|b|blockquote|br|code|dd|div|dl|dt|em|font|h[1-6]|hr|i|img|kbd|label|li|ol|p|pre|small|span|strong|table|tbody|td|th|thead|tr|tt|u|ul)(?:\s[^<>]*)?/?>)`
+
 var (
 	envVarPlaceholderRe = regexp.MustCompile(`^\$[A-Z][A-Z0-9_]{1,}$`)
 	// refPlaceholderRe allows an unclosed index because an unquoted value ends at a quote or "]".
@@ -79,9 +83,18 @@ var (
 	paranoidLeafRe = regexp.MustCompile(`^\[(?:string:\d+|number|bool|value)(?::changed)?\]$`)
 	// redactedConnStringRe matches a connection string that is safe apart from its redacted password.
 	redactedConnStringRe = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9+.-]{1,20}://[^:@/\s]*:\[REDACTED:connection-string-credential\]@[A-Za-z0-9.:_-]+(?:/[A-Za-z0-9_.-]*)?$`)
-	// markupRe matches what follows "password:" or "password =" without being its value: a closing
-	// tag or a heredoc opener.
-	markupRe          = regexp.MustCompile(`^(?:</[A-Za-z][A-Za-z0-9]*>|<<[-~]?["']?[A-Za-z_][A-Za-z0-9_]*["']?[ \t]*\r?\n)`)
+	// heredocRe matches the first line of a heredoc and captures its delimiter.
+	heredocRe = regexp.MustCompile(`^<<[-~]?["']?([A-Za-z_][\w-]*)["']?[ \t]*\r?\n`)
+	// labelEndRe matches the markup between a label and its value, as in "<b>Password:</b> hunter2" or
+	// "<td>Password:</td><td>hunter2</td>".
+	labelEndRe = regexp.MustCompile(`^</[A-Za-z][\w:.-]*\s*>(?:\s|&nbsp;|` + htmlTag + `)*`)
+	htmlTagRe  = regexp.MustCompile(`^` + htmlTag)
+	// nextPairRe matches the separator before another name=value pair, as in a URL query or a database
+	// connection string. Only the names listed here may contain a space. An empty value does not count,
+	// because a password can end in "=".
+	nextPairRe = regexp.MustCompile(`(?i)^(?:&amp;|[&;])(?:[a-z_][\w.\[\]-]*|initial catalog|data source|user id|` +
+		`integrated security|persist security info|(?:connect|connection|command) timeout|application (?:name|intent)|` +
+		`(?:max|min) pool size|multiple active result sets|trust server certificate|ssl mode)=[^=\s"',)}\]]`)
 	connStringCredRe  = regexp.MustCompile(`([A-Za-z][A-Za-z0-9+.-]{1,20}://)([^:@/\s"'<>\\]*):([^@/\s"'\\]+)@`)
 	httpAuthHeaderRe  = regexp.MustCompile(`(?i)\b(?:authorization|proxy-authorization)(?:\\["']|["'])?\s*[:=]\s*(?:\\["']|["'])?(?:bearer|basic|token)\s+`)
 	inlineSecretKeyRe = regexp.MustCompile(`(?i)(?:^|[^A-Za-z0-9_:])(?:\\["']|["'])?([A-Za-z0-9_.-]*?(?:password|passwd|passphrase|pwd|pass|secret|token|key|credentials?|creds)(?:[_-]?(?:value|val|string|str|data|text|plain|plaintext|raw|body|content|payload|hash|digest|b64|base64|hex|bytes|binary|pem|pkcs8|openssh))?)(?:\\["']|["'])?\s*[:=]\s*`)
@@ -285,6 +298,31 @@ func scrubPairDepth(resource, path string, before, after, beforeSens, afterSens 
 		return retB, retA
 	}
 
+	// YAML maps with a key that is not a string. They come from a decoded string, which has no
+	// sensitivity mask of its own.
+	if bm, am, ok := anyKeyMaps(before, after); ok && isNoSens(beforeSens) && isNoSens(afterSens) {
+		outB, outA := make(map[any]any, len(bm)), make(map[any]any, len(am))
+		for _, k := range sortedAnyKeys(bm, am) {
+			bv, hasB := bm[k]
+			av, hasA := am[k]
+			sb, sa := scrubPairDepth(resource, joinPath(path, fmt.Sprint(k)), bv, av, nil, nil, opts, rep, depth)
+			if hasB {
+				outB[k] = sb
+			}
+			if hasA {
+				outA[k] = sa
+			}
+		}
+		var retB, retA any
+		if before != nil {
+			retB = outB
+		}
+		if after != nil {
+			retA = outA
+		}
+		return retB, retA
+	}
+
 	// Slice recursion
 	bs, bIsSlice := before.([]any)
 	as, aIsSlice := after.([]any)
@@ -377,8 +415,11 @@ func scrubPairDepth(resource, path string, before, after, beforeSens, afterSens 
 		return sb, sa
 	}
 
-	// Non-paranoid string pair: preserve inline secret rotation signal without exporting raw values or hashes.
+	// Non-paranoid pair: preserve the secret rotation signal without exporting raw values or hashes.
 	if !opts.DisableSecondaryScanner {
+		if key := keyFromContext(resource, path); isSecretKey(key) && isSecretScalar(before) && isSecretScalar(after) {
+			return scrubSecretKeyPair(resource, path, key, before, after, rep)
+		}
 		if bStr, okB := before.(string); okB {
 			if aStr, okA := after.(string); okA {
 				return scrubStringPairDepth(resource, path, bStr, aStr, opts, rep, depth)
@@ -405,6 +446,12 @@ func scrubLeafDepth(resource, path string, val any, opts Options, rep *Report, d
 			out[k] = scrubLeafDepth(resource, joinPath(path, k), v[k], opts, rep, depth)
 		}
 		return out
+	case map[any]any:
+		out := make(map[any]any, len(v))
+		for _, k := range sortedAnyKeys(v, nil) {
+			out[k] = scrubLeafDepth(resource, joinPath(path, fmt.Sprint(k)), v[k], opts, rep, depth)
+		}
+		return out
 	case []any:
 		out := make([]any, len(v))
 		for i, cv := range v {
@@ -426,25 +473,33 @@ func scrubLeafDepth(resource, path string, val any, opts Options, rep *Report, d
 		}
 	}
 
-	s, ok := val.(string)
-	if !ok || opts.DisableSecondaryScanner || s == "" {
+	if opts.DisableSecondaryScanner {
 		return val
 	}
-	return scrubSingleStringDepth(resource, path, s, opts, rep, depth)
+	if key := keyFromContext(resource, path); isSecretKey(key) && isSecretScalar(val) {
+		out, _, _ := redactSecretKeyValue(resource, path, key, val, rep)
+		return out
+	}
+	if s, ok := val.(string); ok {
+		return scrubSingleStringDepth(resource, path, s, opts, rep, depth)
+	}
+	return val
+}
+
+// isSecretScalar reports whether val can hold a secret when its key says so: a string, a number or a
+// YAML timestamp, but not a boolean.
+func isSecretScalar(val any) bool {
+	switch val.(type) {
+	case nil, bool, map[string]any, map[any]any, []any:
+		return false
+	}
+	return true
 }
 
 func scrubSingleStringDepth(resource, path, s string, opts Options, rep *Report, depth int) string {
 	if s == "" {
 		return ""
 	}
-	key := keyFromContext(resource, path)
-	if key != "" && isSecretKey(key) {
-		if redacted, ok := redactSecretKeyValue(resource, path, key, s, rep); ok {
-			return redacted
-		}
-		return s
-	}
-
 	if depth < maxBlobDepth {
 		if obj, ok := tryParseJSONBlob(s); ok {
 			beforeCount := rep.SecondaryRedactions
@@ -494,11 +549,6 @@ type rawReplacement struct {
 }
 
 func scrubStringPairDepth(resource, path, before, after string, opts Options, rep *Report, depth int) (string, string) {
-	key := keyFromContext(resource, path)
-	if key != "" && isSecretKey(key) {
-		return scrubSecretKeyPair(resource, path, key, before, after, rep)
-	}
-
 	if depth < maxBlobDepth {
 		bJSON, okBJ := tryParseJSONBlob(before)
 		aJSON, okAJ := tryParseJSONBlob(after)
@@ -551,30 +601,27 @@ func scrubStringPairDepth(resource, path, before, after string, opts Options, re
 	return scrubTextStringPair(resource, path, before, after, rep)
 }
 
-func scrubSecretKeyPair(resource, path, key, before, after string, rep *Report) (string, string) {
-	bOut, bRedacted, bRule := redactSecretKeyValueWithRule(resource, path, key, before, rep)
-	aOut, aRedacted, aRule := redactSecretKeyValueWithRule(resource, path, key, after, rep)
+// scrubSecretKeyPair redacts both values of a secret key. They are compared before that, with their
+// type, so that a password that turns from a number into a string still shows as changed.
+func scrubSecretKeyPair(resource, path, key string, before, after any, rep *Report) (any, any) {
+	bOut, bRedacted, _ := redactSecretKeyValue(resource, path, key, before, rep)
+	aOut, aRedacted, aRule := redactSecretKeyValue(resource, path, key, after, rep)
 
-	if !aRedacted || before == after {
+	if !aRedacted || reflect.DeepEqual(before, after) {
 		return bOut, aOut
 	}
 	if bRedacted || aOut == bOut {
-		_ = bRule
 		aOut = fmt.Sprintf("[REDACTED:%s:changed]", aRule)
 	}
 	return bOut, aOut
 }
 
-func redactSecretKeyValue(resource, path, key, val string, rep *Report) (string, bool) {
-	out, ok, _ := redactSecretKeyValueWithRule(resource, path, key, val, rep)
-	return out, ok
-}
-
-func redactSecretKeyValueWithRule(resource, path, key, val string, rep *Report) (string, bool, string) {
-	if !isSecretKeyValueCandidate(key, val) {
+func redactSecretKeyValue(resource, path, key string, val any, rep *Report) (out any, redacted bool, ruleID string) {
+	text := fmt.Sprint(val)
+	if !isSecretKeyValueCandidate(key, text) {
 		return val, false, ""
 	}
-	ruleID := matchFullTokenRuleID(val)
+	ruleID = matchFullTokenRuleID(text)
 	if ruleID == "" {
 		ruleID = "secret-key"
 	}
@@ -809,8 +856,9 @@ func findHTTPAuthHeaders(input string) []rawReplacement {
 		if vEnd-vStart < 4 || isPlaceholder(input[vStart:vEnd]) {
 			continue
 		}
-		// Closing punctuation after a template belongs to the text around it, as in (... Bearer ${TOKEN}).
-		if end := referenceEnd(input, vStart); end > 0 && strings.Trim(input[end:vEnd], ")]`") == "" {
+		// Closing punctuation after a placeholder belongs to the text around it, as in (... Bearer ${TOKEN}).
+		if end := headerPlaceholderEnd(input, vStart); end > 0 &&
+			(strings.Trim(input[end:vEnd], ")]`.:*") == "" || htmlTagRe.MatchString(input[end:vEnd])) {
 			continue
 		}
 		repls = append(repls, rawReplacement{start: vStart, end: vEnd})
@@ -819,16 +867,27 @@ func findHTTPAuthHeaders(input string) []rawReplacement {
 	return repls
 }
 
-// headerValueEnd returns the end of the credentials that start at pos. Templates belong to them, even
+// headerPlaceholderEnd returns the end of the template or <token> that starts at pos, or -1 if there is
+// none. An HTML tag is not a placeholder: the credentials may follow it.
+func headerPlaceholderEnd(input string, pos int) int {
+	i := strings.IndexByte(input[pos:min(len(input), pos+maxReferenceLen)], '>')
+	if i < 0 || !anglePlaceholderRe.MatchString(input[pos:pos+i+1]) || htmlTagRe.MatchString(input[pos:pos+i+1]) {
+		return referenceEnd(input, pos)
+	}
+	return pos + i + 1
+}
+
+// headerValueEnd returns the end of the credentials that begin at start. Templates belong to them, even
 // with spaces inside, as in $(cat /run/token), and so does the opening of an unclosed one.
-func headerValueEnd(input string, pos int) int {
+func headerValueEnd(input string, start int) int {
+	pos := start
 	for pos < len(input) {
 		switch end := referenceEnd(input, pos); {
 		case end > 0:
 			pos = end
 		case strings.HasPrefix(input[pos:], "${"), strings.HasPrefix(input[pos:], "{{"):
 			pos += 2
-		case strings.IndexByte(" \t\r\n\f\"',;}{\\<>", input[pos]) >= 0:
+		case strings.IndexByte(" \t\r\n\f\"',;}{\\", input[pos]) >= 0, (input[pos] == '<' || input[pos] == '>') && separatesMarkup(input, start, pos):
 			return pos
 		default:
 			pos++
@@ -937,7 +996,16 @@ func parseAssignedValueSpan(input string, pos int) (int, int, bool) {
 		!strings.HasPrefix(rest, "{{") && !strings.HasPrefix(rest, "[REDACTED:") && !strings.HasPrefix(rest, "[SENSITIVE") {
 		return 0, 0, false
 	}
-	if markupRe.MatchString(rest) {
+	if start, end, ok := heredocBody(input, pos); ok {
+		return start, end, end > start
+	}
+	if loc := labelEndRe.FindStringIndex(rest); loc != nil {
+		return parseAssignedValueSpan(input, pos+loc[1])
+	}
+
+	// An empty value followed by a comment, as in an .env or INI file.
+	if (rest[0] == '#' || rest[0] == ';') &&
+		(endsValue(input, pos+1) || strings.HasSuffix(strings.TrimRight(input[:pos], " \t"), "\n")) {
 		return 0, 0, false
 	}
 
@@ -949,19 +1017,65 @@ func parseAssignedValueSpan(input string, pos int) (int, int, bool) {
 			i = end
 			continue
 		}
-		c := input[i]
-		if input[valStart] == '<' && (c == '<' || c == '>') {
-			i++
-			continue
-		}
-		if c == ' ' || c == '\t' || c == '\r' || c == '\n' ||
-			c == ',' || c == ';' || c == '}' || c == ']' || c == ')' ||
-			c == '&' || c == '#' || c == '"' || c == '\'' || c == '<' || c == '>' {
+		if endsValue(input, i) || separatesValue(input, valStart, i) {
 			break
 		}
 		i++
 	}
 	return valStart, i, i > valStart
+}
+
+// heredocBody returns the span of the lines between the heredoc opener at pos and its delimiter. The
+// delimiter may be indented, as in HCL. Without one, the body goes on to the end of the input.
+func heredocBody(input string, pos int) (start, end int, ok bool) {
+	loc := heredocRe.FindStringSubmatchIndex(input[pos:])
+	if loc == nil {
+		return 0, 0, false
+	}
+	delimiter := input[pos+loc[2] : pos+loc[3]]
+	start = pos + loc[1]
+	for line := start; line < len(input); {
+		next := len(input)
+		if i := strings.IndexByte(input[line:], '\n'); i >= 0 {
+			next = line + i + 1
+		}
+		if strings.TrimSpace(input[line:next]) == delimiter {
+			return start, start + len(strings.TrimRight(input[start:line], "\r\n")), true
+		}
+		line = next
+	}
+	return start, len(input), true
+}
+
+// endsValue reports whether an unquoted value ends before pos, whatever follows.
+func endsValue(input string, pos int) bool {
+	return pos >= len(input) || strings.IndexByte(" \t\r\n,}])\"'", input[pos]) >= 0
+}
+
+// separatesValue reports whether the character at pos belongs to the text around the unquoted value
+// that begins at start. A password may contain "&", ";", "<", ">" and "#", so they only count as a
+// separator when what follows shows it.
+func separatesValue(input string, start, pos int) bool {
+	switch input[pos] {
+	case '&', ';':
+		return endsValue(input, pos+1) || nextPairRe.MatchString(input[pos:min(len(input), pos+maxReferenceLen)])
+	case '<', '>':
+		return separatesMarkup(input, start, pos)
+	}
+	return false
+}
+
+// separatesMarkup is separatesValue for "<" and ">". A value that itself begins with "<" goes on past
+// both, because the tag may only wrap the secret: password=<b>hunter2</b>.
+func separatesMarkup(input string, start, pos int) bool {
+	if input[start] == '<' {
+		return false
+	}
+	next := input[pos:min(len(input), pos+maxReferenceLen)]
+	if input[pos] == '>' {
+		return endsValue(input, pos+1) || htmlTagRe.MatchString(next[1:])
+	}
+	return htmlTagRe.MatchString(next)
 }
 
 func keyFromContext(resource, path string) string {
@@ -1368,6 +1482,59 @@ func unionKeys(a, b map[string]any) []string {
 		keys = append(keys, k)
 	}
 	sort.Strings(keys)
+	return keys
+}
+
+// anyKeyMaps returns before and after as maps with keys of any type. It returns false unless at least
+// one of them is such a map and the other is a map or nil.
+func anyKeyMaps(before, after any) (bm, am map[any]any, ok bool) {
+	bm, bIsAny := before.(map[any]any)
+	am, aIsAny := after.(map[any]any)
+	if !bIsAny && !aIsAny {
+		return nil, nil, false
+	}
+	if !bIsAny && before != nil {
+		if bm, ok = withAnyKeys(before); !ok {
+			return nil, nil, false
+		}
+	}
+	if !aIsAny && after != nil {
+		if am, ok = withAnyKeys(after); !ok {
+			return nil, nil, false
+		}
+	}
+	return bm, am, true
+}
+
+func withAnyKeys(v any) (map[any]any, bool) {
+	m, ok := v.(map[string]any)
+	if !ok {
+		return nil, false
+	}
+	out := make(map[any]any, len(m))
+	for k, cv := range m {
+		out[k] = cv
+	}
+	return out, true
+}
+
+// sortedAnyKeys returns the keys of both maps in a fixed order. 1 and "1" are different keys.
+func sortedAnyKeys(a, b map[any]any) []any {
+	keys := make([]any, 0, len(a)+len(b))
+	for k := range a {
+		keys = append(keys, k)
+	}
+	for k := range b {
+		if _, dup := a[k]; !dup {
+			keys = append(keys, k)
+		}
+	}
+	sort.Slice(keys, func(i, j int) bool {
+		if ki, kj := fmt.Sprint(keys[i]), fmt.Sprint(keys[j]); ki != kj {
+			return ki < kj
+		}
+		return fmt.Sprintf("%T", keys[i]) < fmt.Sprintf("%T", keys[j])
+	})
 	return keys
 }
 

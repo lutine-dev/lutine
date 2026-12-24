@@ -970,7 +970,7 @@ func TestScrubSecretsThatLookLikePlaceholders(t *testing.T) {
 			"header":            `curl -H "Authorization: Bearer %s" https://api.internal`,
 		} {
 			if name == "connection string" && strings.ContainsAny(c.value, "/ ") ||
-				name == "header" && strings.ContainsAny(c.value, "< ") ||
+				name == "header" && strings.Contains(c.value, " ") ||
 				name == "unquoted" && strings.Contains(c.value, " ") {
 				continue
 			}
@@ -1013,8 +1013,11 @@ func TestScrubKeepsPlaceholdersAndReferences(t *testing.T) {
 		"send it (Authorization: Bearer ${TOKEN}) or `Authorization: Bearer {{ .Token }}`",
 		"Authorization: Bearer ${{ secrets.TOKEN }}, or Authorization: Bearer {token}",
 		"TOKEN=$(curl -s \\\n  https://auth.internal/v1)",
-		"<b>Password:</b> ask the platform team",
-		"password = <<EOT\nsee wiki\nEOT",
+		"<b>Password:</b> <token>, <td>Password:</td>\n<td>{{ .Password }}</td>",
+		"<b>Password:</b> {####}",
+		"<b>Password:</b>",
+		"password = <<EOT\n${var.db_password}\nEOT",
+		"password = <<EOT\nEOT",
 		"password = [\"a\", \"b\"]",
 	} {
 		if got, _, _ := scrubNote(t, "note", in, in); got != in {
@@ -1141,5 +1144,292 @@ func TestScrubKeepsLongNumbersInRedactedYAML(t *testing.T) {
 	}
 	if !strings.Contains(after, "port: 80\n") {
 		t.Errorf("ordinary number changed: %s", after)
+	}
+}
+
+func scrubValues(before, after map[string]any) (map[string]any, map[string]any) {
+	res := Plan(&plan.Plan{ResourceChanges: []plan.ResourceChange{{
+		Address: "example_app.cfg",
+		Change:  plan.Change{Actions: []string{"update"}, Before: before, After: after},
+	}}}, Options{})
+	ch := res.Plan.ResourceChanges[0].Change
+	return ch.Before.(map[string]any), ch.After.(map[string]any)
+}
+
+func TestScrubNumericSecrets(t *testing.T) {
+	const redacted, changed = "[REDACTED:secret-key]", "[REDACTED:secret-key:changed]"
+	one, two := json.Number("12345678"), json.Number("87654321")
+	for _, c := range []struct {
+		name                  string
+		before, after         any
+		wantBefore, wantAfter any
+	}{
+		{"changed", one, two, redacted, changed},
+		{"unchanged", one, one, redacted, redacted},
+		{"number to string", one, "hunter2", redacted, changed},
+		{"string to number", "hunter2", one, redacted, changed},
+		{"number to the same text", one, "12345678", redacted, changed},
+		{"number to placeholder", one, "${var.pin}", redacted, "${var.pin}"},
+		{"placeholder to number", "${var.pin}", one, "${var.pin}", redacted},
+		{"number to boolean", one, true, redacted, true},
+		{"null to number", nil, one, nil, redacted},
+		{"number to null", one, nil, redacted, nil},
+		{"boolean", true, false, true, false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			before, after := scrubValues(
+				map[string]any{"password": c.before, "db": map[string]any{"password": c.before}, "port": one, "max_token": one},
+				map[string]any{"password": c.after, "db": map[string]any{"password": c.after}, "port": two, "max_token": two})
+			want := func(v any, n json.Number) map[string]any {
+				return map[string]any{"password": v, "db": map[string]any{"password": v}, "port": n, "max_token": n}
+			}
+			if !reflect.DeepEqual(before, want(c.wantBefore, one)) || !reflect.DeepEqual(after, want(c.wantAfter, two)) {
+				t.Errorf("got\n%v\n%v", before, after)
+			}
+		})
+	}
+
+	for _, c := range []struct{ name, before, after, wantBefore, wantAfter string }{
+		{
+			"JSON string",
+			`{"password":12345678,"port":80}`, `{"password":87654321,"port":81}`,
+			`{"password":"` + redacted + `","port":80}`, `{"password":"` + changed + `","port":81}`,
+		},
+		{
+			"JSON string, number to string",
+			`{"password":12345678}`, `{"password":"12345678"}`,
+			`{"password":"` + redacted + `"}`, `{"password":"` + changed + `"}`,
+		},
+		{
+			"YAML integers",
+			"password: 12345678\nport: 80\n", "password: 87654321\nport: 81\n",
+			"password: '" + redacted + "'\nport: 80\n", "password: '" + changed + "'\nport: 81\n",
+		},
+		{
+			"YAML decimal and unsigned integer",
+			"password: 1234.5\ntoken: 18446744073709551615\n", "password: 1234.6\ntoken: 18446744073709551615\n",
+			"password: '" + redacted + "'\ntoken: '" + redacted + "'\n", "password: '" + changed + "'\ntoken: '" + redacted + "'\n",
+		},
+		{
+			"YAML date",
+			"password: 1999-12-31\nport: 80\n", "password: 2001-01-01\nport: 80\n",
+			"password: '" + redacted + "'\nport: 80\n", "password: '" + changed + "'\nport: 80\n",
+		},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			before, after, _ := scrubNote(t, "note", c.before, c.after)
+			if before != c.wantBefore || after != c.wantAfter {
+				t.Errorf("got\n%s\n%s\nwant\n%s\n%s", before, after, c.wantBefore, c.wantAfter)
+			}
+		})
+	}
+
+	res := Plan(&plan.Plan{OutputChanges: map[string]plan.Change{
+		"db_password": {Actions: []string{"update"}, Before: one, After: two},
+	}}, Options{})
+	if out := res.Plan.OutputChanges["db_password"]; out.Before != redacted || out.After != changed {
+		t.Errorf("output = (%v -> %v)", out.Before, out.After)
+	}
+}
+
+func TestScrubYAMLMapsWithNonStringKeys(t *testing.T) {
+	const redacted, changed = "'[REDACTED:secret-key]'", "'[REDACTED:secret-key:changed]'"
+	for _, c := range []struct{ name, before, after, wantBefore, wantAfter string }{
+		{
+			"integer key",
+			"db:\n  password: first0\nusers:\n  1:\n    password: hunter2\n",
+			"db:\n  password: first0\nusers:\n  1:\n    password: hunter3\n",
+			"db:\n  password: " + redacted + "\nusers:\n  1:\n    password: " + redacted + "\n",
+			"db:\n  password: " + redacted + "\nusers:\n  1:\n    password: " + changed + "\n",
+		},
+		{
+			"boolean key",
+			"db:\n  password: first0\nusers:\n  true:\n    password: hunter2\n",
+			"db:\n  password: first0\nusers:\n  true:\n    password: hunter2\n",
+			"db:\n  password: " + redacted + "\nusers:\n  true:\n    password: " + redacted + "\n",
+			"db:\n  password: " + redacted + "\nusers:\n  true:\n    password: " + redacted + "\n",
+		},
+		{
+			"1 and \"1\" stay two keys", // yaml.v3 rejects them as duplicates unless they are spelled differently
+			"users:\n  0x1:\n    password: a\n  \"1\":\n    password: b\n",
+			"users:\n  0x1:\n    password: a\n  \"1\":\n    password: c\n",
+			"users:\n  1:\n    password: " + redacted + "\n  \"1\":\n    password: " + redacted + "\n",
+			"users:\n  1:\n    password: " + redacted + "\n  \"1\":\n    password: " + changed + "\n",
+		},
+		{
+			"key added next to string keys",
+			"users:\n  a:\n    password: hunter2\n",
+			"users:\n  a:\n    password: hunter3\n  1:\n    password: new\n",
+			"users:\n  a:\n    password: " + redacted + "\n",
+			"users:\n  1:\n    password: " + redacted + "\n  a:\n    password: " + changed + "\n",
+		},
+		{
+			"map replaced by a string",
+			"token: x\nusers:\n  1:\n    password: hunter2\n",
+			"token: x\nusers: none\n",
+			"token: " + redacted + "\nusers:\n  1:\n    password: " + redacted + "\n",
+			"token: " + redacted + "\nusers: none\n",
+		},
+		{
+			"map added",
+			"token: x\nusers: null\n",
+			"token: x\nusers:\n  1:\n    password: hunter2\n",
+			"token: " + redacted + "\nusers: null\n",
+			"token: " + redacted + "\nusers:\n  1:\n    password: " + redacted + "\n",
+		},
+		{
+			"map in a list",
+			"- 1:\n    password: hunter2\n  2: [80]\n",
+			"- 1:\n    password: hunter3\n  2: [81]\n",
+			"- 1:\n    password: " + redacted + "\n  2:\n    - 80\n",
+			"- 1:\n    password: " + changed + "\n  2:\n    - 81\n",
+		},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			before, after, _ := scrubNote(t, "values", c.before, c.after)
+			if before != c.wantBefore || after != c.wantAfter {
+				t.Errorf("got\n%s\n%s\nwant\n%s\n%s", before, after, c.wantBefore, c.wantAfter)
+			}
+		})
+	}
+
+	_, _, rep := scrubNote(t, "values", "a:\n  2: {token: x}\n  1: {token: y}\n  b: {token: z}\n", "")
+	var paths []string
+	for _, f := range rep.Findings {
+		paths = append(paths, f.Path)
+	}
+	if want := []string{"values.a.1.token", "values.a.2.token", "values.a.b.token"}; !reflect.DeepEqual(paths, want) {
+		t.Errorf("finding paths = %q, want %q", paths, want)
+	}
+}
+
+func TestScrubEndOfUnquotedValue(t *testing.T) {
+	const r = "[REDACTED:inline-secret-assignment]"
+	for _, c := range []struct{ in, want string }{
+		// The rest of the password.
+		{"db_password=s3cr3t<tail99", "db_password=" + r},
+		{"db_password=s3cr3t>tail99", "db_password=" + r},
+		{"db_password=s3cr3t#tail99", "db_password=" + r},
+		{"db_password=s3cr3t&tail99", "db_password=" + r},
+		{"db_password=s3cr3t;tail99", "db_password=" + r},
+		{"db_password=s3cr3t<tail>99 end", "db_password=" + r + " end"},
+		{"db_password=s3cr3t&tail99== end", "db_password=" + r + " end"},
+		{"db_password=s3cr3t;tail99=", "db_password=" + r},
+		{"db_password=s3cr3t;tail99 and x=1", "db_password=" + r + " and x=1"},
+		{"db_password=a&b;c#d<e>f end", "db_password=" + r + " end"},
+		{"db_password=#tail99", "db_password=" + r},
+		{"db_password=&tail99", "db_password=" + r},
+		{"db_password=<s3cr3t</b>tail99", "db_password=" + r},
+		{"db_password=<p><b>s3cr3t</b></p> end", "db_password=" + r + " end"},
+		{"db_password=<br><br>s3cr3t end", "db_password=" + r + " end"},
+		{"db_password=s3cr3t<tail99 db_token=x&y", "db_password=" + r + " db_token=" + r},
+
+		// The text around it.
+		{"https://x/?token=abcdefgh&user=1", "https://x/?token=" + r + "&user=1"},
+		{"https://x/?token=abcdefgh&amp;user=1", "https://x/?token=" + r + "&amp;user=1"},
+		{"https://x/?token=abcdefgh&f[a]=1&b=2", "https://x/?token=" + r + "&f[a]=1&b=2"},
+		{"https://x/?token=&user=1", "https://x/?token=&user=1"},
+		{"Pwd=abcdefgh;Server=db1", "Pwd=" + r + ";Server=db1"},
+		{"Password=abcdefgh;Initial Catalog=app;User ID=sa", "Password=" + r + ";Initial Catalog=app;User ID=sa"},
+		{"Pwd=;Server=db1", "Pwd=;Server=db1"},
+		{"Pwd=abcdefgh;", "Pwd=" + r + ";"},
+		{`cs = "Uid=sa;Pwd=abcdefgh;"`, `cs = "Uid=sa;Pwd=` + r + `;"`},
+		{"export PASSWORD=abcdefgh; run", "export PASSWORD=" + r + "; run"},
+		{"PASSWORD=abcdefgh & run", "PASSWORD=" + r + " & run"},
+		{"<p>password=abcdefgh</p>", "<p>password=" + r + "</p>"},
+		{"password=abcdefgh<br>next", "password=" + r + "<br>next"},
+		{"password=abcdefgh<BR />next", "password=" + r + "<BR />next"},
+		{`password=abcdefgh<span class="x">next`, "password=" + r + `<span class="x">next`},
+		{"<x password=abcdefgh>", "<x password=" + r + ">"},
+		{"DB_PASSWORD=\n#REGION=eu\n", "DB_PASSWORD=\n#REGION=eu\n"},
+		{"DB_PASSWORD=\n  # the region\nREGION=eu", "DB_PASSWORD=\n  # the region\nREGION=eu"},
+		{"password=\n;server=db1\n", "password=\n;server=db1\n"},
+		{"password: # set in vault", "password: # set in vault"},
+	} {
+		if got, _, _ := scrubNote(t, "note", c.in, c.in); got != c.want {
+			t.Errorf("%q scrubbed to\n%q, want\n%q", c.in, got, c.want)
+		}
+	}
+
+	for _, sep := range []string{"<", ">", "#", "&", ";"} {
+		_, after, _ := scrubNote(t, "note", "db_password=s3cr3t"+sep+"tail98", "db_password=s3cr3t"+sep+"tail99")
+		if want := "db_password=[REDACTED:inline-secret-assignment:changed]"; after != want {
+			t.Errorf("change after %q: got %q, want %q", sep, after, want)
+		}
+	}
+}
+
+func TestScrubAuthorizationHeaderWithAngleBrackets(t *testing.T) {
+	const r = "[REDACTED:http-auth-header]"
+	for _, c := range []struct{ in, want string }{
+		{"Authorization: Bearer <s3cr3t!tail1", "Authorization: Bearer " + r},
+		{"Authorization: Bearer <x>hunter2", "Authorization: Bearer " + r},
+		{"Authorization: Bearer s3cr3t<tail99", "Authorization: Bearer " + r},
+		{"Authorization: Bearer s3cr3t>tail99", "Authorization: Bearer " + r},
+		{"Authorization: Bearer s3cr3t<tail>99\nAccept: */*", "Authorization: Bearer " + r + "\nAccept: */*"},
+		{"Authorization: Bearer s3cr3t&tail#99", "Authorization: Bearer " + r},
+		{"Authorization: Bearer s3cr3t&tail=99&", "Authorization: Bearer " + r},
+		{"Authorization: Bearer <b>s3cr3t</b> next", "Authorization: Bearer " + r + " next"},
+		{"Authorization: Bearer <p><b>s3cr3t</b></p>", "Authorization: Bearer " + r},
+
+		{"<p>Authorization: Bearer abcdefgh</p>", "<p>Authorization: Bearer " + r + "</p>"},
+		{"Authorization: Bearer abcdefgh<br>next", "Authorization: Bearer " + r + "<br>next"},
+		{"<Authorization: Bearer abcdefgh>", "<Authorization: Bearer " + r + ">"},
+	} {
+		if got, _, _ := scrubNote(t, "note", c.in, c.in); got != c.want {
+			t.Errorf("%q scrubbed to\n%q, want\n%q", c.in, got, c.want)
+		}
+	}
+	for _, token := range []string{"<token>", "<x>", "${TOKEN}", "{token}", "{{ .Token }}"} {
+		for _, text := range []string{
+			"Authorization: Bearer %s", "Authorization: Bearer %s\nAccept: */*", `curl -H "Authorization: Bearer %s" x`,
+			"send it (Authorization: Bearer %s).", "`Authorization: Bearer %s`", "**Authorization: Bearer %s**",
+			"<code>Authorization: Bearer %s</code> next", "Authorization: Bearer %s<br>next", "Authorization: Bearer %s, or not",
+		} {
+			in := strings.Replace(text, "%s", token, 1)
+			if got, _, rep := scrubNote(t, "note", in, in); got != in || rep.SecondaryRedactions != 0 {
+				t.Errorf("%q scrubbed to %q", in, got)
+			}
+		}
+	}
+	_, after, _ := scrubNote(t, "note", "Authorization: Bearer s3cr3t<tail98", "Authorization: Bearer s3cr3t<tail99")
+	if want := "Authorization: Bearer [REDACTED:http-auth-header:changed]"; after != want {
+		t.Errorf("got %q, want %q", after, want)
+	}
+}
+
+func TestScrubValueAfterTagOrHeredoc(t *testing.T) {
+	const r = "[REDACTED:inline-secret-assignment]"
+	for _, c := range []struct{ in, want string }{
+		{"password = <<EOF\nhunter2\nEOF", "password = <<EOF\n" + r + "\nEOF"},
+		{"password = <<EOF\nhunter2\nEOF\nport = 80\n", "password = <<EOF\n" + r + "\nEOF\nport = 80\n"},
+		{"password = <<-\"EOF\"\r\n  hunter2 a\r\n  b\r\n  EOF\r\nport = 80", "password = <<-\"EOF\"\r\n" + r + "\r\n  EOF\r\nport = 80"},
+		{"password = <<~EOF\nhunter2\nEOF2\nnot EOF\n", "password = <<~EOF\n" + r},
+		{"password = <<EOT\nsee wiki\nEOT", "password = <<EOT\n" + r + "\nEOT"},
+		{
+			"password = <<A\none\nA\ntoken = <<B\ntwo\nB\nnote = <<C\nthree\nC\n",
+			"password = <<A\n" + r + "\nA\ntoken = <<B\n" + r + "\nB\nnote = <<C\nthree\nC\n",
+		},
+
+		{"<b>Password:</b> hunter2", "<b>Password:</b> " + r},
+		{"PASSWORD=</a>hunter2", "PASSWORD=</a>" + r},
+		{"<i><b>Password:</b></i>&nbsp;hunter2<br>next", "<i><b>Password:</b></i>&nbsp;" + r + "<br>next"},
+		{"<b>Password:</b> \"hunter2 a\" next", "<b>Password:</b> \"" + r + "\" next"},
+		{
+			"<tr><td>Password:</td>\n<td class=\"x\">hunter2</td></tr>",
+			"<tr><td>Password:</td>\n<td class=\"x\">" + r + "</td></tr>",
+		},
+		{"<b>Password:</b> ask the platform team", "<b>Password:</b> " + r + " the platform team"},
+	} {
+		if got, _, _ := scrubNote(t, "note", c.in, c.in); got != c.want {
+			t.Errorf("%q scrubbed to\n%q, want\n%q", c.in, got, c.want)
+		}
+	}
+	for _, text := range []string{"password = <<EOF\nhunter%s\nEOF", "<b>Password:</b> hunter%s"} {
+		_, after, _ := scrubNote(t, "note", strings.Replace(text, "%s", "2", 1), strings.Replace(text, "%s", "3", 1))
+		want := strings.Replace(text, "hunter%s", "[REDACTED:inline-secret-assignment:changed]", 1)
+		if after != want {
+			t.Errorf("got %q, want %q", after, want)
+		}
 	}
 }
