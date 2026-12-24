@@ -122,6 +122,21 @@ func TestEvaluateResource(t *testing.T) {
 			wantLevel:  Medium,
 			wantReason: "sensitive attribute changed",
 		},
+		{
+			name:       "sensitive attribute unknown until apply is medium",
+			resType:    "vault_generic_secret",
+			action:     "update",
+			diffs:      []semantic.AttrDiff{{Path: "password", Action: "update", Format: "scalar", After: "(known after apply)", Sensitive: true}},
+			wantLevel:  Medium,
+			wantReason: "sensitive attribute may change (known after apply)",
+		},
+		{
+			name:      "initial sensitive value of a new resource is low",
+			resType:   "vault_generic_secret",
+			action:    "create",
+			diffs:     []semantic.AttrDiff{{Path: "password", Action: "add", Format: "scalar", Sensitive: true}},
+			wantLevel: Low,
+		},
 	}
 
 	for _, tc := range cases {
@@ -432,5 +447,46 @@ func TestEvaluateResourceActionsReplacementsAndUnsupported(t *testing.T) {
 	}
 	if len(findings[0].Targets) != 1 || findings[0].Targets[0] != "prod-eu-west-1:aws_instance.odd [refresh,update]" {
 		t.Fatalf("unexpected targets: %+v", findings[0].Targets)
+	}
+}
+
+func TestStatefulTypes(t *testing.T) {
+	stateful := []string{
+		"aws_db_instance", "aws_rds_cluster", "aws_rds_cluster_instance", "aws_s3_bucket", "aws_kms_key",
+		"aws_dynamodb_table", "aws_ebs_volume", "aws_efs_file_system",
+		"google_sql_database", "google_sql_database_instance", "google_storage_bucket", "google_bigquery_dataset",
+		"aws_s3_bucket_object", "google_storage_bucket_object",
+		"google_spanner_instance", "google_kms_key_ring", "google_alloydb_instance",
+		"azurerm_mssql_database", "azurerm_postgresql_flexible_server", "postgresql_database", "scaleway_rdb_instance",
+		"kubernetes_stateful_set", "kubernetes_stateful_set_v1", "kubernetes_persistent_volume_claim_v1",
+		"vault_mount", "vault_auth_backend", "nomad_volume", "nomad_dynamic_host_volume_registration",
+	}
+	for _, rt := range stateful {
+		if lvl, _ := EvaluateResource(rt, "delete", nil); lvl != Critical {
+			t.Errorf("delete of %s = %q, want critical", rt, lvl)
+		}
+	}
+	// Settings of a stateful resource hold no data themselves.
+	for _, rt := range []string{"aws_s3_bucket_policy", "aws_s3_bucket_versioning", "aws_s3_bucket_object_lock_configuration", "aws_db_instance_role_association", "aws_kms_key_policy", "google_storage_bucket_iam_member"} {
+		if lvl, _ := EvaluateResource(rt, "delete", nil); lvl != High {
+			t.Errorf("delete of %s = %q, want high", rt, lvl)
+		}
+	}
+}
+
+func TestOverridesApplyToSecurityFinding(t *testing.T) {
+	member := []bundle.Member{{Project: "p1", Address: "aws_iam_policy.ci"}}
+	finding := func(level string) bool {
+		for _, f := range EvaluatePR([]bundle.DiffGroup{{ResourceType: "aws_iam_policy", Action: "update", Risk: level, Members: member}}) {
+			if f.RuleID == "security-boundary-change" {
+				return true
+			}
+		}
+		return false
+	}
+	for level, want := range map[string]bool{Low: false, Medium: false, High: true, Critical: true} {
+		if got := finding(level); got != want {
+			t.Errorf("security-boundary-change for a group rated %s = %v, want %v", level, got, want)
+		}
 	}
 }

@@ -50,7 +50,7 @@ Decoupling the CLI and server through a strict, versioned JSON schema (`pkg/bund
 ## Runner Integration Patterns
 
 ### Atlantis (Zero Fork)
-Run the CLI as a post-plan workflow step and use a workflow template override to display only the compact block between `<!-- LUTINE_START -->` and `<!-- LUTINE_END -->` alongside Atlantis's native `Plan:` line:
+Run the CLI as the last plan step of the workflow. A [Markdown template override](../examples/atlantis/lutine.tmpl) then shows only the block between `<!-- LUTINE_START -->` and `<!-- LUTINE_END -->` in the plan comment, next to Atlantis's own `Plan:` line. Atlantis runs the step once per project, so cross-project grouping and the multi-region rule do not apply here:
 
 ```yaml
 workflows:
@@ -86,5 +86,5 @@ Any runner capable of invoking `tofu show -json` or `terraform show -json` in a 
 
 - **Backend:** Single Go binary (`ELv2`), SQLite (zero-ops single-container self-host) or Postgres (multi-tenant SaaS / HA self-host).
 - **Auth:** GitHub OIDC token verification (zero static CI secrets for GitHub Actions) + scoped repo ingest tokens for Atlantis/other runners; GitHub/GitLab OAuth & SAML/OIDC SSO for browser users.
-- **UI:** Fast SPA consuming `bundle.v1.json` directly—same data model already prototyped in `pkg/render/html.go`.
+- **UI:** SPA that reads `bundle.v1.json`. The CLI's HTML preview (`pkg/render/html.go`) reads the same format, but the two are separate front ends.
 - **Optional Read-Only Adapters:** Pull external operational metadata (such as Atlantis lock age/holder or scheduler plan summaries) without taking over execution or credentials.

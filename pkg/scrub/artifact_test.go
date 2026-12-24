@@ -181,3 +181,18 @@ func TestApplyParanoidPreservesSentinelsAndReportCounts(t *testing.T) {
 		t.Errorf("db_password = (%v -> %v), expected preserved REDACTED sentinels", bMap["db_password"], aMap["db_password"])
 	}
 }
+
+func TestApplyParanoidReplacesTextThatOnlyResemblesAMarker(t *testing.T) {
+	sp := &ScrubbedPlan{Plan: &plan.Plan{ResourceChanges: []plan.ResourceChange{{
+		Address: "example_app.svc",
+		Change: plan.Change{After: map[string]any{
+			"marker": "[REDACTED:secret-key:changed]",
+			"text":   "[REDACTED: see internal wiki]",
+		}},
+	}}}}
+	got := ApplyParanoid(sp).Plan.ResourceChanges[0].Change.After
+	want := map[string]any{"marker": "[REDACTED:secret-key:changed]", "text": "[string:29]"}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("got %v, want %v", got, want)
+	}
+}

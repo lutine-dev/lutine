@@ -86,7 +86,7 @@ func TestComputePlanHashDeterminism(t *testing.T) {
 	b2.Summary.RawBytes = 55555
 	b2.Context.CommitSHA = "deadbeef"
 	b2.Context.Author = "another-author"
-	// Finding #9: pretty-printing changes raw_bytes and raw plan_digest,
+	// Pretty-printing changes raw_bytes and raw plan_digest,
 	// but must NOT change the canonical scrubbed review plan_hash.
 	b2.Projects[0].RawBytes = 98765
 	b2.Projects[0].PlanDigest = DigestBytes([]byte("{\n  \"format_version\": \"1.2\"\n}\n"))
@@ -217,6 +217,39 @@ func TestParseAndValidate(t *testing.T) {
 			wantErr: "summary counts do not match",
 		},
 		{
+			name: "action relabelled in diff_groups",
+			mutate: func(b *Bundle) {
+				b.DiffGroups[0].Action = "delete"
+				b.PlanHash = ComputePlanHash(b)
+			},
+			wantErr: "do not match diff_groups members",
+		},
+		{
+			name: "diff group dropped",
+			mutate: func(b *Bundle) {
+				b.DiffGroups = nil
+				b.PlanHash = ComputePlanHash(b)
+			},
+			wantErr: "do not match diff_groups members",
+		},
+		{
+			name: "extra diff group member",
+			mutate: func(b *Bundle) {
+				g := &b.DiffGroups[0]
+				g.Members = append(g.Members, Member{Project: "prod-us-east-1", Address: "aws_instance.other"})
+				b.PlanHash = ComputePlanHash(b)
+			},
+			wantErr: "do not match diff_groups members",
+		},
+		{
+			name: "drift group dropped",
+			mutate: func(b *Bundle) {
+				b.DriftGroups = nil
+				b.PlanHash = ComputePlanHash(b)
+			},
+			wantErr: "does not match drift_groups members",
+		},
+		{
 			name: "invalid project plan_digest",
 			mutate: func(b *Bundle) {
 				b.Projects[0].PlanDigest = "md5:deadbeef"
@@ -263,6 +296,22 @@ func TestParseAndValidate(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("counts every action against its members", func(t *testing.T) {
+		b := sampleBundle()
+		member := b.DiffGroups[0].Members
+		b.DiffGroups = nil
+		for _, action := range []string{"create", "update", "replace", "delete", "forget", "unsupported"} {
+			b.DiffGroups = append(b.DiffGroups, DiffGroup{ResourceType: "aws_instance", Action: action, Risk: "high", Members: member})
+		}
+		b.DriftGroups = append(b.DriftGroups, DiffGroup{ResourceType: "aws_instance", Action: "unsupported", Risk: "high", Members: member})
+		b.Projects[0].Add, b.Projects[0].Change, b.Projects[0].Replace, b.Projects[0].Destroy, b.Projects[0].Drift = 1, 1, 1, 2, 2
+		b.Summary.Add, b.Summary.Change, b.Summary.Replace, b.Summary.Destroy, b.Summary.Drift = 1, 1, 1, 2, 2
+		b.PlanHash = ComputePlanHash(b)
+		if err := b.Validate(); err != nil {
+			t.Fatalf("expected valid bundle: %v", err)
+		}
+	})
 
 	t.Run("reject trailing JSON tokens", func(t *testing.T) {
 		if _, err := Parse(append(raw, []byte(` {"extra":true}`)...)); err == nil || !strings.Contains(err.Error(), "trailing") {

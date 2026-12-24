@@ -1,0 +1,348 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>{{title}}</title>
+<style>
+  :root {
+    color-scheme: dark;
+    --bg: #0d1117; --panel: #161b22; --inset: #0b0f14; --border: #30363d; --text: #e6edf3; --muted: #9198a1;
+    --crit: #ff7b72; --high: #f0883e; --med: #d29922; --low: #3fb950; --accent: #58a6ff;
+    --add-bg: rgba(46,160,67,0.18); --add-text: #aff5b4; --del-bg: rgba(248,81,73,0.18); --del-text: #ffdcd7;
+  }
+  @media (prefers-color-scheme: light) {
+    :root {
+      color-scheme: light;
+      --bg: #f6f8fa; --panel: #ffffff; --inset: #f6f8fa; --border: #d0d7de; --text: #1f2328; --muted: #59636e;
+      --crit: #b91c26; --high: #a04100; --med: #7d5600; --low: #116329; --accent: #0757b8;
+      --add-bg: #dafbe1; --add-text: #0a3d18; --del-bg: #ffebe9; --del-text: #6e0f16;
+    }
+  }
+  * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
+  body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; background: var(--bg); color: var(--text); }
+  code, pre, .meta, .chip, .attr-title { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+  code, .chip, .attr-title { overflow-wrap: anywhere; }
+  .wrap { max-width: 1180px; margin: 0 auto; padding: 24px; }
+  header { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 12px; border-bottom: 1px solid var(--border); padding-bottom: 16px; margin-bottom: 20px; }
+  h1 { margin: 0; font-size: 20px; overflow-wrap: anywhere; }
+  h2 { margin: 24px 0 12px; font-size: 16px; }
+  .meta, .note { color: var(--muted); font-size: 13px; }
+  .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 12px; margin-bottom: 20px; }
+  .card, .findings, .group, .output-item, .table-scroll { background: var(--panel); border: 1px solid var(--border); border-radius: 8px; }
+  .card { padding: 12px 14px; }
+  .card .label { color: var(--muted); font-size: 12px; text-transform: uppercase; letter-spacing: 0.04em; }
+  .card .val { font-size: 22px; font-weight: 600; margin-top: 4px; }
+  .badge { display: inline-block; padding: 1px 8px; border-radius: 999px; border: 1px solid; font-size: 11px; font-weight: 600; text-transform: uppercase; vertical-align: middle; }
+  .badge.critical, .badge.replace { color: var(--crit); }
+  .badge.high { color: var(--high); }
+  .badge.medium { color: var(--med); }
+  .badge.low { color: var(--low); }
+  .badge.param { color: var(--accent); }
+  .badge.muted { color: var(--muted); }
+  .findings { padding: 14px 16px; margin-bottom: 20px; }
+  .finding { padding: 6px 0; border-top: 1px solid var(--border); font-size: 14px; overflow-wrap: anywhere; }
+  .findings h2 { margin: 0 0 8px; }
+  .controls { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
+  input, select, button { background: var(--panel); color: var(--text); border: 1px solid var(--border); border-radius: 6px; padding: 8px 10px; font: inherit; font-size: 14px; }
+  input { flex: 1 1 240px; min-width: 0; }
+  select { max-width: 100%; }
+  button { cursor: pointer; }
+  /* content-visibility skips layout of off-screen changes, so large plans filter and scroll smoothly. */
+  .group, .output-item { margin-bottom: 14px; content-visibility: auto; contain-intrinsic-size: auto 48px; }
+  .group summary { list-style: none; cursor: pointer; padding: 12px 16px; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; }
+  .group summary::-webkit-details-marker { display: none; }
+  .group summary > :first-child { min-width: 0; overflow-wrap: anywhere; }
+  .group summary > :first-child::before { content: "\25B8"; display: inline-block; width: 1.2em; color: var(--muted); }
+  .group[open] summary > :first-child::before { content: "\25BE"; }
+  .group-body { padding: 14px 16px; border-top: 1px solid var(--border); }
+  .group-body > .note { margin-bottom: 10px; overflow-wrap: anywhere; }
+  .note code { color: var(--text); }
+  .targets { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 12px; }
+  .chip { background: var(--inset); border: 1px solid var(--border); border-radius: 6px; padding: 2px 8px; font-size: 12px; }
+  .chip span { color: var(--muted); }
+  .attr-title { font-size: 13px; color: var(--muted); margin: 10px 0 6px; }
+  .attr-title code { color: var(--text); }
+  .output-item { padding: 12px 16px; }
+  .output-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; }
+  pre.diff { margin: 0; padding: 10px 12px; background: var(--inset); border: 1px solid var(--border); border-radius: 6px; overflow-x: auto; font-size: 12.5px; line-height: 1.45; }
+  .diff span { display: block; width: max-content; min-width: 100%; padding: 0 4px; }
+  .diff .add { background: var(--add-bg); color: var(--add-text); }
+  .diff .del { background: var(--del-bg); color: var(--del-text); }
+  .diff .hunk { color: var(--accent); font-weight: 600; margin-top: 4px; }
+  .table-scroll { overflow-x: auto; }
+  table { border-collapse: collapse; width: 100%; font-size: 14px; }
+  th, td { padding: 8px 12px; text-align: left; white-space: nowrap; border-top: 1px solid var(--border); }
+  thead th { border-top: none; color: var(--muted); font-size: 12px; }
+  .num { text-align: right; font-variant-numeric: tabular-nums; }
+  @media (max-width: 600px) {
+    .wrap { padding: 14px; }
+    .cards { grid-template-columns: repeat(auto-fit, minmax(96px, 1fr)); gap: 8px; }
+    .card { padding: 8px 10px; }
+    .card .val { font-size: 18px; }
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div>
+      <h1 id="title">Plan Review</h1>
+      <div class="meta" id="meta"></div>
+    </div>
+    <div id="max-risk"></div>
+  </header>
+  <section class="cards" id="cards"></section>
+  <section class="findings" id="findings" hidden></section>
+  <div class="controls" id="controls">
+    <input id="search" type="search" aria-label="Search changes" placeholder="Search resources, projects, regions, or diff text..." />
+    <select id="risk-filter" aria-label="Filter by risk"><option value="">All risks</option></select>
+    <select id="action-filter" aria-label="Filter by action"><option value="">All actions</option></select>
+    <select id="project-filter" aria-label="Filter by project"><option value="">All projects</option></select>
+    <button id="expand-all" type="button">Expand all</button>
+    <button id="collapse-all" type="button">Collapse all</button>
+  </div>
+  <main id="changes"></main>
+  <section id="projects-section" hidden></section>
+</div>
+<script id="bundle" type="application/json">{{bundle}}</script>
+<script>
+'use strict';
+
+const BUNDLE = JSON.parse(document.getElementById('bundle').textContent);
+const RISKS = ['critical', 'high', 'medium', 'low'];
+const ACTIONS = ['delete', 'replace', 'forget', 'unsupported', 'update', 'create'];
+const byId = id => document.getElementById(id);
+
+// Plan values are untrusted. They only ever become text nodes, never HTML.
+function make(tag, cls, ...children) {
+  const el = document.createElement(tag);
+  if (cls) el.className = cls;
+  el.append(...children.filter(c => c != null));
+  return el;
+}
+
+function badge(text, cls) {
+  return make('span', 'badge ' + cls, text);
+}
+
+function riskBadge(level) {
+  return badge(level, RISKS.includes(level) ? level : 'muted');
+}
+
+function fmtBytes(n) {
+  if (n >= 1048576) return (n / 1048576).toFixed(1) + ' MB';
+  if (n >= 1024) return (n / 1024).toFixed(1) + ' KB';
+  return n + ' B';
+}
+
+// Consecutive lines of the same kind share one element, which keeps large diffs light.
+function diffBlock(text) {
+  const pre = make('pre', 'diff');
+  let kind = null;
+  let run = [];
+  const flush = () => { if (run.length) pre.append(make('span', kind, run.join('\n'))); };
+  for (const line of text.replace(/\n$/, '').split('\n')) {
+    const next = line.startsWith('@@') ? 'hunk' : line[0] === '+' ? 'add' : line[0] === '-' ? 'del' : '';
+    if (next !== kind) {
+      flush();
+      kind = next;
+      run = [];
+    }
+    run.push(line);
+  }
+  flush();
+  return pre;
+}
+
+function attrDiff(d, label) {
+  const forces = d.forces_replacement ? badge('forces replacement', 'replace') : null;
+  if (d.unified_diff) {
+    const stats = '(' + d.format + ' +' + (d.added_lines || 0) + '/-' + (d.removed_lines || 0) + ') ';
+    return [make('div', 'attr-title', label, ' ', stats, forces), diffBlock(d.unified_diff)];
+  }
+  const before = d.before ? make('code', '', d.before) : d.action === 'add' ? '(none)' : '(empty)';
+  const after = d.after ? make('code', '', d.after) : d.action === 'remove' ? '(removed)' : '(empty)';
+  return [make('div', 'attr-title', label, ': ', before, ' → ', after, ' ', forces)];
+}
+
+function actionLabel(g) {
+  const sequence = (g.action === 'replace' || g.action === 'unsupported') && g.actions && g.actions.length;
+  return sequence ? g.action + ': ' + g.actions.join(' → ') : g.action;
+}
+
+// searchText joins the values a reader can see, so that field names never match.
+function searchText(values) {
+  return values.filter(Boolean).join('\n').toLowerCase();
+}
+
+function diffValues(d) {
+  return d.unified_diff ? [d.path, d.unified_diff] : [d.path, d.before, d.after];
+}
+
+function groupItem(g) {
+  const members = g.members || [];
+  const diffs = g.attr_diffs || [];
+  const targets = members.map(m => ({
+    name: m.project + ':' + m.address,
+    where: [m.region, m.environment].filter(Boolean).join(' · '),
+    reason: (m.action_reason || '').replaceAll('_', ' '),
+  }));
+
+  const el = make('details', 'group',
+    make('summary', '',
+      make('div', '', riskBadge(g.risk), ' ',
+        g.parameterized ? badge('parameterized', 'param') : null, g.parameterized ? ' ' : null,
+        g.formatting_only ? badge('formatting-only', 'muted') : null, g.formatting_only ? ' ' : null,
+        make('strong', '', g.resource_type), ' (' + actionLabel(g) + ')'),
+      make('div', 'meta', members.length + ' target(s)')));
+
+  const body = make('div', 'group-body');
+  if (g.risk_reasons && g.risk_reasons.length) {
+    body.append(make('div', 'note', 'Risk: ' + g.risk_reasons.join('; ')));
+  }
+  if (g.replace_paths && g.replace_paths.length) {
+    body.append(make('div', 'note', badge('forces replacement', 'replace'), ' ',
+      ...g.replace_paths.flatMap((p, i) => [i ? ', ' : null, make('code', '', p)])));
+  }
+  body.append(make('div', 'targets', ...targets.map(t => make('div', 'chip', t.name,
+    t.where || t.reason ? make('span', '', ' ' + [t.where, t.reason].filter(Boolean).join(' · ')) : null))));
+  body.append(...diffs.flatMap(d => attrDiff(d, make('code', '', d.path))));
+  el.append(body);
+
+  el.open = ['critical', 'high'].includes(g.risk) || ['delete', 'replace', 'unsupported'].includes(g.action);
+  return {
+    el, risk: g.risk, action: g.action, projects: members.map(m => m.project),
+    text: searchText([g.resource_type, actionLabel(g), ...(g.risk_reasons || []), ...(g.replace_paths || []),
+      ...targets.flatMap(t => [t.name, t.where, t.reason]), ...diffs.flatMap(diffValues)]),
+  };
+}
+
+function outputItem(oc) {
+  const d = oc.diff || {};
+  // The path is longer than the name if only a part of the output changed.
+  const path = (d.path || '').startsWith(oc.name) ? d.path : oc.name;
+  const name = oc.project ? oc.project + ':' + path : path;
+  const el = make('div', 'output-item',
+    make('div', 'output-head',
+      make('div', '', make('code', '', name), ' (' + oc.action + ') ', oc.sensitive || d.sensitive ? badge('sensitive', 'medium') : null),
+      oc.region ? make('div', 'meta', oc.region) : null),
+    ...attrDiff(d, 'value'));
+  return {
+    el, action: oc.action, projects: [oc.project],
+    text: searchText([name, oc.action, oc.region, ...diffValues({ ...d, path: '' })]),
+  };
+}
+
+function changeSection(title, items, noneText) {
+  const heading = make('h2');
+  const none = make('div', 'note', items.length ? 'Nothing here matches the filters.' : noneText);
+  byId('changes').append(make('section', '', heading, none, ...items.map(i => i.el)));
+  return { title, items, heading, none };
+}
+
+function addOptions(id, values) {
+  for (const v of values) {
+    const option = make('option', '', v);
+    option.value = v;
+    byId(id).append(option);
+  }
+}
+
+function applyFilters() {
+  const query = byId('search').value.trim().toLowerCase();
+  const risk = byId('risk-filter').value;
+  const action = byId('action-filter').value;
+  const project = byId('project-filter').value;
+  for (const s of sections) {
+    let shown = 0;
+    for (const item of s.items) {
+      const match = (!risk || item.risk === risk) && (!action || item.action === action) &&
+        (!project || item.projects.includes(project)) && (!query || item.text.includes(query));
+      item.el.hidden = !match;
+      if (match) shown++;
+    }
+    const total = s.items.length;
+    s.heading.textContent = s.title + ' (' + (shown === total ? total : shown + ' of ' + total) + ')';
+    s.none.hidden = shown > 0;
+  }
+}
+
+function setOpen(open) {
+  for (const el of document.querySelectorAll('details.group:not([hidden])')) el.open = open;
+}
+
+function projectsTable(projects) {
+  const counts = [['Add', 'add'], ['Change', 'change'], ['Replace', 'replace'], ['Destroy', 'destroy'],
+    ['Drift', 'drift'], ['Outputs', 'outputs_changed'], ['Deferred', 'deferred_changes']];
+  const head = make('tr', '', ...['Project', 'Region', 'Environment'].map(t => make('th', '', t)),
+    ...counts.map(([label]) => make('th', 'num', label)));
+  const rows = projects.map(p => make('tr', '',
+    make('td', '', make('code', '', p.name), ' ', p.incomplete ? badge('incomplete', 'medium') : null),
+    make('td', '', p.region || '–'), make('td', '', p.environment || '–'),
+    ...counts.map(([, key]) => make('td', 'num', p[key] || 0))));
+  return make('div', 'table-scroll', make('table', '', make('thead', '', head), make('tbody', '', ...rows)));
+}
+
+const s = BUNDLE.summary || {};
+const ctx = BUNDLE.context || {};
+const findings = BUNDLE.risk_findings || [];
+const projects = BUNDLE.projects || [];
+const groups = (BUNDLE.diff_groups || []).map(groupItem);
+const drift = (BUNDLE.drift_groups || []).map(groupItem);
+const outputs = (BUNDLE.output_changes || []).map(outputItem);
+const items = [...groups, ...drift, ...outputs];
+
+if (ctx.repo) byId('title').textContent = ctx.pr_number > 0 ? ctx.repo + ' #' + ctx.pr_number : ctx.repo;
+byId('meta').textContent = 'hash ' + (BUNDLE.plan_hash || '').slice(0, 19) + ' · ' + fmtBytes(s.raw_bytes || 0) + ' -> ' + fmtBytes(s.compact_bytes || 0);
+const maxRisk = riskBadge(s.max_risk || 'low');
+maxRisk.append(' risk');
+byId('max-risk').append(...(s.incomplete ? [badge('incomplete plan', 'medium'), ' '] : []), maxRisk);
+
+const driftCount = s.drift || (BUNDLE.drift_groups || []).reduce((n, g) => n + (g.members || []).length, 0);
+const outputsCount = s.outputs_changed || outputs.length;
+for (const [label, value] of [
+  ['Projects', (s.projects_changed || 0) + ' / ' + (s.projects_total || 0)],
+  ['Add', '+' + (s.add || 0)],
+  ['Change', '~' + (s.change || 0)],
+  ['Replace', '±' + (s.replace || 0)],
+  ['Destroy', '-' + (s.destroy || 0)],
+  ...(driftCount ? [['Drift', driftCount]] : []),
+  ...(outputsCount ? [['Outputs', outputsCount]] : []),
+  ...(s.deferred_changes ? [['Deferred', s.deferred_changes]] : []),
+  ['Sensitive Δ', s.sensitive_changes || 0],
+  ['Redacted', s.secondary_redactions || 0],
+]) {
+  byId('cards').append(make('div', 'card', make('div', 'label', label), make('div', 'val', value)));
+}
+
+if (findings.length) {
+  byId('findings').hidden = false;
+  byId('findings').append(make('h2', '', 'Risk Findings'), ...findings.map(f =>
+    make('div', 'finding', riskBadge(f.severity), ' ', make('code', '', f.rule_id), ' — ', f.message)));
+}
+
+const sections = [changeSection('Resource Changes', groups,
+  drift.length || outputs.length ? 'No planned resource changes.'
+    : s.incomplete ? 'Plan is incomplete (deferred or partial changes reported); full impact cannot be verified.'
+    : 'No infrastructure changes detected.')];
+if (drift.length) sections.push(changeSection('Detected Drift', drift));
+if (outputs.length) sections.push(changeSection('Output Changes', outputs));
+
+if (projects.length) {
+  byId('projects-section').hidden = false;
+  byId('projects-section').append(make('h2', '', 'Projects (' + projects.length + ')'), projectsTable(projects));
+}
+
+addOptions('risk-filter', RISKS.filter(r => items.some(i => i.risk === r)));
+addOptions('action-filter', ACTIONS.filter(a => items.some(i => i.action === a)));
+addOptions('project-filter', [...new Set([...projects.map(p => p.name), ...items.flatMap(i => i.projects)])].filter(Boolean).sort());
+byId('controls').hidden = items.length === 0;
+for (const id of ['search', 'risk-filter', 'action-filter', 'project-filter']) byId(id).addEventListener('input', applyFilters);
+byId('expand-all').addEventListener('click', () => setOpen(true));
+byId('collapse-all').addEventListener('click', () => setOpen(false));
+applyFilters();
+</script>
+</body>
+</html>

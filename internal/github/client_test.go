@@ -429,7 +429,7 @@ func TestPushBundle(t *testing.T) {
 		}
 
 		w.WriteHeader(http.StatusCreated)
-		_, _ = w.Write([]byte(`{"bundle_id":"bnd_123","view_url":"https://review.example.com/b/bnd_123","status":"stored"}`))
+		_, _ = w.Write([]byte(`{"bundle_id":"bnd_123","view_url":"https://review.example.com/b/bnd_123","status":"stored","reports_to_github":true}`))
 	}))
 	defer srv.Close()
 
@@ -443,7 +443,7 @@ func TestPushBundle(t *testing.T) {
 	if err != nil {
 		t.Fatalf("PushBundle error: %v", err)
 	}
-	if res.BundleID != "bnd_123" || res.ViewURL != "https://review.example.com/b/bnd_123" || res.Status != "stored" {
+	if res.BundleID != "bnd_123" || res.ViewURL != "https://review.example.com/b/bnd_123" || res.Status != "stored" || !res.ReportsToGitHub {
 		t.Fatalf("unexpected PushResult: %+v", res)
 	}
 }
@@ -477,6 +477,9 @@ func TestPushBundle_Empty202AndErrors(t *testing.T) {
 	}
 	if res.Status != "accepted" {
 		t.Errorf("Status = %q, want accepted", res.Status)
+	}
+	if res.ReportsToGitHub {
+		t.Error("ReportsToGitHub must be false when the server does not send it")
 	}
 
 	srvErr := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

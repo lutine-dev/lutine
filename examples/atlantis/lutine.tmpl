@@ -1,0 +1,76 @@
+{{- /*
+Atlantis plan comments that show the Lutine review instead of the raw plan.
+
+Overrides planSuccessUnwrapped (short output) and planSuccessWrapped (more than 12 lines), copied from
+server/events/templates in Atlantis v0.31.0 (Apache-2.0) with only the output block changed.
+
+The review is used only if the end marker is the last thing in the output, and it starts at the last start marker.
+Lutine removes markers from plan values, but the raw plan printed before the review can contain any text,
+including a copy of both markers around a fake review.
+*/ -}}
+
+{{ define "lutineReview" -}}
+{{ .TerraformOutput | splitList "<!-- LUTINE_START -->" | last | trimSuffix "<!-- LUTINE_END -->" | trim }}
+{{- end }}
+
+{{ define "planSuccessUnwrapped" -}}
+{{ if and (contains "<!-- LUTINE_START -->" .TerraformOutput) (hasSuffix "<!-- LUTINE_END -->" .TerraformOutput) -}}
+{{ template "lutineReview" . }}
+{{- else -}}
+```diff
+{{ if .EnableDiffMarkdownFormat }}{{ .DiffMarkdownFormattedTerraformOutput }}{{ else }}{{ .TerraformOutput }}{{ end }}
+```
+{{- end }}
+
+{{ if .PlanWasDeleted -}}
+This plan was not saved because one or more projects failed and automerge requires all plans pass.
+{{ else -}}
+{{ if not .DisableApply -}}
+* :arrow_forward: To **apply** this plan, comment:
+  ```shell
+  {{ .ApplyCmd }}
+  ```
+{{ end -}}
+{{ if not .DisableRepoLocking -}}
+* :put_litter_in_its_place: To **delete** this plan and lock, click [here]({{ .LockURL }})
+{{ end -}}
+* :repeat: To **plan** this project again, comment:
+  ```shell
+  {{ .RePlanCmd }}
+  ```
+{{ end -}}
+{{ template "mergedAgain" . -}}
+{{ end -}}
+
+{{ define "planSuccessWrapped" -}}
+{{ if and (contains "<!-- LUTINE_START -->" .TerraformOutput) (hasSuffix "<!-- LUTINE_END -->" .TerraformOutput) -}}
+{{ template "lutineReview" . }}
+{{- else -}}
+<details><summary>Show Output</summary>
+
+```diff
+{{ if .EnableDiffMarkdownFormat }}{{ .DiffMarkdownFormattedTerraformOutput }}{{ else }}{{ .TerraformOutput }}{{ end }}
+```
+</details>
+{{- end }}
+
+{{ if .PlanWasDeleted -}}
+This plan was not saved because one or more projects failed and automerge requires all plans pass.
+{{ else -}}
+{{ if not .DisableApply -}}
+* :arrow_forward: To **apply** this plan, comment:
+  ```shell
+  {{ .ApplyCmd }}
+  ```
+{{ end -}}
+{{ if not .DisableRepoLocking -}}
+* :put_litter_in_its_place: To **delete** this plan and lock, click [here]({{ .LockURL }})
+{{ end -}}
+* :repeat: To **plan** this project again, comment:
+  ```shell
+  {{ .RePlanCmd }}
+  ```
+{{ end -}}
+{{ .PlanSummary }}
+{{ template "mergedAgain" . -}}
+{{ end -}}

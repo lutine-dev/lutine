@@ -1,6 +1,7 @@
 package plan
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -78,6 +79,23 @@ type Change struct {
 	BeforeSensitive any      `json:"before_sensitive,omitempty"`
 	AfterSensitive  any      `json:"after_sensitive,omitempty"`
 	ReplacePaths    [][]any  `json:"replace_paths,omitempty"`
+}
+
+// UnmarshalJSON decodes a change with its numbers kept exact. A float64 cannot hold every integer
+// a plan may contain, and two values that round to the same float64 would look unchanged.
+func (c *Change) UnmarshalJSON(raw []byte) error {
+	type plain Change
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	if err := dec.Decode((*plain)(c)); err != nil {
+		return err
+	}
+	c.Before = CanonicalNumbers(c.Before)
+	c.After = CanonicalNumbers(c.After)
+	for i, path := range c.ReplacePaths {
+		c.ReplacePaths[i], _ = CanonicalNumbers(path).([]any)
+	}
+	return nil
 }
 
 // ActionUnsupported is the canonical action kind returned for unrecognized

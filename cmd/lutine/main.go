@@ -92,6 +92,7 @@ func usage(w io.Writer) {
 
 Usage:
   lutine render [flags] [plan.json ...]   Scrub, semantically diff, deduplicate, and render plans (or scrubbed-plan.v1 artifacts)
+  lutine render --bundle bundle.v1.json   Validate and render a prebuilt bundle without loading any plan
   lutine scrub  [flags] [plan.json]       Emit a scrubbed-plan.v1 artifact for safe matrix fan-in or local inspection
   lutine push   [flags] [plan.json ...]   Build and upload a scrubbed bundle.v1.json to a review server
   lutine version                          Print version
@@ -102,6 +103,7 @@ Examples:
   lutine render --format html --out preview.html testdata/prod-eu-west-1.json testdata/prod-us-east-1.json
   lutine render --plan prod-eu-west-1=prod-eu-west-1/plan.json --plan prod-us-east-1=prod-us-east-1/plan.json
   lutine render --github-comment --repo org/infra --pr 42 --fail-on high scrubbed-plans/*.scrubbed.json
+  lutine render --bundle bundle.v1.json --format html --out preview.html
   lutine push --server https://review.example.com --oidc --repo org/infra --pr 42 testdata/*.json
 `)
 }
@@ -295,6 +297,30 @@ func loadAndBuildBundle(bf *buildPlanFlags, positional []string, stdin io.Reader
 	return b, cfg, nil
 }
 
+// loadBundle validates the prebuilt bundle at bundlePath, or builds one from plans when
+// bundlePath is empty.
+func loadBundle(fs *flag.FlagSet, bf *buildPlanFlags, bundlePath string, stdin io.Reader) (*bundle.Bundle, *config.Config, error) {
+	if bundlePath == "" {
+		return loadAndBuildBundle(bf, fs.Args(), stdin)
+	}
+	if err := checkBundleFlagConflicts(fs); err != nil {
+		return nil, nil, err
+	}
+	raw, err := os.ReadFile(bundlePath)
+	if err != nil {
+		return nil, nil, fmt.Errorf("read bundle %s: %w", bundlePath, err)
+	}
+	b, err := bundle.Parse(raw)
+	if err != nil {
+		return nil, nil, fmt.Errorf("invalid bundle %s: %w", bundlePath, err)
+	}
+	cfg, err := config.LoadOptional(bf.configPath)
+	if err != nil {
+		return nil, nil, err
+	}
+	return b, cfg, nil
+}
+
 func resolveFailOn(flagVal string, cfg *config.Config) (string, error) {
 	if rawFlag := strings.TrimSpace(flagVal); rawFlag != "" {
 		lower := strings.ToLower(rawFlag)
@@ -337,6 +363,7 @@ func runRender(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	githubToken := fs.String("github-token", "", "GitHub token for sticky PR comments (default: GITHUB_TOKEN env)")
 	githubAPIURL := fs.String("github-api-url", "", "GitHub REST API base URL (default: GITHUB_API_URL env or https://api.github.com)")
 	commentKey := fs.String("comment-key", "default", "Sticky PR comment marker key")
+	bundlePath := fs.String("bundle", "", "Render a prebuilt, trusted scrubbed bundle.v1.json (validated first; incompatible with raw-plan flags; --github-comment uses its repository and PR number)")
 
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -346,7 +373,7 @@ func runRender(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 		return fmt.Errorf("--max-bytes must be >= 0")
 	}
 
-	b, cfg, err := loadAndBuildBundle(&bf, fs.Args(), stdin)
+	b, cfg, err := loadBundle(fs, &bf, *bundlePath, stdin)
 	if err != nil {
 		return err
 	}
@@ -417,8 +444,8 @@ func runRender(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 		res, err := github.UpsertPRComment(context.Background(), github.CommentOptions{
 			BaseURL:   apiURL,
 			Token:     token,
-			Repo:      bf.repo,
-			PRNumber:  bf.prNum,
+			Repo:      b.Context.Repo,
+			PRNumber:  b.Context.PRNumber,
 			Body:      body,
 			MarkerKey: *commentKey,
 		})
@@ -466,32 +493,9 @@ func runPush(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 		return fmt.Errorf("--server (or LUTINE_SERVER_URL) is required")
 	}
 
-	var (
-		b   *bundle.Bundle
-		cfg *config.Config
-		err error
-	)
-	if *bundlePath != "" {
-		if err := checkBundleFlagConflicts(fs); err != nil {
-			return err
-		}
-		raw, err := os.ReadFile(*bundlePath)
-		if err != nil {
-			return fmt.Errorf("read bundle %s: %w", *bundlePath, err)
-		}
-		b, err = bundle.Parse(raw)
-		if err != nil {
-			return fmt.Errorf("invalid bundle %s: %w", *bundlePath, err)
-		}
-		cfg, err = config.LoadOptional(bf.configPath)
-		if err != nil {
-			return err
-		}
-	} else {
-		b, cfg, err = loadAndBuildBundle(&bf, fs.Args(), stdin)
-		if err != nil {
-			return err
-		}
+	b, cfg, err := loadBundle(fs, &bf, *bundlePath, stdin)
+	if err != nil {
+		return err
 	}
 
 	failThreshold, err := resolveFailOn(bf.failOn, cfg)

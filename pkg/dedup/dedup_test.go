@@ -1,6 +1,9 @@
 package dedup
 
 import (
+	"encoding/json"
+	"fmt"
+	"math/rand"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -694,7 +697,7 @@ func TestReplacementMetadataOrderIndependence(t *testing.T) {
 		PlanDigest: bundle.DigestBytes([]byte("plan-b")),
 	}
 
-	// Finding #8: identical attribute diffs with different replace_paths must stay
+	// Identical attribute diffs with different replace_paths must stay
 	// in separate groups with accurate ForcesReplacement flags, and reversing input
 	// order must produce identical DiffGroups and PlanHash.
 	bForward := Build([]ProjectInput{inA, inB}, bundle.Context{})
@@ -796,5 +799,226 @@ func TestBundleOptionalFieldsPlanDigestAndParanoid(t *testing.T) {
 	}
 	if bCompact.PlanHash != bPretty.PlanHash {
 		t.Errorf("expected identical plan_hash regardless of raw_bytes/plan_digest/author: %s vs %s", bCompact.PlanHash, bPretty.PlanHash)
+	}
+}
+
+// buildAttr builds one plan per project, in which aws_instance.web changes attribute "v".
+func buildAttr(t *testing.T, cfg *config.Config, values map[string][2]string) *bundle.Bundle {
+	t.Helper()
+	var inputs []ProjectInput
+	for name, v := range values {
+		p := &plan.Plan{
+			FormatVersion: "1.2",
+			ResourceChanges: []plan.ResourceChange{{
+				Address: "aws_instance.web", Type: "aws_instance", Name: "web",
+				Change: plan.Change{Actions: []string{"update"}, Before: map[string]any{"v": v[0]}, After: map[string]any{"v": v[1]}},
+			}},
+		}
+		inputs = append(inputs, ProjectInput{Name: name, Scrubbed: scrub.Plan(p, scrub.Options{})})
+	}
+	return BuildWithConfig(inputs, bundle.Context{}, cfg)
+}
+
+func TestTokensMatchWholeWordsOnly(t *testing.T) {
+	cases := []struct {
+		name      string
+		values    map[string][2]string
+		groups    int
+		wantAfter string // of the first group, if there is one group
+	}{
+		{"region inside a word",
+			map[string][2]string{"prod-us": {"status: ok", "status: down"}, "prod-eu": {"status: ok", "status: down"}}, 1, "status: down"},
+		{"project inside a word",
+			map[string][2]string{"web": {"webhook on", "webhook off"}, "api": {"webhook on", "webhook off"}}, 1, "webhook off"},
+		{"region as a word in identical text",
+			map[string][2]string{"prod-us": {"en-us a", "en-us b"}, "prod-eu": {"en-us a", "en-us b"}}, 1, "en-us b"},
+		{"same literal region everywhere",
+			map[string][2]string{"prod-us-east-1": {"s3.us-east-1 a", "s3.us-east-1 b"}, "prod-eu-west-1": {"s3.us-east-1 a", "s3.us-east-1 b"}}, 1, "s3.us-east-1 b"},
+		{"own region",
+			map[string][2]string{"prod-us": {"logs-us-1", "logs-us-2"}, "prod-eu": {"logs-eu-1", "logs-eu-2"}}, 1, "logs-<REGION>-2"},
+		{"availability zone",
+			map[string][2]string{"prod-us-east-1": {"us-east-1a", "us-east-1b"}, "prod-eu-west-1": {"eu-west-1a", "eu-west-1b"}}, 1, "<REGION>b"},
+		{"region after an escaped newline",
+			map[string][2]string{"prod-us-east-1": {`x\nus-east-1 a`, `x\nus-east-1 b`}, "prod-eu-west-1": {`x\neu-west-1 a`, `x\neu-west-1 b`}}, 1, `x\n<REGION> b`},
+		{"longer region with the same prefix",
+			map[string][2]string{"prod-us-east-1": {"us-east-10 a", "us-east-10 b"}, "prod-eu-west-1": {"eu-west-10 a", "eu-west-10 b"}}, 2, ""},
+		{"one project points at another region",
+			map[string][2]string{"a-us-east-1": {"us-east-1 a", "us-east-1 b"}, "b-eu-west-1": {"eu-west-1 a", "eu-west-1 b"}, "c-ap-south-1": {"us-east-1 a", "us-east-1 b"}}, 2, ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			b := buildAttr(t, nil, tc.values)
+			if len(b.DiffGroups) != tc.groups {
+				t.Fatalf("got %d groups, want %d: %+v", len(b.DiffGroups), tc.groups, b.DiffGroups)
+			}
+			if tc.groups != 1 {
+				return
+			}
+			g := b.DiffGroups[0]
+			if len(g.Members) != len(tc.values) {
+				t.Errorf("got %d members, want %d", len(g.Members), len(tc.values))
+			}
+			if g.AttrDiffs[0].After != tc.wantAfter {
+				t.Errorf("After = %q, want %q", g.AttrDiffs[0].After, tc.wantAfter)
+			}
+			if want := strings.Contains(tc.wantAfter, "<"); g.Parameterized != want {
+				t.Errorf("Parameterized = %v, want %v", g.Parameterized, want)
+			}
+		})
+	}
+}
+
+// Regions named only by continent must still count for the multi-region rule.
+func TestShortRegionNamesTriggerMultiRegionFinding(t *testing.T) {
+	b := buildAttr(t, nil, map[string][2]string{"prod-us": {"a", "b"}, "prod-eu": {"a", "b"}})
+	for _, f := range b.RiskFindings {
+		if f.RuleID == "multi-region-prod-change" {
+			return
+		}
+	}
+	t.Fatalf("no multi-region-prod-change in %+v", b.RiskFindings)
+}
+
+func TestOverrideLowersMaxRisk(t *testing.T) {
+	p := &plan.Plan{
+		FormatVersion: "1.2",
+		ResourceChanges: []plan.ResourceChange{{
+			Address: "aws_iam_policy.ci", Type: "aws_iam_policy", Name: "ci",
+			Change: plan.Change{Actions: []string{"update"}, Before: map[string]any{"name": "a"}, After: map[string]any{"name": "b"}},
+		}},
+	}
+	in := []ProjectInput{{Name: "sandbox", Scrubbed: scrub.Plan(p, scrub.Options{})}}
+	if b := Build(in, bundle.Context{}); b.Summary.MaxRisk != risk.High {
+		t.Fatalf("without override: max risk %q, want high", b.Summary.MaxRisk)
+	}
+	cfg := &config.Config{Risk: config.RiskConfig{Overrides: []config.RiskOverride{{ResourceType: "aws_iam_policy", Risk: "low"}}}}
+	if b := BuildWithConfig(in, bundle.Context{}, cfg); b.Summary.MaxRisk != risk.Low {
+		t.Fatalf("with override: max risk %q, want low; findings %+v", b.Summary.MaxRisk, b.RiskFindings)
+	}
+}
+
+func TestOutputDiffIsNotHTMLEscaped(t *testing.T) {
+	p := &plan.Plan{
+		FormatVersion: "1.2",
+		OutputChanges: map[string]plan.Change{"alerts": {
+			Actions: []string{"update"},
+			Before:  map[string]any{"cpu": "a > 1", "mem": "b > 1"},
+			After:   map[string]any{"cpu": "a > 2 && x < 3", "mem": "b > 2"},
+		}},
+	}
+	b := Build([]ProjectInput{{Name: "p", Scrubbed: scrub.Plan(p, scrub.Options{})}}, bundle.Context{})
+	if d := b.OutputChanges[0].Diff.UnifiedDiff; !strings.Contains(d, "a > 2 && x < 3") {
+		t.Fatalf("escaped output diff:\n%s", d)
+	}
+}
+
+// An output entry must say which part of the output it covers, or removing one element reads as if the
+// whole output changed.
+func TestOutputDiffNamesTheChangedPart(t *testing.T) {
+	cases := []struct {
+		name          string
+		before, after any
+		wantPath      string
+		wantLine      string
+	}{
+		{"whole value", "a", "b", "o", "- `p:o` (update): `a` → `b`"},
+		{"list element removed", []any{"a", "b", "c"}, []any{"b", "c"}, "o[0]", "- `p:o[0]` (update): `a` → `null`"},
+		{"object removed", []any{map[string]any{"id": "a"}, map[string]any{"id": "b"}}, []any{map[string]any{"id": "b"}}, "o[0]", "- `p:o[0]` (update) _("},
+		{"map key", map[string]any{"api": "v1", "web": "v1"}, map[string]any{"api": "v2", "web": "v1"}, "o.api", "- `p:o.api` (update): `v1` → `v2`"},
+		{"several keys", map[string]any{"api": "v1", "web": "v1"}, map[string]any{"api": "v2", "web": "v2"}, "o", "- `p:o` (update) _("},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			p := &plan.Plan{FormatVersion: "1.2", OutputChanges: map[string]plan.Change{
+				"o": {Actions: []string{"update"}, Before: tc.before, After: tc.after},
+			}}
+			b := Build([]ProjectInput{{Name: "p", Scrubbed: scrub.Plan(p, scrub.Options{})}}, bundle.Context{})
+			if got := b.OutputChanges[0].Diff.Path; got != tc.wantPath {
+				t.Errorf("path %q, want %q", got, tc.wantPath)
+			}
+			if md := render.RenderMarkdown(b, render.MarkdownOptions{}); !strings.Contains(md, tc.wantLine) {
+				t.Errorf("no %q in:\n%s", tc.wantLine, md)
+			}
+		})
+	}
+}
+
+// Two projects that reorder different lists must not share a group, which would show only one of them.
+func TestDifferentReordersAreNotGrouped(t *testing.T) {
+	var inputs []ProjectInput
+	for name, letters := range map[string]string{"one": "abc", "two": "xyz"} {
+		var l []any
+		for _, c := range letters {
+			l = append(l, strings.Repeat(string(c), 40))
+		}
+		p := &plan.Plan{FormatVersion: "1.2", ResourceChanges: []plan.ResourceChange{{
+			Address: "aws_x.y", Type: "aws_x", Name: "y",
+			Change: plan.Change{Actions: []string{"update"}, Before: map[string]any{"l": l}, After: map[string]any{"l": []any{l[2], l[0], l[1]}}},
+		}}}
+		inputs = append(inputs, ProjectInput{Name: name, Scrubbed: scrub.Plan(p, scrub.Options{})})
+	}
+	if b := Build(inputs, bundle.Context{}); len(b.DiffGroups) != 2 {
+		t.Fatalf("got %d groups, want 2: %+v", len(b.DiffGroups), b.DiffGroups)
+	}
+}
+
+// Project names often come from file names, which need not be valid UTF-8.
+func TestProjectNameWithInvalidUTF8SurvivesRoundTrip(t *testing.T) {
+	b := buildAttr(t, nil, map[string][2]string{"caf\xe9\xe8": {"a", "b"}})
+	raw, err := json.Marshal(b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := bundle.Parse(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := "caf\ufffd\ufffd"; got.Projects[0].Name != want || b.Projects[0].Name != want {
+		t.Errorf("name %q before and %q after, want %q", b.Projects[0].Name, got.Projects[0].Name, want)
+	}
+}
+
+// Validate runs on every pushed bundle, so it must accept whatever Build makes of a plan.
+func TestEveryBuiltBundleIsValid(t *testing.T) {
+	r := rand.New(rand.NewSource(1))
+	pick := func(options ...string) string { return options[r.Intn(len(options))] }
+	changes := func(prefix string) string {
+		var out []string
+		for i := range r.Intn(6) {
+			typ := pick("aws_db_instance", "aws_iam_policy", "null_resource", "nomad_job")
+			actions := pick(`"create"`, `"update"`, `"delete"`, `"no-op"`, `"read"`, `"forget"`, `"delete","create"`,
+				`"create","delete"`, `"forget","create"`, `"create","forget"`, `"create","update"`)
+			value := func() string {
+				return pick(`null`, `{"n":9007199254740993}`, `{"n":1.0,"l":["a","b"]}`, `{"n":1,"l":["b"],"password":"hunter2hunter2"}`,
+					`{"l":[{"x":"a"},{"x":"us-east-1"}],"blob":"{\"a\": \"<b>\"}"}`)
+			}
+			out = append(out, fmt.Sprintf(`{"address":"%s.%s%d","mode":"managed","type":%q,"name":"n","change":{"actions":[%s],"before":%s,"after":%s,"after_unknown":%s,"before_sensitive":%s,"after_sensitive":{}}}`,
+				typ, prefix, i, typ, actions, value(), value(), pick(`{}`, `{"n":true}`), pick(`{}`, `{"n":true}`)))
+		}
+		return strings.Join(out, ",")
+	}
+	for i := range 500 {
+		var inputs []ProjectInput
+		for _, name := range []string{"prod-us-east-1", "prod-eu-west-1", "dev"}[:1+r.Intn(3)] {
+			raw := fmt.Sprintf(`{"format_version":"1.2","complete":%s,"resource_changes":[%s],"resource_drift":[%s],"output_changes":{"o":{"actions":[%s],"before":1,"after":%s}}}`,
+				pick("true", "false"), changes("r"), changes("d"), pick(`"update"`, `"no-op"`, `"create"`), pick("1", "1.0", "2", `"x"`))
+			p, n, err := plan.LoadReader(strings.NewReader(raw))
+			if err != nil {
+				t.Fatalf("%v in %s", err, raw)
+			}
+			paranoid := r.Intn(4) == 0
+			inputs = append(inputs, ProjectInput{Name: name, Scrubbed: scrub.Plan(p, scrub.Options{Paranoid: paranoid}), RawBytes: n, Paranoid: paranoid})
+		}
+		b := Build(inputs, bundle.Context{Repo: "acme/infra"})
+		if err := b.Validate(); err != nil {
+			t.Fatalf("plan %d: %v", i, err)
+		}
+		raw, err := json.Marshal(b)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := bundle.Parse(raw); err != nil {
+			t.Fatalf("plan %d after a round trip: %v", i, err)
+		}
 	}
 }
