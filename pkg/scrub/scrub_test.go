@@ -970,7 +970,7 @@ func TestScrubSecretsThatLookLikePlaceholders(t *testing.T) {
 			"header":            `curl -H "Authorization: Bearer %s" https://api.internal`,
 		} {
 			if name == "connection string" && strings.ContainsAny(c.value, "/ ") ||
-				name == "header" && strings.ContainsAny(c.value, "< ") ||
+				name == "header" && strings.Contains(c.value, " ") ||
 				name == "unquoted" && strings.Contains(c.value, " ") {
 				continue
 			}
@@ -1353,5 +1353,44 @@ func TestScrubEndOfUnquotedValue(t *testing.T) {
 		if want := "db_password=[REDACTED:inline-secret-assignment:changed]"; after != want {
 			t.Errorf("change after %q: got %q, want %q", sep, after, want)
 		}
+	}
+}
+
+func TestScrubAuthorizationHeaderWithAngleBrackets(t *testing.T) {
+	const r = "[REDACTED:http-auth-header]"
+	for _, c := range []struct{ in, want string }{
+		{"Authorization: Bearer <s3cr3t!tail1", "Authorization: Bearer " + r},
+		{"Authorization: Bearer <x>hunter2", "Authorization: Bearer " + r},
+		{"Authorization: Bearer s3cr3t<tail99", "Authorization: Bearer " + r},
+		{"Authorization: Bearer s3cr3t>tail99", "Authorization: Bearer " + r},
+		{"Authorization: Bearer s3cr3t<tail>99\nAccept: */*", "Authorization: Bearer " + r + "\nAccept: */*"},
+		{"Authorization: Bearer s3cr3t&tail#99", "Authorization: Bearer " + r},
+		{"Authorization: Bearer s3cr3t&tail=99&", "Authorization: Bearer " + r},
+		{"Authorization: Bearer <b>s3cr3t</b> next", "Authorization: Bearer " + r + " next"},
+		{"Authorization: Bearer <p><b>s3cr3t</b></p>", "Authorization: Bearer " + r},
+
+		{"<p>Authorization: Bearer abcdefgh</p>", "<p>Authorization: Bearer " + r + "</p>"},
+		{"Authorization: Bearer abcdefgh<br>next", "Authorization: Bearer " + r + "<br>next"},
+		{"<Authorization: Bearer abcdefgh>", "<Authorization: Bearer " + r + ">"},
+	} {
+		if got, _, _ := scrubNote(t, "note", c.in, c.in); got != c.want {
+			t.Errorf("%q scrubbed to\n%q, want\n%q", c.in, got, c.want)
+		}
+	}
+	for _, token := range []string{"<token>", "<x>", "${TOKEN}", "{token}", "{{ .Token }}"} {
+		for _, text := range []string{
+			"Authorization: Bearer %s", "Authorization: Bearer %s\nAccept: */*", `curl -H "Authorization: Bearer %s" x`,
+			"send it (Authorization: Bearer %s).", "`Authorization: Bearer %s`", "**Authorization: Bearer %s**",
+			"<code>Authorization: Bearer %s</code> next", "Authorization: Bearer %s<br>next", "Authorization: Bearer %s, or not",
+		} {
+			in := strings.Replace(text, "%s", token, 1)
+			if got, _, rep := scrubNote(t, "note", in, in); got != in || rep.SecondaryRedactions != 0 {
+				t.Errorf("%q scrubbed to %q", in, got)
+			}
+		}
+	}
+	_, after, _ := scrubNote(t, "note", "Authorization: Bearer s3cr3t<tail98", "Authorization: Bearer s3cr3t<tail99")
+	if want := "Authorization: Bearer [REDACTED:http-auth-header:changed]"; after != want {
+		t.Errorf("got %q, want %q", after, want)
 	}
 }

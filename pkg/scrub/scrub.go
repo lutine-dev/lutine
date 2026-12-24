@@ -854,8 +854,9 @@ func findHTTPAuthHeaders(input string) []rawReplacement {
 		if vEnd-vStart < 4 || isPlaceholder(input[vStart:vEnd]) {
 			continue
 		}
-		// Closing punctuation after a template belongs to the text around it, as in (... Bearer ${TOKEN}).
-		if end := referenceEnd(input, vStart); end > 0 && strings.Trim(input[end:vEnd], ")]`") == "" {
+		// Closing punctuation after a placeholder belongs to the text around it, as in (... Bearer ${TOKEN}).
+		if end := headerPlaceholderEnd(input, vStart); end > 0 &&
+			(strings.Trim(input[end:vEnd], ")]`.:*") == "" || htmlTagRe.MatchString(input[end:vEnd])) {
 			continue
 		}
 		repls = append(repls, rawReplacement{start: vStart, end: vEnd})
@@ -864,16 +865,27 @@ func findHTTPAuthHeaders(input string) []rawReplacement {
 	return repls
 }
 
-// headerValueEnd returns the end of the credentials that start at pos. Templates belong to them, even
+// headerPlaceholderEnd returns the end of the template or <token> that starts at pos, or -1 if there is
+// none. An HTML tag is not a placeholder: the credentials may follow it.
+func headerPlaceholderEnd(input string, pos int) int {
+	i := strings.IndexByte(input[pos:min(len(input), pos+maxReferenceLen)], '>')
+	if i < 0 || !anglePlaceholderRe.MatchString(input[pos:pos+i+1]) || htmlTagRe.MatchString(input[pos:pos+i+1]) {
+		return referenceEnd(input, pos)
+	}
+	return pos + i + 1
+}
+
+// headerValueEnd returns the end of the credentials that begin at start. Templates belong to them, even
 // with spaces inside, as in $(cat /run/token), and so does the opening of an unclosed one.
-func headerValueEnd(input string, pos int) int {
+func headerValueEnd(input string, start int) int {
+	pos := start
 	for pos < len(input) {
 		switch end := referenceEnd(input, pos); {
 		case end > 0:
 			pos = end
 		case strings.HasPrefix(input[pos:], "${"), strings.HasPrefix(input[pos:], "{{"):
 			pos += 2
-		case strings.IndexByte(" \t\r\n\f\"',;}{\\<>", input[pos]) >= 0:
+		case strings.IndexByte(" \t\r\n\f\"',;}{\\", input[pos]) >= 0, (input[pos] == '<' || input[pos] == '>') && separatesMarkup(input, start, pos):
 			return pos
 		default:
 			pos++
