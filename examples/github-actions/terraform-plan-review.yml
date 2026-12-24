@@ -144,13 +144,14 @@ jobs:
           # Protect .lutine.yaml via CODEOWNERS or load it from the base branch in untrusted PR workflows.
           config: ".lutine.yaml"
           format: "markdown"
-          github-comment: "true"
           github-token: ${{ secrets.GITHUB_TOKEN }}
           comment-key: "infra-multi-region"
           html-out: "artifacts/plan-review.html"
           json-out: "artifacts/bundle.v1.json"
           fail-on: "critical"
-          # Optional Phase 2 review server push (using GitHub Actions OIDC):
+          # Optional Phase 2 review server push (using GitHub Actions OIDC). In releases after v0.1.2, the action
+          # does not post its comment if the server posts one (see `github-comment` in action.yml). A comment
+          # it posted earlier stays on the pull request.
           # push-url: "https://lutine.internal.example.com"
           # push-oidc: "true"
 

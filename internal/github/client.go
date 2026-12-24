@@ -371,6 +371,9 @@ type PushResult struct {
 	BundleID string `json:"bundle_id"`
 	ViewURL  string `json:"view_url"`
 	Status   string `json:"status"`
+	// ReportsToGitHub is true when the server posts its own PR comment for this review.
+	// Servers that predate the field omit it.
+	ReportsToGitHub bool `json:"reports_to_github"`
 }
 
 // PushBundle uploads a scrubbed bundle.v1.json payload to POST {ServerURL}/api/v1/bundles.

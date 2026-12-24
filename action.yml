@@ -8,7 +8,11 @@ branding:
 
 inputs:
   plans:
-    description: "Glob pattern(s) or space-separated paths to OpenTofu/Terraform JSON plan files (e.g. 'plans/*.json')."
+    description: |
+      OpenTofu/Terraform JSON plan files or scrubbed-plan.v1 artifacts, one entry per line. Each entry is a path, a
+      glob such as 'plans/*.json', or name=path to name the project (the path may be a glob that matches one file).
+      Spaces in a line are part of the path. A single line that matches no file as a whole is split on spaces.
+      An entry that matches nothing fails the step. Start a path with './' if it could be read as name=path.
     required: true
   config:
     description: "Optional path to a .lutine.yaml configuration file."
@@ -27,9 +31,12 @@ inputs:
     required: false
     default: "markdown"
   github-comment:
-    description: "Post or update a sticky pull request comment with the Markdown review."
+    description: |
+      Post or update a sticky pull request comment with the Markdown review: 'auto', 'true' or 'false'.
+      'auto' posts it unless this run pushed to a review server (push-url) that posts its own comment for the review.
+      'true' always posts it and 'false' never does. A comment the action posted earlier stays on the pull request.
     required: false
-    default: "true"
+    default: "auto"
   github-token:
     description: "GitHub token used to upsert the sticky PR comment (needs pull-requests: write)."
     required: false
@@ -63,7 +70,7 @@ inputs:
     required: false
     default: ""
   version:
-    description: "Optional release version to download (e.g. '0.1.0' or 'v0.1.0'). When empty, downloads the verified release binary for a tagged action ref (e.g. @v0.1.0), uses a preinstalled lutine binary, or builds from the action repository."
+    description: "Optional release version to download (e.g. '0.1.0' or 'v0.1.0'). When empty, downloads the verified release binary for a tagged action ref (e.g. @v0.1.0), uses a preinstalled lutine binary, or builds from the action repository. The binary must be at least as new as the action."
     required: false
     default: ""
 
@@ -258,48 +265,140 @@ runs:
         set -euo pipefail
         shopt -s nullglob globstar
 
-        # Expand space-separated paths and globs into PLAN_FILES array.
-        PLAN_FILES=()
-        read -r -a PATTERNS <<< "${INPUT_PLANS}"
-        for pat in "${PATTERNS[@]}"; do
+        fail() {
+          echo "::error::$1"
+          exit 1
+        }
+
+        case "${INPUT_GITHUB_COMMENT}" in
+          auto|true|false) ;;
+          *) fail "Invalid github-comment input '${INPUT_GITHUB_COMMENT}' (expected auto, true, or false)." ;;
+        esac
+
+        contains() { # <item> <list...>
+          local item="$1" other
+          shift
+          for other in "$@"; do
+            if [[ "${other}" == "${item}" ]]; then return 0; fi
+          done
+          return 1
+        }
+
+        # Sets MATCHES to the files a path or glob stands for.
+        match_files() {
+          local IFS="" # no word splitting: spaces belong to the path
           # shellcheck disable=SC2206
-          matches=( $pat )
-          if [[ ${#matches[@]} -eq 0 ]]; then
-            echo "::error::Plan pattern '${pat}' matched no files."
-            exit 1
+          MATCHES=( $1 )
+          if [[ ${#MATCHES[@]} -eq 1 && ! -e "${MATCHES[0]}" ]]; then
+            MATCHES=()
           fi
-          PLAN_FILES+=( "${matches[@]}" )
+          # Read as a glob, a file called "plan[1].json" does not match itself.
+          if [[ -e "$1" ]] && ! contains "$1" "${MATCHES[@]}"; then
+            MATCHES+=( "$1" )
+          fi
+        }
+
+        # Sets MATCHES for an entry, and PREFIX to "name=" if it is name=path.
+        # Ambiguous entries fail: a pull request can add a file with any name, and must not be able to
+        # redirect an entry away from the plan it was written for.
+        resolve_entry() {
+          local entry="$1" file
+          local -a as_written
+          PREFIX=""
+          match_files "${entry}"
+          if [[ "${entry}" != *=* || "${entry}" == ./* || "${entry}" == /* ]]; then
+            return 0
+          fi
+          as_written=( "${MATCHES[@]}" )
+          match_files "${entry#*=}"
+          if [[ ${#as_written[@]} -eq 0 ]]; then
+            PREFIX="${entry%%=*}="
+            return 0
+          fi
+          for file in "${MATCHES[@]}"; do
+            if ! contains "${file}" "${as_written[@]}"; then
+              fail "Plan entry '${entry}' is ambiguous: '${as_written[0]}' and '${file}' both exist. Write './${entry}' for the path, or rename one of them."
+            fi
+          done
+          MATCHES=( "${as_written[@]}" )
+        }
+
+        ENTRIES=()
+        while IFS= read -r line; do
+          if [[ "${line}" == *[![:space:]]* ]]; then
+            ENTRIES+=( "${line}" )
+          fi
+        done <<< "${INPUT_PLANS}"
+
+        if [[ ${#ENTRIES[@]} -eq 0 ]]; then
+          fail "The plans input is empty."
+        elif [[ ${#ENTRIES[@]} -eq 1 ]]; then
+          read -r -a WORDS <<< "${ENTRIES[0]}"
+          resolve_entry "${ENTRIES[0]}"
+          if [[ ${#MATCHES[@]} -eq 0 ]]; then
+            ENTRIES=( "${WORDS[@]}" )
+          elif [[ ${#WORDS[@]} -gt 1 ]]; then
+            for word in "${WORDS[@]}"; do
+              resolve_entry "${word}"
+              if [[ ${#MATCHES[@]} -gt 0 ]]; then
+                fail "The plans input '${ENTRIES[0]}' is ambiguous: it matches a file as a whole, and so does '${word}' in it. Put each plan on its own line, or write '?' for a space in a file name."
+              fi
+            done
+          fi
+        fi
+
+        NAMED_PLANS=()
+        PLAN_FILES=()
+        for entry in "${ENTRIES[@]}"; do
+          resolve_entry "${entry}"
+          if [[ ${#MATCHES[@]} -eq 0 ]]; then
+            fail "Plan pattern '${entry}' matched no files."
+          elif [[ -z "${PREFIX}" ]]; then
+            PLAN_FILES+=( "${MATCHES[@]}" )
+          elif [[ ${#MATCHES[@]} -eq 1 ]]; then
+            NAMED_PLANS+=( --plan "${PREFIX}${MATCHES[0]}" )
+          else
+            fail "Plan entry '${entry}' must match exactly one file, but matched ${#MATCHES[@]}."
+          fi
         done
 
-        COMMON_ARGS=(
+        # Prints a field of the JSON on stdin, or nothing if it is missing, null or false.
+        json_field() {
+          if command -v jq >/dev/null 2>&1; then
+            jq -r --arg path "$1" 'getpath($path / ".") // empty'
+          else
+            # -I: do not import a json.py from the checked-out repository.
+            python3 -I -c 'import functools, json, sys; v = functools.reduce(lambda d, k: d.get(k) or {}, sys.argv[1].split("."), json.load(sys.stdin.buffer)); print("true" if v is True else v or "")' "$1"
+          fi
+        }
+
+        BUILD_ARGS=(
           --repo "${GITHUB_REPOSITORY}"
           --commit "${HEAD_SHA:-${GITHUB_SHA}}"
           --runner "github-actions"
         )
         if [[ -n "${PR_NUMBER}" ]]; then
-          COMMON_ARGS+=( --pr "${PR_NUMBER}" )
+          BUILD_ARGS+=( --pr "${PR_NUMBER}" )
         fi
         if [[ -n "${PR_AUTHOR}" ]]; then
-          COMMON_ARGS+=( --author "${PR_AUTHOR}" )
-        fi
-        if [[ -n "${INPUT_CONFIG}" ]]; then
-          COMMON_ARGS+=( --config "${INPUT_CONFIG}" )
+          BUILD_ARGS+=( --author "${PR_AUTHOR}" )
         fi
         if [[ "${INPUT_PARANOID}" == "true" ]]; then
-          COMMON_ARGS+=( --paranoid )
+          BUILD_ARGS+=( --paranoid )
         fi
 
+        # Build the bundle once. Everything after this renders the same bundle, not the plans.
         JSON_OUT="${INPUT_JSON_OUT:-bundle.v1.json}"
-        mkdir -p "$(dirname "${JSON_OUT}")"
-        "${BIN}" render "${COMMON_ARGS[@]}" --fail-on none --format json --out "${JSON_OUT}" "${PLAN_FILES[@]}"
-
-        if command -v jq >/dev/null 2>&1; then
-          MAX_RISK="$(jq -r '.summary.max_risk // "low"' "${JSON_OUT}")"
-          PLAN_HASH="$(jq -r '.plan_hash // ""' "${JSON_OUT}")"
-        else
-          MAX_RISK="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d.get("summary",{}).get("max_risk","low"))' "${JSON_OUT}")"
-          PLAN_HASH="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d.get("plan_hash",""))' "${JSON_OUT}")"
+        BUNDLE_ARGS=( --bundle "${JSON_OUT}" )
+        if [[ -n "${INPUT_CONFIG}" ]]; then
+          BUILD_ARGS+=( --config "${INPUT_CONFIG}" )
+          BUNDLE_ARGS+=( --config "${INPUT_CONFIG}" )
         fi
+        mkdir -p "$(dirname "${JSON_OUT}")"
+        "${BIN}" render "${BUILD_ARGS[@]}" --fail-on none --format json --out "${JSON_OUT}" "${NAMED_PLANS[@]}" -- "${PLAN_FILES[@]}"
+
+        MAX_RISK="$(json_field summary.max_risk < "${JSON_OUT}")"
+        PLAN_HASH="$(json_field plan_hash < "${JSON_OUT}")"
 
         echo "max-risk=${MAX_RISK}" >> "$GITHUB_OUTPUT"
         echo "plan-hash=${PLAN_HASH}" >> "$GITHUB_OUTPUT"
@@ -308,13 +407,14 @@ runs:
         HTML_OUT="${INPUT_HTML_OUT}"
         if [[ -n "${HTML_OUT}" ]]; then
           mkdir -p "$(dirname "${HTML_OUT}")"
-          "${BIN}" render "${COMMON_ARGS[@]}" --fail-on none --format html --out "${HTML_OUT}" "${PLAN_FILES[@]}"
+          "${BIN}" render "${BUNDLE_ARGS[@]}" --fail-on none --format html --out "${HTML_OUT}"
           echo "html-file=${HTML_OUT}" >> "$GITHUB_OUTPUT"
         else
           echo "html-file=" >> "$GITHUB_OUTPUT"
         fi
 
         VIEW_URL="${INPUT_VIEW_URL}"
+        SERVER_COMMENTS=""
         if [[ -n "${INPUT_PUSH_URL}" ]]; then
           PUSH_ARGS=( --server "${INPUT_PUSH_URL}" --bundle "${JSON_OUT}" --fail-on none )
           if [[ "${INPUT_PUSH_OIDC}" == "true" ]]; then
@@ -325,19 +425,30 @@ runs:
           fi
           PUSH_OUT="$("${BIN}" push "${PUSH_ARGS[@]}")"
           echo "${PUSH_OUT}"
-          if [[ -z "${VIEW_URL}" ]] && command -v jq >/dev/null 2>&1; then
-            PUSH_VIEW_URL="$(printf '%s' "${PUSH_OUT}" | jq -r '.view_url // empty' 2>/dev/null || true)"
-            if [[ -n "${PUSH_VIEW_URL}" ]]; then
-              VIEW_URL="${PUSH_VIEW_URL}"
-            fi
+          if [[ -z "${VIEW_URL}" ]]; then
+            VIEW_URL="$(json_field view_url <<< "${PUSH_OUT}")"
           fi
+          SERVER_COMMENTS="$(json_field reports_to_github <<< "${PUSH_OUT}")"
         fi
 
-        FINAL_ARGS=( "${COMMON_ARGS[@]}" --format "${INPUT_FORMAT}" )
+        FINAL_ARGS=( "${BUNDLE_ARGS[@]}" --format "${INPUT_FORMAT}" )
         if [[ -n "${VIEW_URL}" ]]; then
           FINAL_ARGS+=( --view-url "${VIEW_URL}" )
         fi
-        if [[ "${INPUT_GITHUB_COMMENT}" == "true" && -n "${PR_NUMBER}" && -n "${INPUT_GITHUB_TOKEN}" ]]; then
+
+        NO_COMMENT=""
+        if [[ "${INPUT_GITHUB_COMMENT}" == "false" ]]; then
+          NO_COMMENT="github-comment is false"
+        elif [[ -z "${PR_NUMBER}" ]]; then
+          NO_COMMENT="this run does not belong to a pull request"
+        elif [[ -z "${INPUT_GITHUB_TOKEN}" ]]; then
+          NO_COMMENT="github-token is empty"
+        elif [[ "${INPUT_GITHUB_COMMENT}" == "auto" && "${SERVER_COMMENTS}" == "true" ]]; then
+          NO_COMMENT="the review server posts its own (set github-comment to true to post both)"
+        fi
+        if [[ -n "${NO_COMMENT}" ]]; then
+          echo "Pull request comment skipped: ${NO_COMMENT}."
+        else
           export GITHUB_TOKEN="${INPUT_GITHUB_TOKEN}"
           FINAL_ARGS+=(
             --github-comment
@@ -350,7 +461,7 @@ runs:
 
         MD_TMP="${RUNNER_TEMP}/lutine-summary.out"
         set +e
-        "${BIN}" render "${FINAL_ARGS[@]}" "${PLAN_FILES[@]}" > "${MD_TMP}"
+        "${BIN}" render "${FINAL_ARGS[@]}" > "${MD_TMP}"
         EXIT_CODE=$?
         set -e
 

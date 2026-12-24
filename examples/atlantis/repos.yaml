@@ -1,7 +1,6 @@
 # Atlantis server-side repository configuration (`--repo-config=/etc/atlantis/repos.yaml`)
-# Zero-fork integration: runs `lutine` as a post-plan step and uses a template override
-# to render only the compact, scrubbed, semantically diffed block between
-# `<!-- LUTINE_START -->` and `<!-- LUTINE_END -->`.
+# Zero-fork integration: runs `lutine` as the last plan step. It prints a compact, scrubbed, semantically diffed
+# review between `<!-- LUTINE_START -->` and `<!-- LUTINE_END -->`.
 
 repos:
   - id: /.*/
@@ -21,7 +20,7 @@ workflows:
         - plan
         # Convert the binary plan file to JSON in memory and pipe directly to lutine.
         # Raw plan JSON never leaves the Atlantis runner; secrets are masked before printing.
-        # Replace `tofu` with `terraform` if using Terraform CLI.
+        # Replace `tofu` with `terraform` unless Atlantis itself plans with OpenTofu (`--tf-distribution=opentofu`).
         - run: |
             tofu show -json "$PLANFILE" | lutine render \
               --project "${PROJECT_NAME:-$REPO_REL_DIR}" \
@@ -34,25 +33,5 @@ workflows:
       steps:
         - apply
 
-# Optional: override Atlantis's plan comment template to extract the compact Lutine block
-# instead of posting raw multi-megabyte `tofu plan` output.
-# Save the snippet below in your Atlantis template overrides config or under `template_overrides`
-# (supported in Atlantis >= v0.27 via `--repo-config` / server template overrides):
-#
-# templates:
-#   plan_success_unwrapped: |
-#     {{- $start := "<!-- LUTINE_START -->" -}}
-#     {{- $end := "<!-- LUTINE_END -->" -}}
-#     {{- if and (contains $start .TerraformOutput) (contains $end .TerraformOutput) -}}
-#     {{- $afterStart := index (split $start .TerraformOutput) 1 -}}
-#     {{- index (split $end $afterStart) 0 -}}
-#     {{- else -}}
-#     ```diff
-#     {{ .TerraformOutput }}
-#     ```
-#     {{- end }}
-#
-#     * :arrow_forward: To **apply** this plan, comment:
-#         * `{{ .ApplyCmd }}`
-#     * :put_litter_in_its_place: To **delete** this plan and lock, comment:
-#         * `{{ .PlanDeleteCmd }}`
+# To show only the review in the plan comment, also install lutine.tmpl from this directory and start Atlantis with
+# `--markdown-template-overrides-dir`. See README.md.

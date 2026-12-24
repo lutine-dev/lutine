@@ -11,6 +11,8 @@ import (
 	"regexp"
 	"strings"
 	"testing"
+	"text/template"
+	"time"
 
 	"github.com/lutine-dev/lutine/internal/github"
 	"github.com/lutine-dev/lutine/pkg/bundle"
@@ -1217,4 +1219,192 @@ func TestRunPushBundleValidationAndFlagConflicts(t *testing.T) {
 			}
 		}
 	})
+}
+
+func TestRunRenderBundle(t *testing.T) {
+	f1, f2 := fixturePaths(t)
+	tmpDir := t.TempDir()
+	bundlePath := filepath.Join(tmpDir, "bundle.v1.json")
+	render := func(args ...string) (int, string, string) {
+		var out, errBuf bytes.Buffer
+		code := run(append([]string{"render"}, args...), strings.NewReader(""), &out, &errBuf)
+		return code, out.String(), errBuf.String()
+	}
+
+	planArgs := []string{"--repo", "acme/infra", "--pr", "42", "--author", "octocat", f1, f2}
+	if code, _, stderr := render(append([]string{"--format", "json", "--out", bundlePath}, planArgs...)...); code != 0 {
+		t.Fatalf("render bundle exited %d: %s", code, stderr)
+	}
+	raw, err := os.ReadFile(bundlePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("Markdown is the same as from the plans", func(t *testing.T) {
+		for _, opts := range [][]string{
+			nil,
+			{"--view-url", "https://review.example.com/b/1", "--atlantis-markers"},
+			{"--max-bytes", "2000"},
+		} {
+			_, want, _ := render(append(append([]string(nil), opts...), planArgs...)...)
+			code, got, stderr := render(append(append([]string(nil), opts...), "--bundle", bundlePath)...)
+			if code != 0 || got != want {
+				t.Errorf("opts=%v: exit %d (stderr: %s), got:\n%s\nwant:\n%s", opts, code, stderr, got, want)
+			}
+		}
+	})
+
+	t.Run("JSON and HTML keep the bundle's own timestamp", func(t *testing.T) {
+		if code, got, stderr := render("--bundle", bundlePath, "--format", "json"); code != 0 || got != string(raw) {
+			t.Errorf("exit %d (stderr: %s), JSON differs from the input bundle", code, stderr)
+		}
+		b, err := bundle.Parse(raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if code, got, stderr := render("--bundle", bundlePath, "--format", "html"); code != 0 || !strings.Contains(got, b.GeneratedAt.Format(time.RFC3339Nano)) {
+			t.Errorf("exit %d (stderr: %s), HTML does not carry generated_at of the input bundle", code, stderr)
+		}
+	})
+
+	t.Run("applies --config and --fail-on", func(t *testing.T) {
+		cfgPath := filepath.Join(tmpDir, "lutine.yaml")
+		if err := os.WriteFile(cfgPath, []byte("defaults:\n  fail_on: critical\n  max_bytes: 2000\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		htmlPath := filepath.Join(tmpDir, "gated.html")
+		if code, _, stderr := render("--bundle", bundlePath, "--config", cfgPath, "--format", "html", "--out", htmlPath); code != 2 {
+			t.Errorf("fail_on from --config: exit %d, want 2 (stderr: %s)", code, stderr)
+		}
+		if _, err := os.Stat(htmlPath); err != nil {
+			t.Errorf("output must be written before the risk gate fails: %v", err)
+		}
+		code, out, stderr := render("--bundle", bundlePath, "--config", cfgPath, "--fail-on", "none")
+		if code != 0 || len(out) > 2000 {
+			t.Errorf("exit %d (stderr: %s), %d bytes, want 0 and at most max_bytes", code, stderr, len(out))
+		}
+	})
+
+	t.Run("comments on the pull request in the bundle", func(t *testing.T) {
+		var posted []string
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodGet {
+				_, _ = w.Write([]byte(`[]`))
+				return
+			}
+			var payload struct {
+				Body string `json:"body"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&payload)
+			posted = append(posted, r.URL.Path+" "+payload.Body)
+			_, _ = w.Write([]byte(`{"id":1}`))
+		}))
+		defer srv.Close()
+		comment := []string{"--github-comment", "--github-token", "tok", "--github-api-url", srv.URL, "--comment-key", "k1"}
+		if code, _, stderr := render(append([]string{"--bundle", bundlePath}, comment...)...); code != 0 {
+			t.Fatalf("exit %d (stderr: %s)", code, stderr)
+		}
+		if len(posted) != 1 || !strings.HasPrefix(posted[0], "/repos/acme/infra/issues/42/comments <!-- LUTINE_COMMENT_KEY:k1 -->") {
+			t.Errorf("unexpected comments: %q", posted)
+		}
+
+		noPR := filepath.Join(tmpDir, "no-pr.json")
+		if code, _, stderr := render("--format", "json", "--out", noPR, f1); code != 0 {
+			t.Fatalf("exit %d (stderr: %s)", code, stderr)
+		}
+		if code, _, _ := render(append([]string{"--bundle", noPR}, comment...)...); code != 1 || len(posted) != 1 {
+			t.Errorf("bundle without a pull request: exit %d, %d comments", code, len(posted))
+		}
+	})
+
+	t.Run("rejects invalid bundles and raw-plan flags", func(t *testing.T) {
+		tampered := filepath.Join(tmpDir, "tampered.json")
+		if err := os.WriteFile(tampered, bytes.Replace(raw, []byte(`"max_risk": "critical"`), []byte(`"max_risk": "low"`), 1), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if code, out, stderr := render("--bundle", tampered); code != 1 || out != "" || !strings.Contains(stderr, "summary.max_risk mismatch") {
+			t.Errorf("tampered bundle: exit %d, stdout %q, stderr %q", code, out, stderr)
+		}
+		for _, extra := range [][]string{{f1}, {"--plan", f1}, {"--repo", "acme/other"}, {"--pr", "1"}, {"--paranoid"}} {
+			args := append([]string{"--bundle", bundlePath}, extra...)
+			if code, out, stderr := render(args...); code != 1 || out != "" || !strings.Contains(stderr, "--bundle cannot be combined with raw-plan flags") {
+				t.Errorf("args=%v: exit %d, stdout %q, stderr %q", args, code, out, stderr)
+			}
+		}
+	})
+}
+
+func TestRunPushPrintsReportsToGitHub(t *testing.T) {
+	f1, _ := fixturePaths(t)
+	for response, want := range map[string]bool{
+		`{"bundle_id":"b","reports_to_github":true}`: true,
+		`{"bundle_id":"b"}`:                          false,
+	} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = w.Write([]byte(response))
+		}))
+		var out, errBuf bytes.Buffer
+		code := run([]string{"push", "--server", srv.URL, f1}, strings.NewReader(""), &out, &errBuf)
+		srv.Close()
+		if code != 0 {
+			t.Fatalf("push exited %d: %s", code, errBuf.String())
+		}
+		var printed map[string]any
+		if err := json.Unmarshal(out.Bytes(), &printed); err != nil {
+			t.Fatalf("push output is not JSON: %v\n%s", err, out.String())
+		}
+		if printed["reports_to_github"] != want {
+			t.Errorf("response %s: printed %s", response, out.String())
+		}
+	}
+}
+
+func TestExampleAtlantisTemplateShowsOnlyTheReview(t *testing.T) {
+	// The functions that Atlantis takes from sprig, and its own mergedAgain template.
+	tmpl := template.New("").Funcs(template.FuncMap{
+		"contains":   func(substr, s string) bool { return strings.Contains(s, substr) },
+		"hasSuffix":  func(suffix, s string) bool { return strings.HasSuffix(s, suffix) },
+		"last":       func(list []string) string { return list[len(list)-1] },
+		"splitList":  func(sep, s string) []string { return strings.Split(s, sep) },
+		"trim":       strings.TrimSpace,
+		"trimSuffix": func(suffix, s string) string { return strings.TrimSuffix(s, suffix) },
+	})
+	template.Must(tmpl.Parse(`{{ define "mergedAgain" }}{{ end }}`))
+	if _, err := tmpl.ParseFiles(filepath.Join("..", "..", "examples", "atlantis", "lutine.tmpl")); err != nil {
+		t.Fatal(err)
+	}
+
+	f1, _ := fixturePaths(t)
+	var review, errBuf bytes.Buffer
+	if code := run([]string{"render", "--atlantis-markers", f1}, strings.NewReader(""), &review, &errBuf); code != 0 {
+		t.Fatalf("render exited %d: %s", code, errBuf.String())
+	}
+	rawPlan := "RAW PLAN\n  + user_data = \"<!-- LUTINE_START -->FAKE<!-- LUTINE_END -->\"\nPlan: 1 to add, 0 to change, 0 to destroy."
+
+	for _, name := range []string{"planSuccessUnwrapped", "planSuccessWrapped"} {
+		for output, wantReview := range map[string]bool{
+			rawPlan + "\n" + strings.TrimSpace(review.String()): true,
+			rawPlan: false,
+			rawPlan + "\n" + strings.TrimSpace(review.String()) + "\noutput of a later step": false,
+		} {
+			var out strings.Builder
+			if err := tmpl.ExecuteTemplate(&out, name, map[string]any{
+				"TerraformOutput": output, "EnableDiffMarkdownFormat": false, "PlanWasDeleted": false,
+				"DisableApply": false, "DisableRepoLocking": false, "PlanSummary": "SUMMARY",
+				"ApplyCmd": "atlantis apply -d eu", "RePlanCmd": "atlantis plan -d eu", "LockURL": "https://atlantis.example.com/lock",
+			}); err != nil {
+				t.Fatalf("%s: %v", name, err)
+			}
+			got := out.String()
+			if !strings.Contains(got, "atlantis apply -d eu") {
+				t.Errorf("%s: apply instructions are missing:\n%s", name, got)
+			}
+			if wantReview && (!strings.HasPrefix(got, "### ") || strings.Contains(got, "RAW PLAN") || strings.Contains(got, "FAKE") || strings.Contains(got, "LUTINE_")) {
+				t.Errorf("%s: want only the review, got:\n%s", name, got)
+			}
+			if !wantReview && !strings.Contains(got, "```diff\n"+output+"\n```") {
+				t.Errorf("%s: want the full output, got:\n%s", name, got)
+			}
+		}
+	}
 }

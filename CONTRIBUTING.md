@@ -16,7 +16,7 @@ See <https://developercertificate.org/> for the full text of the DCO.
 
 ## Development Setup
 
-Requirements: Go 1.25+.
+Requirements: Go 1.26+. The tests for `action.yml` also use Bash, `jq` and `python3`, and skip what is not installed.
 
 ```bash
 # Run formatting check

@@ -14,9 +14,11 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/lutine-dev/lutine/pkg/bundle"
 	"gopkg.in/yaml.v3"
@@ -75,6 +77,11 @@ type actionRunResult struct {
 
 func runActionReviewStep(t *testing.T, binPath, script string, envOverrides map[string]string) actionRunResult {
 	t.Helper()
+	return runActionReviewStepIn(t, filepath.Join("..", ".."), binPath, script, envOverrides)
+}
+
+func runActionReviewStepIn(t *testing.T, dir, binPath, script string, envOverrides map[string]string) actionRunResult {
+	t.Helper()
 	workDir := t.TempDir()
 	runnerTemp := filepath.Join(workDir, "runner-temp")
 	if err := os.MkdirAll(runnerTemp, 0o755); err != nil {
@@ -121,7 +128,7 @@ func runActionReviewStep(t *testing.T, binPath, script string, envOverrides map[
 	}
 
 	cmd := exec.Command("bash", "-c", script)
-	cmd.Dir = filepath.Join("..", "..")
+	cmd.Dir = dir
 	cmd.Env = append([]string(nil), os.Environ()...)
 	for k, v := range envMap {
 		cmd.Env = append(cmd.Env, k+"="+v)
@@ -346,6 +353,409 @@ func TestCompositeActionReviewStepCriticalPlanAndOverrides(t *testing.T) {
 			t.Errorf("expected view_url from push response in step summary")
 		}
 	})
+}
+
+// pathWithOnly returns a PATH that holds the review step's external commands and nothing else.
+func pathWithOnly(t *testing.T, commands ...string) string {
+	t.Helper()
+	dir := t.TempDir()
+	for _, name := range append([]string{"cat", "dirname", "mkdir"}, commands...) {
+		target, err := exec.LookPath(name)
+		if err != nil {
+			if os.Getenv("CI") != "" {
+				t.Fatalf("%s must be installed in CI: %v", name, err)
+			}
+			t.Skipf("%s not available", name)
+		}
+		if err := os.Symlink(target, filepath.Join(dir, name)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return dir
+}
+
+func TestCompositeActionReadsJSONWithAndWithoutJQ(t *testing.T) {
+	if _, err := exec.LookPath("bash"); err != nil {
+		t.Skip("bash not available")
+	}
+	script := loadActionReviewScript(t)
+	binPath := buildTestBinary(t)
+
+	// The checked-out repository is the working directory, and must not be able to run code in the action.
+	workspace := t.TempDir()
+	plan, err := os.ReadFile(filepath.Join("..", "..", "testdata", "prod-eu-west-1.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, content := range map[string]string{
+		"plan.json": string(plan),
+		"json.py":   "raise SystemExit('imported json.py from the workspace')\n",
+	} {
+		if err := os.WriteFile(filepath.Join(workspace, name), []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/v1/bundles" {
+			t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+		}
+		_, _ = w.Write([]byte(`{"bundle_id":"bnd_42","view_url":"https://review.example.com/b/bnd_42?a=1&b=é","status":"accepted","reports_to_github":true}`))
+	}))
+	defer srv.Close()
+
+	for _, tool := range []string{"jq", "python3"} {
+		t.Run(tool, func(t *testing.T) {
+			env := map[string]string{
+				"PATH":                 pathWithOnly(t, tool),
+				"INPUT_PLANS":          "plan.json",
+				"INPUT_PUSH_URL":       srv.URL,
+				"INPUT_GITHUB_COMMENT": "auto",
+				"INPUT_GITHUB_TOKEN":   "test-tok",
+				"GITHUB_API_URL":       srv.URL,
+				"PR_NUMBER":            "42",
+			}
+			res := runActionReviewStepIn(t, workspace, binPath, script, env)
+			if res.exitCode != 0 {
+				t.Fatalf("exit %d\nstdout: %s\nstderr: %s", res.exitCode, res.stdout, res.stderr)
+			}
+			if res.outputs["max-risk"] != "high" || !bundle.IsValidSHA256Digest(res.outputs["plan-hash"]) {
+				t.Errorf("max-risk=%q plan-hash=%q", res.outputs["max-risk"], res.outputs["plan-hash"])
+			}
+			if !strings.Contains(res.summary, "(https://review.example.com/b/bnd_42?a=1&b=é)") {
+				t.Errorf("view_url from the push response is not in the step summary:\n%s", res.summary)
+			}
+			if !strings.Contains(res.stdout, "Pull request comment skipped: the review server posts its own") {
+				t.Errorf("reports_to_github was not read:\n%s", res.stdout)
+			}
+
+			env["INPUT_VIEW_URL"] = "https://example.com/mine"
+			res = runActionReviewStepIn(t, workspace, binPath, script, env)
+			if !strings.Contains(res.summary, "(https://example.com/mine)") || strings.Contains(res.summary, "bnd_42") {
+				t.Errorf("view-url input must win over the push response:\n%s", res.summary)
+			}
+		})
+	}
+}
+
+func TestCompositeActionRendersOneBundle(t *testing.T) {
+	if _, err := exec.LookPath("bash"); err != nil {
+		t.Skip("bash not available")
+	}
+	res := runActionReviewStep(t, buildTestBinary(t), loadActionReviewScript(t), map[string]string{
+		"INPUT_PLANS":  "testdata/*.json",
+		"INPUT_FORMAT": "json",
+	})
+	if res.exitCode != 0 {
+		t.Fatalf("exit %d (stderr: %s)", res.exitCode, res.stderr)
+	}
+	raw, err := os.ReadFile(res.jsonPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := bundle.Parse(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	html, err := os.ReadFile(res.htmlPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stamp := b.GeneratedAt.Format(time.RFC3339Nano)
+	if !strings.Contains(string(html), stamp) {
+		t.Errorf("HTML review was not rendered from the bundle generated at %s", stamp)
+	}
+	if !strings.Contains(res.stdout, string(raw)) {
+		t.Errorf("primary output differs from %s", res.jsonPath)
+	}
+}
+
+func TestCompositeActionGitHubCommentInput(t *testing.T) {
+	if _, err := exec.LookPath("bash"); err != nil {
+		t.Skip("bash not available")
+	}
+	script := loadActionReviewScript(t)
+	binPath := buildTestBinary(t)
+
+	raw, err := os.ReadFile(filepath.Join("..", "..", "action.yml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc struct {
+		Inputs map[string]struct {
+			Default string `yaml:"default"`
+		} `yaml:"inputs"`
+	}
+	if err := yaml.Unmarshal(raw, &doc); err != nil {
+		t.Fatal(err)
+	}
+	if got := doc.Inputs["github-comment"].Default; got != "auto" {
+		t.Errorf("github-comment default = %q, want auto", got)
+	}
+
+	const (
+		noPush     = ""
+		oldServer  = `{"bundle_id":"b","view_url":"https://review.example.com/b/b","status":"accepted"}`
+		notPosting = `{"bundle_id":"b","view_url":"https://review.example.com/b/b","status":"accepted","reports_to_github":false}`
+		posting    = `{"bundle_id":"b","view_url":"https://review.example.com/b/b","status":"accepted","reports_to_github":true}`
+	)
+	cases := []struct {
+		name, input, server, pr, token string
+		wantComments                   int
+		wantSkipped                    string
+	}{
+		{"auto without a server", "auto", noPush, "42", "tok", 1, ""},
+		{"auto with an older server", "auto", oldServer, "42", "tok", 1, ""},
+		{"auto with a server that does not comment", "auto", notPosting, "42", "tok", 1, ""},
+		{"auto with a server that comments", "auto", posting, "42", "tok", 0, "the review server posts its own"},
+		{"true with a server that comments", "true", posting, "42", "tok", 1, ""},
+		{"false without a server", "false", noPush, "42", "tok", 0, "github-comment is false"},
+		{"false with an older server", "false", oldServer, "42", "tok", 0, "github-comment is false"},
+		{"no pull request", "auto", noPush, "", "tok", 0, "does not belong to a pull request"},
+		{"no token", "true", noPush, "42", "", 0, "github-token is empty"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			comments := 0
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case r.URL.Path == "/api/v1/bundles":
+					_, _ = w.Write([]byte(tc.server))
+				case r.Method == http.MethodGet:
+					_, _ = w.Write([]byte(`[]`))
+				default:
+					comments++
+					_, _ = w.Write([]byte(`{"id":1}`))
+				}
+			}))
+			defer srv.Close()
+			env := map[string]string{
+				"INPUT_PLANS":          "testdata/prod-eu-west-1.json",
+				"INPUT_GITHUB_COMMENT": tc.input,
+				"INPUT_GITHUB_TOKEN":   tc.token,
+				"GITHUB_API_URL":       srv.URL,
+				"PR_NUMBER":            tc.pr,
+			}
+			if tc.server != noPush {
+				env["INPUT_PUSH_URL"] = srv.URL
+			}
+			res := runActionReviewStep(t, binPath, script, env)
+			if res.exitCode != 0 {
+				t.Fatalf("exit %d (stderr: %s)", res.exitCode, res.stderr)
+			}
+			if comments != tc.wantComments {
+				t.Errorf("posted %d comments, want %d", comments, tc.wantComments)
+			}
+			lines := strings.Count(res.stdout, "Pull request comment skipped: ")
+			if tc.wantSkipped == "" && lines != 0 {
+				t.Errorf("unexpected skip line:\n%s", res.stdout)
+			}
+			if tc.wantSkipped != "" && (lines != 1 || !strings.Contains(res.stdout, tc.wantSkipped)) {
+				t.Errorf("want one skip line with %q, got:\n%s", tc.wantSkipped, res.stdout)
+			}
+		})
+	}
+
+	for _, value := range []string{"", "yes", "True"} {
+		res := runActionReviewStep(t, binPath, script, map[string]string{
+			"INPUT_PLANS":          "testdata/prod-eu-west-1.json",
+			"INPUT_GITHUB_COMMENT": value,
+		})
+		if res.exitCode != 1 || !strings.Contains(res.stdout, "::error::Invalid github-comment input '"+value+"'") {
+			t.Errorf("github-comment %q: exit %d, stdout: %s", value, res.exitCode, res.stdout)
+		}
+		if _, err := os.Stat(res.jsonPath); err == nil {
+			t.Errorf("github-comment %q: must fail before rendering", value)
+		}
+	}
+}
+
+func TestCompositeActionPlansInput(t *testing.T) {
+	if _, err := exec.LookPath("bash"); err != nil {
+		t.Skip("bash not available")
+	}
+	script := loadActionReviewScript(t)
+	binPath := buildTestBinary(t)
+
+	cases := []struct {
+		name      string
+		files     []string
+		plans     string
+		want      map[string]string // project name -> file
+		wantError string
+	}{
+		{
+			name:  "single line of paths and globs",
+			files: []string{"eu.json", "out/a.json", "out/b.json"},
+			plans: "eu.json  out/*.json",
+			want:  map[string]string{"eu": "eu.json", "a": "out/a.json", "b": "out/b.json"},
+		},
+		{
+			name:  "single line in a block scalar",
+			files: []string{"eu.json", "us.json"},
+			plans: "eu.json us.json\n",
+			want:  map[string]string{"eu": "eu.json", "us": "us.json"},
+		},
+		{
+			name:  "single line that names a file with spaces",
+			files: []string{"my plans/prod eu.json"},
+			plans: "my plans/prod eu.json",
+			want:  map[string]string{"prod eu": "my plans/prod eu.json"},
+		},
+		{
+			name:  "single line of named plans",
+			files: []string{"eu/plan.json", "us/plan.json"},
+			plans: "eu=eu/plan.json us=us/plan.json",
+			want:  map[string]string{"eu": "eu/plan.json", "us": "us/plan.json"},
+		},
+		{
+			name:  "every line of a multi-line value",
+			files: []string{"my plans/prod eu.json", "my plans/prod us.json", "eu/plan.json", "us/plan.json", "deep/x/y/z.json"},
+			plans: "\nmy plans/*.json\n\n  \nprod eu 2=eu/plan.json\nus=us/*.json\ndeep/**/*.json\n",
+			want: map[string]string{
+				"prod eu": "my plans/prod eu.json", "prod us": "my plans/prod us.json",
+				"prod eu 2": "eu/plan.json", "us": "us/plan.json", "z": "deep/x/y/z.json",
+			},
+		},
+		{
+			name:  "file names with glob characters are not expanded again",
+			files: []string{"out/*.json", "out/a b?.json", "out/[ab].json", "other/x.json"},
+			plans: "out/*.json\nother/x.json",
+			want: map[string]string{
+				"*": "out/*.json", "a b?": "out/a b?.json", "[ab]": "out/[ab].json", "x": "other/x.json",
+			},
+		},
+		{
+			name:  "a file name that does not match itself as a glob",
+			files: []string{"plan[1].json", "plan1.json"},
+			plans: "plan[1].json",
+			want:  map[string]string{"plan[1]": "plan[1].json", "plan1": "plan1.json"},
+		},
+		{
+			name:  "a directory with an equals sign is a path",
+			files: []string{"env=prod/eu.json", "env=dev/us.json"},
+			plans: "env=prod/eu.json\nenv=dev/*.json",
+			want:  map[string]string{"eu": "env=prod/eu.json", "us": "env=dev/us.json"},
+		},
+		{
+			name:  "a glob over directories with an equals sign is a path",
+			files: []string{"env=prod/eu.json", "env=dev/us.json"},
+			plans: "env=*/*.json",
+			want:  map[string]string{"eu": "env=prod/eu.json", "us": "env=dev/us.json"},
+		},
+		{
+			name:  "a named plan in a directory with an equals sign",
+			files: []string{"env=prod/plan.json", "env=dev/plan.json"},
+			plans: "prod=env=prod/plan.json\ndev=env=dev/plan.json",
+			want:  map[string]string{"prod": "env=prod/plan.json", "dev": "env=dev/plan.json"},
+		},
+		{
+			name:  "./ marks a path",
+			files: []string{"eu=out/a.json", "out/a.json"},
+			plans: "./eu=out/a.json",
+			want:  map[string]string{"a": "./eu=out/a.json"},
+		},
+		{
+			name:  "a file name that looks like a flag",
+			files: []string{"-out.json"},
+			plans: "*.json",
+			want:  map[string]string{"-out": "-out.json"},
+		},
+		{
+			name:      "a later line that matches nothing",
+			files:     []string{"eu.json"},
+			plans:     "eu.json\nus/*.json",
+			wantError: "Plan pattern 'us/*.json' matched no files.",
+		},
+		{
+			name:      "a path that does not exist",
+			files:     []string{"eu.json"},
+			plans:     "eu.json us.json",
+			wantError: "Plan pattern 'us.json' matched no files.",
+		},
+		{
+			name:      "a named plan that matches nothing",
+			files:     []string{"eu.json"},
+			plans:     "us=us/*.json",
+			wantError: "Plan pattern 'us=us/*.json' matched no files.",
+		},
+		{
+			name:      "a named glob that matches two files",
+			files:     []string{"out/a.json", "out/b.json"},
+			plans:     "prod=out/*.json",
+			wantError: "Plan entry 'prod=out/*.json' must match exactly one file, but matched 2.",
+		},
+		{
+			name:      "blank",
+			plans:     " \n\n",
+			wantError: "The plans input is empty.",
+		},
+		{
+			name:      "a file cannot take over a list of paths",
+			files:     []string{"eu/plan.json", "us/plan.json", "eu/plan.json us/plan.json"},
+			plans:     "eu/plan.json us/plan.json",
+			wantError: "is ambiguous",
+		},
+		{
+			name:      "a directory cannot take over a named plan",
+			files:     []string{"out/a.json", "eu=out/a.json"},
+			plans:     "eu=out/a.json",
+			wantError: "is ambiguous",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			workspace := t.TempDir()
+			for _, name := range tc.files {
+				// The version records which file a project was loaded from.
+				plan, err := json.Marshal(map[string]any{
+					"format_version": "1.2", "terraform_version": name, "resource_changes": []any{},
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				pth := filepath.Join(workspace, name)
+				if err := os.MkdirAll(filepath.Dir(pth), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(pth, plan, 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			res := runActionReviewStepIn(t, workspace, binPath, script, map[string]string{"INPUT_PLANS": tc.plans})
+			if tc.wantError != "" {
+				if res.exitCode != 1 || !strings.Contains(res.stdout, "::error::") || !strings.Contains(res.stdout, tc.wantError) {
+					t.Fatalf("exit %d, want 1 with %q\nstdout: %s\nstderr: %s", res.exitCode, tc.wantError, res.stdout, res.stderr)
+				}
+				if _, err := os.Stat(res.jsonPath); err == nil {
+					t.Error("must fail before rendering")
+				}
+				return
+			}
+			if res.exitCode != 0 {
+				t.Fatalf("exit %d\nstdout: %s\nstderr: %s", res.exitCode, res.stdout, res.stderr)
+			}
+			raw, err := os.ReadFile(res.jsonPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			b, err := bundle.Parse(raw)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := map[string]string{}
+			for _, p := range b.Projects {
+				got[p.Name] = p.TerraformVersion
+			}
+			want := map[string]string{}
+			for name, file := range tc.want {
+				want[name] = strings.TrimPrefix(file, "./")
+			}
+			if !reflect.DeepEqual(got, want) {
+				t.Errorf("reviewed %v, want %v", got, want)
+			}
+		})
+	}
 }
 
 func makeTarGzBinary(t *testing.T, binPath string) []byte {
