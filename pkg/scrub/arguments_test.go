@@ -139,21 +139,29 @@ func TestScrubSecretArgumentsInLists(t *testing.T) {
 	}
 }
 
-// Text that repeats what the scanner looks for must not take quadratic time.
+// Text that repeats what the scanner looks for must not take quadratic time. Four times the text may take
+// about four times as long, not sixteen times. A limit in seconds would depend on the machine.
 func TestScrubListsAndArgumentsInLinearTime(t *testing.T) {
+	scan := func(unit string, size int) time.Duration {
+		text := strings.Repeat(unit, size/len(unit))
+		start := time.Now()
+		findSecretArguments(text)
+		findInlineSecretAssignments(text)
+		return time.Since(start)
+	}
 	for _, unit := range []string{
 		"curl ", "x=curl ", "curl 'curl ", `"curl `, "curl \"a' ", "--password ", "--password '", "--password \"x' ", `\`, `curl \`, `--password \\\"`,
 		"password=[", `password=["`, "password=['a',", "password=[\n", "password:\n- ", "password:\n- a\n", "- --password\n", "curl ${", "--password {{", "passwords=[a",
 	} {
-		t.Run(unit, func(t *testing.T) {
-			t.Parallel()
-			text := strings.Repeat(unit, (32<<10)/len(unit))
-			start := time.Now()
-			findSecretArguments(text)
-			findInlineSecretAssignments(text)
-			if d := time.Since(start); d > 20*time.Second {
-				t.Errorf("took %v", d)
+		var growth float64
+		// Other work on the machine can slow down one measurement, but hardly all of them.
+		for range 5 {
+			if growth = float64(scan(unit, 8<<10)) / float64(scan(unit, 2<<10)); growth < 9 {
+				break
 			}
-		})
+		}
+		if growth >= 9 {
+			t.Errorf("%q: four times the text takes %.1f times as long", unit, growth)
+		}
 	}
 }
