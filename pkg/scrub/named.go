@@ -31,24 +31,47 @@ func isNameField(key string) bool {
 	return ok
 }
 
-// isValueField reports whether key is a field such as value or ParameterValue, but not max_value.
+// isValueField reports whether key is a field such as value, values or ParameterValue, but not max_value.
 func isValueField(key string) bool {
-	if n := len(key); (n < 5 || !strings.EqualFold(key[n-5:], "value")) && (n < 3 || !strings.EqualFold(key[n-3:], "val")) {
+	singular := key
+	if n := len(key); n > 0 && key[n-1]|0x20 == 's' {
+		singular = key[:n-1]
+	}
+	if n := len(singular); (n < 5 || !strings.EqualFold(singular[n-5:], "value")) && (n < 3 || !strings.EqualFold(singular[n-3:], "val")) {
 		return false
 	}
-	tokens := splitKeyTokens(key)
+	tokens := splitKeyTokens(singular)
 	if last := tokens[len(tokens)-1]; last != "value" && last != "val" {
 		return false
 	}
-	_, skip := nonSecretKeyPrefixes[tokens[0]]
-	return !skip
+	if _, skip := nonSecretKeyPrefixes[tokens[0]]; skip {
+		return false
+	}
+	// allowed_values and valid_values say what the value can be.
+	return singular == key || tokens[0] != "allowed" && tokens[0] != "valid"
+}
+
+// isDocumentList reports whether val is a list with a JSON or YAML document, such as the values of a
+// helm_release. The name of the release says nothing about them, and they are scrubbed on their own.
+func isDocumentList(val any) bool {
+	list, ok := val.([]any)
+	return ok && slices.ContainsFunc(list, func(v any) bool {
+		s, ok := v.(string)
+		if !ok {
+			return false
+		}
+		if _, ok = tryParseJSONBlob(s); !ok {
+			_, ok = tryParseYAMLBlob(s)
+		}
+		return ok
+	})
 }
 
 // namesSecret reports whether a field next to val, such as name or key, says that val is a secret or a
 // list of them.
 func namesSecret[K comparable](fields map[K]any, val any) bool {
 	_, isList := val.([]any)
-	if !isList && !isSecretScalar(val) {
+	if !isList && !isSecretScalar(val) || isDocumentList(val) {
 		return false
 	}
 	for k, v := range fields {
@@ -89,11 +112,13 @@ func secretNames[K comparable](fields map[K]any) string {
 // scrubField scrubs the value of the field k of a map.
 func scrubField[K comparable](resource, path string, k K, fields map[K]any, opts Options, rep *Report, depth int) any {
 	key := fmt.Sprint(k)
-	path = joinPath(path, key)
-	if !opts.Paranoid && !opts.DisableSecondaryScanner && isValueField(key) && namesSecret(fields, fields[k]) {
-		return scrubSecretValue(resource, path, fields[k], opts, rep, depth)
+	childPath := joinPath(path, key)
+	isEntry := opts.around.secretEntries || inSecretMap(resource, path, key)
+	opts.around = surroundings{secretEntries: holdsSecretEntries(fields, key), before: commandBefore(fields, key)}
+	if !opts.Paranoid && !opts.DisableSecondaryScanner && (isEntry || isValueField(key) && namesSecret(fields, fields[k])) {
+		return scrubSecretValue(resource, childPath, fields[k], opts, rep, depth)
 	}
-	return scrubLeafDepth(resource, path, fields[k], opts, rep, depth)
+	return scrubLeafDepth(resource, childPath, fields[k], opts, rep, depth)
 }
 
 // scrubFieldPair scrubs the values of the field k in two maps. In a list the fields around one of them
@@ -103,15 +128,24 @@ func scrubFieldPair[K comparable](resource, path string, k K, bFields, aFields m
 	key, before, after := fmt.Sprint(k), bFields[k], aFields[k]
 	childPath := joinPath(path, key)
 	bSecret, aSecret := false, false
-	if !opts.Paranoid && !opts.DisableSecondaryScanner && isValueField(key) && isNoSens(beforeSens) && isNoSens(afterSens) {
-		bSecret, aSecret = namesSecret(bFields, before), namesSecret(aFields, after)
+	isEntry := opts.around.secretEntries || inSecretMap(resource, path, key)
+	outer := opts.around
+	opts.around = surroundings{
+		secretEntries: holdsSecretEntries(bFields, key) || holdsSecretEntries(aFields, key),
+		before:        commandBefore(bFields, key),
+		after:         commandBefore(aFields, key),
+	}
+	if !opts.Paranoid && !opts.DisableSecondaryScanner {
+		bSecret = isEntry || isValueField(key) && namesSecret(bFields, before)
+		aSecret = isEntry || isValueField(key) && namesSecret(aFields, after)
 	}
 	switch {
 	case !bSecret && !aSecret:
 		return scrubPairDepth(resource, childPath, before, after, beforeSens, afterSens, opts, rep, depth)
-	case bSecret && aSecret, sameSecret(before, after):
-		return scrubSecretValuePair(resource, childPath, before, after, opts, rep, depth)
+	case bSecret && aSecret, sameSecret(before, after), !marksNothing(beforeSens, before), !marksNothing(afterSens, after):
+		return scrubSecretValuePair(resource, childPath, before, after, beforeSens, afterSens, opts, rep, depth)
 	}
+	opts.around = outer
 	bOut, aOut := scrubField(resource, path, k, bFields, opts, rep, depth), scrubField(resource, path, k, aFields, opts, rep, depth)
 	if b, ok := bOut.(string); ok && aOut == any(b) {
 		aOut = strings.TrimSuffix(b, "]") + ":changed]"
@@ -121,7 +155,7 @@ func scrubFieldPair[K comparable](resource, path string, k K, bFields, aFields m
 
 // namedFieldRe matches a name or value field and the separator after it.
 var namedFieldRe = regexp.MustCompile(`(?i)[^a-z0-9_-]([a-z0-9_-]*?(?:name|key|path|id|label|type|kind|env|variable|var|parameter|param|option|` +
-	`property|field|header|attribute|setting|value|val))\\*["'` + "`" + `]?\s*[?+!]?[:=]>?`)
+	`property|field|header|attribute|setting|values?|vals?))\\*["'` + "`" + `]?\s*[?+!]?[:=]>?`)
 
 // namedOwnerRe matches the name in front of an object, as in "DB_PASSWORD": { or DB_PASSWORD:.
 var namedOwnerRe = regexp.MustCompile(`([\w.-]+)\\*["']?\s*(?:=>|[:=])?\s*\[?\s*$`)
@@ -141,15 +175,17 @@ type fieldGroup struct {
 	keys      map[string]struct{}
 	nameFirst bool
 	secret    bool // one of the names is the name of a secret
+	allSecret bool // not even fields such as type describe the secret
 	values    []rawReplacement
 }
 
 // A fieldFrame is an object in a text: what stands between brackets, or lines with the same indentation.
 type fieldFrame struct {
-	bracket byte // the opening bracket, or 0
-	column  int  // the indentation, if there is no bracket
-	owner   int  // the end of the text that may name the object, or 0
-	group   *fieldGroup
+	bracket   byte // the opening bracket, or 0
+	column    int  // the indentation, if there is no bracket
+	owner     int  // the end of the text that may name the object, or 0
+	isElement bool // it is an element of a YAML list
+	group     *fieldGroup
 }
 
 // findNamedSecretValues finds the values that stand next to the name of a secret in a text that is not
@@ -159,7 +195,8 @@ func findNamedSecretValues(input string) []rawReplacement {
 	if !hasValue {
 		return nil
 	}
-	s := namedScan{input: input, fields: fields, budget: 4*len(input) + 1<<16}
+	s := newNamedScan(input, fields)
+	s.add = s.addField
 	s.scan()
 
 	var repls []rawReplacement
@@ -190,7 +227,8 @@ func namedFields(input string) (fields []namedField, hasValue bool) {
 // namedScan goes through a text once and groups its fields by the object they belong to.
 type namedScan struct {
 	input  string
-	fields []namedField // the ones that are left
+	fields []namedField                  // the ones that are left
+	add    func(f namedField) (next int) // adds a field to the object around it, and returns where to go on
 	groups []*fieldGroup
 
 	// Lines that are commented out have frames of their own, so that a comment between a name and its
@@ -204,6 +242,10 @@ type namedScan struct {
 	budget   int // how much text may still be read again to find the ends of values inside other values
 }
 
+func newNamedScan(input string, fields []namedField) *namedScan {
+	return &namedScan{input: input, fields: fields, budget: 4*len(input) + 1<<16}
+}
+
 func (s *namedScan) scan() {
 	s.code, s.comments = newFieldFrames(), newFieldFrames()
 	s.beginLine(0)
@@ -211,7 +253,7 @@ func (s *namedScan) scan() {
 	for i := 0; i < len(s.input) && len(s.fields) > 0; {
 		if f := s.fields[0]; i >= f.start {
 			s.fields = s.fields[1:]
-			i = max(i, s.addField(f))
+			i = max(i, s.add(f))
 			continue
 		}
 		c := s.input[i]
@@ -280,7 +322,7 @@ func (s *namedScan) beginLine(pos int) {
 		// "- " begins a new list element, even if the last one had the same indentation.
 		s.frames.indent(column, owner)
 		first = skipAny(s.input, next, " \t")
-		s.frames.push(fieldFrame{column: first - pos, owner: max(owner, s.frames.top().owner)})
+		s.frames.push(fieldFrame{column: first - pos, owner: max(owner, s.frames.top().owner), isElement: true})
 		s.lineStart = first
 	}
 	if s.frames == &s.code {
@@ -305,6 +347,10 @@ func (s *namedScan) addField(f namedField) int {
 		from := skipOperator(s.input, f.end, pos)
 		name := fieldName(s.input[from:max(from, next)])
 		g.secret = g.secret || isSecretKey(name) || isSecretKey(firstWord(name))
+		return pos
+	}
+	// "The key has two values: a" is prose, unless a list follows.
+	if s.input[f.end-1]|0x20 == 's' && !beginsList(s.input, f.end, skipAny(s.input, pos, " \t\r\n")) {
 		return pos
 	}
 	start, end, ok := s.valueSpan(f, pos, next)

@@ -31,6 +31,9 @@ type Options struct {
 	Paranoid bool
 	// DisableSecondaryScanner skips regex/entropy secret detection on non-sensitive fields.
 	DisableSecondaryScanner bool
+
+	// around belongs to the value that is scrubbed, not to the ones inside it.
+	around surroundings
 }
 
 // Finding records where scrubbing occurred (never the secret value itself).
@@ -72,7 +75,7 @@ const (
 	bracketPair = `[A-Za-z_][\w.-]*(?:\s+[:=]|[:=]>?(?:$|[\s"'{\[]))`
 
 	// secretName and secretSep are the name and the separator in inlineSecretKeyRe.
-	secretName = `[A-Za-z0-9_.-]*?(?:passwords?|passwds?|passphrases?|pwds?|pass|secret|tokens?|secret[_-]?key[_-]?base|keys?|credentials?|creds)(?:[_-]?(?:value|val|string|str|data|text|plain|plaintext|raw|body|content|payload|hash|digest|b64|base64|hex|bytes|binary|pem|pkcs8|openssh))?`
+	secretName = `[A-Za-z0-9_.-]*?(?:passwords?|passwds?|passphrases?|pwds?|pass|secrets?|tokens?|secret[_-]?key[_-]?base|keys?|credentials?|creds|pat|(?:basic|rediscli)[_-]?auth)(?:[_-]?(?:value|val|string|str|data|text|plain|plaintext|raw|body|content|payload|hash|digest|b64|base64|hex|bytes|binary|pem|pkcs8|openssh))?`
 	secretSep  = `\s*[?+!]?[:=]\s*`
 )
 
@@ -188,6 +191,10 @@ var defaultSecretRules = []secretRule{
 	{
 		id:   "inline-secret-assignment",
 		find: findNamedSecretValues,
+	},
+	{
+		id:   "inline-secret-assignment",
+		find: findSecretMapValues,
 	},
 	{
 		id:   "inline-secret-assignment",
@@ -363,7 +370,8 @@ func scrubPairDepth(resource, path string, before, after, beforeSens, afterSens 
 			rep.Findings = append(rep.Findings, Finding{Resource: resource, Path: path, RuleID: "fail-closed-shape-mismatch"})
 			return redactPair(before, after)
 		}
-		bArgs, aArgs := secretArguments(resource, path, bs, opts), secretArguments(resource, path, as, opts)
+		bArgs, aArgs := secretArguments(resource, path, bs, opts.around.before, opts), secretArguments(resource, path, as, opts.around.after, opts)
+		opts.around = surroundings{}
 		n := max(len(bs), len(as))
 		var outB, outA []any
 		if bIsSlice {
@@ -459,7 +467,7 @@ func scrubPairDepth(resource, path string, before, after, beforeSens, afterSens 
 		}
 	}
 
-	return scrubLeafDepth(resource, path, before, opts, rep, depth), scrubLeafDepth(resource, path, after, opts, rep, depth)
+	return scrubLeafDepth(resource, path, before, opts, rep, depth), scrubLeafDepth(resource, path, after, opts.afterSide(), rep, depth)
 }
 
 func scrubLeafDepth(resource, path string, val any, opts Options, rep *Report, depth int) any {
@@ -486,7 +494,8 @@ func scrubLeafDepth(resource, path string, val any, opts Options, rep *Report, d
 		return out
 	case []any:
 		out := make([]any, len(v))
-		args := secretArguments(resource, path, v, opts)
+		args := secretArguments(resource, path, v, opts.around.before, opts)
+		opts.around = surroundings{}
 		for i, cv := range v {
 			out[i] = scrubArgument(resource, fmt.Sprintf("%s[%d]", path, i), cv, args[i], opts, rep, depth)
 		}
@@ -565,7 +574,7 @@ func scrubSingleStringDepth(resource, path, s string, opts Options, rep *Report,
 		}
 	}
 
-	redacted, _ := scanAndRedactStringSlots(resource, path, s, rep)
+	redacted, _ := scanArguments(resource, path, s, opts.around.before, rep)
 	return redacted
 }
 
@@ -601,7 +610,7 @@ func scrubStringPairDepth(resource, path, before, after string, opts Options, re
 		}
 		if okBJ != okAJ {
 			return scrubSingleStringDepth(resource, path, before, opts, rep, depth),
-				scrubSingleStringDepth(resource, path, after, opts, rep, depth)
+				scrubSingleStringDepth(resource, path, after, opts.afterSide(), rep, depth)
 		}
 
 		bYAML, okBY := tryParseYAMLBlob(before)
@@ -629,11 +638,11 @@ func scrubStringPairDepth(resource, path, before, after string, opts Options, re
 			}
 		} else if okBY != okAY {
 			return scrubSingleStringDepth(resource, path, before, opts, rep, depth),
-				scrubSingleStringDepth(resource, path, after, opts, rep, depth)
+				scrubSingleStringDepth(resource, path, after, opts.afterSide(), rep, depth)
 		}
 	}
 
-	return scrubTextStringPair(resource, path, before, after, rep)
+	return scrubTextStringPair(resource, path, before, after, opts.around, rep)
 }
 
 // scrubSecretKeyPair redacts both values of a secret key. They are compared before that, with their
@@ -679,9 +688,9 @@ func matchFullTokenRuleID(val string) string {
 	return ""
 }
 
-func scrubTextStringPair(resource, path, before, after string, rep *Report) (string, string) {
-	bRedacted, bSpans := scanAndRedactStringSlots(resource, path, before, rep)
-	aRedacted, aSpans := scanAndRedactStringSlots(resource, path, after, rep)
+func scrubTextStringPair(resource, path, before, after string, around surroundings, rep *Report) (string, string) {
+	bRedacted, bSpans := scanArguments(resource, path, before, around.before, rep)
+	aRedacted, aSpans := scanArguments(resource, path, after, around.after, rep)
 
 	if len(aSpans) == 0 || before == after {
 		return bRedacted, aRedacted
@@ -1195,7 +1204,8 @@ func bracketContent(input string, pos int) (start, end int, ok bool) {
 	}
 	if containerRe.MatchString(line) {
 		if line[0] == '[' {
-			start, end = bracketList(input, pos)
+			items := bracketItems(input, pos)
+			start, end = items.span()
 		}
 		return start, end, true
 	}
@@ -1354,25 +1364,22 @@ func separatesMarkup(input string, start, pos int) bool {
 
 // keyFromContext returns the name of the value at path. For an element of a list it is the name of the
 // list. For a field such as value it is the name of the object or block around it, if that is a secret, as
-// in DB_PASSWORD = { value = "hunter2" }.
+// in DB_PASSWORD = { value = "hunter2" }. In a map such as passwords all names are names of secrets.
 func keyFromContext(resource, path string) string {
+	parent, key := splitPath(resource, path)
 	if path == "" {
-		if strings.HasPrefix(resource, "output.") {
-			return strings.TrimPrefix(resource, "output.")
-		}
-		return ""
+		return key
 	}
 	if list := listIndexRe.ReplaceAllString(path, ""); list != path {
 		return elementKey(keyFromContext(resource, list))
-	}
-	parent, key := "", path
-	if idx := strings.LastIndexByte(path, '.'); idx >= 0 {
-		parent, key = path[:idx], path[idx+1:]
 	}
 	if isValueField(key) {
 		if name := keyFromContext(resource, parent); isSecretKey(name) {
 			return name
 		}
+	}
+	if inSecretMap(resource, parent, key) {
+		return "secret"
 	}
 	return key
 }
@@ -1429,12 +1436,14 @@ var (
 		"sharedsecret": {}, "signingkey": {}, "encryptionkey": {}, "masterkey": {},
 		"passkey": {}, "credential": {}, "credentials": {}, "creds": {},
 		"authorization": {},
+		// A personal access token, as in GH_PAT.
+		"pat": {},
 	}
 	secretKeyCompoundPrefixes = map[string]struct{}{
 		"api": {}, "private": {}, "secret": {}, "access": {}, "signing": {},
 		"encryption": {}, "decryption": {}, "master": {}, "auth": {}, "client": {},
 		"hmac": {}, "aes": {}, "license": {}, "webhook": {}, "session": {},
-		"account": {}, "pass": {}, "jwt": {}, "fernet": {},
+		"account": {}, "pass": {}, "jwt": {}, "fernet": {}, "app": {}, "application": {},
 	}
 	secretPassCompoundPrefixes = map[string]struct{}{
 		"db": {}, "database": {}, "user": {}, "admin": {}, "root": {},
@@ -1467,6 +1476,10 @@ func isSecretKey(key string) bool {
 	if n >= 2 {
 		prev := tokens[n-2]
 		if last == "key" {
+			// A storage_key is often the path of an object, but AZURE_STORAGE_KEY opens the account.
+			if prev == "storage" && n >= 3 && tokens[n-3] == "azure" {
+				return true
+			}
 			_, ok := secretKeyCompoundPrefixes[prev]
 			return ok
 		}
@@ -1474,7 +1487,7 @@ func isSecretKey(key string) bool {
 			_, ok := secretPassCompoundPrefixes[prev]
 			return ok
 		}
-		if last == "auth" && prev == "basic" {
+		if last == "auth" && (prev == "basic" || prev == "rediscli") {
 			return true
 		}
 		// SECRET_KEY_BASE is the master secret of a Rails application.

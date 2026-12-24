@@ -147,11 +147,15 @@ func TestScrubListsAndArgumentsInLinearTime(t *testing.T) {
 		start := time.Now()
 		findSecretArguments(text)
 		findInlineSecretAssignments(text)
+		findSecretMapValues(text)
 		return time.Since(start)
 	}
 	for _, unit := range []string{
 		"curl ", "x=curl ", "curl 'curl ", `"curl `, "curl \"a' ", "--password ", "--password '", "--password \"x' ", `\`, `curl \`, `--password \\\"`,
 		"password=[", `password=["`, "password=['a',", "password=[\n", "password:\n- ", "password:\n- a\n", "- --password\n", "curl ${", "--password {{", "passwords=[a",
+		"passwords={a=", "passwords={a=\"", "passwords={a=b ", "passwords:\n a: ", "passwords:\n a: b\n", "secrets:\n- a: b: ",
+		"kind: Secret\ndata:\n a: b\n", "---\nkind: Secret\n", "---\ndata:\n a: b\n",
+		"args=", "command=args=", "command=curl args=", "command=[args=[", "command: [a, ", "args=[-u, b:c] ", "command:\n- a\nargs:\n- b\n", "a_command=curl ", "args='",
 	} {
 		var growth float64
 		// Other work on the machine can slow down one measurement, but hardly all of them.

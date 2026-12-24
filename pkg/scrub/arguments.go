@@ -190,12 +190,12 @@ func secretSpan(arg string, pos int, isUser bool) (start, end int) {
 }
 
 // secretArguments returns the spans of the secrets in a list of arguments, by index. path is the path to
-// the list. If the list has the name of a secret, all of it is redacted anyway.
-func secretArguments(resource, path string, args []any, opts Options) map[int]rawReplacement {
+// the list, and line the part of the command before it. If the list has the name of a secret, all of it is
+// redacted anyway.
+func secretArguments(resource, path string, args []any, line commandLine, opts Options) map[int]rawReplacement {
 	if opts.Paranoid || opts.DisableSecondaryScanner || isSecretKey(keyFromContext(resource, path+"[0]")) {
 		return nil
 	}
-	var line commandLine
 	var secrets map[int]rawReplacement
 	for i, arg := range args {
 		if !isSecretScalar(arg) {
@@ -249,7 +249,7 @@ func scrubArgumentPair(resource, path string, before, after any, bSecret, aSecre
 
 // findSecretArguments finds the secrets in the commands of a text, such as a shell script.
 func findSecretArguments(input string) []rawReplacement {
-	var repls []rawReplacement
+	s := argumentScan{input: input, done: make(map[int]bool), budget: 4*len(input) + 1<<16}
 	for _, loc := range optionRe.FindAllStringSubmatchIndex(input, -1) {
 		if !isSecretOption(input[loc[4]:loc[5]]) {
 			continue
@@ -268,39 +268,49 @@ func findSecretArguments(input string) []rawReplacement {
 		start, end, _ = argumentAt(input, pos)
 		if arg := input[start:end]; !isMissingValue(arg) {
 			if from, to := secretSpan(arg, 0, false); to > from {
-				repls = append(repls, rawReplacement{start: start + from, end: start + to})
+				s.repls = append(s.repls, rawReplacement{start: start + from, end: start + to})
 			}
 		}
 	}
-
-	done := make(map[int]bool)     // the commands that were found among the arguments of another one
-	budget := 4*len(input) + 1<<16 // how much text may be read again for commands inside other ones
 	for _, loc := range commandRe.FindAllStringSubmatchIndex(input, -1) {
-		if loc[1] < len(input) && isWordByte(input[loc[1]]) || done[loc[2]] {
+		if loc[1] < len(input) && isWordByte(input[loc[1]]) || s.done[loc[2]] {
 			continue
 		}
-		var line commandLine
-		for pos := loc[2]; pos >= 0 && (budget > 0 || pos < loc[2]+maxPairLen); {
-			start, end, after := argumentAt(input, pos)
-			arg := input[start:end]
-			if from, to := line.next(arg); to > from {
-				repls = append(repls, rawReplacement{start: start + from, end: start + to})
-			}
-			if line.isCommand {
-				done[start+strings.LastIndexByte(arg, '/')+1] = true
-			}
-			// A URL such as x?a=1&b=2 is one argument, although the value of a would end before "&".
-			if after == end && after+1 < len(input) && strings.IndexByte("&;,", input[after]) >= 0 &&
-				input[after+1] != input[after] && !closesText(input, after+1) {
-				for after < len(input) && strings.IndexByte(" \t\r\n", input[after]) < 0 {
-					after++
-				}
-			}
-			budget -= after - pos
-			pos = nextArgument(input, start, after)
-		}
+		s.scan(&commandLine{}, loc[2], true)
 	}
-	return mergeReplacements(repls)
+	s.findSplitCommands()
+	return mergeReplacements(s.repls)
+}
+
+// An argumentScan collects the secrets in the commands of a text.
+type argumentScan struct {
+	input  string
+	repls  []rawReplacement
+	done   map[int]bool // the commands that were found among the arguments of another one
+	budget int          // how much text may be read again for commands inside other ones
+}
+
+// scan goes through the arguments from pos to the end of the command.
+func (s *argumentScan) scan(line *commandLine, pos int, redact bool) {
+	for first := pos; pos >= 0 && (s.budget > 0 || pos < first+maxPairLen); {
+		start, end, after := argumentAt(s.input, pos)
+		arg := s.input[start:end]
+		if from, to := line.next(arg); redact && to > from {
+			s.repls = append(s.repls, rawReplacement{start: start + from, end: start + to})
+		}
+		if line.isCommand {
+			s.done[start+strings.LastIndexByte(arg, '/')+1] = true
+		}
+		// A URL such as x?a=1&b=2 is one argument, although the value of a would end before "&".
+		if after == end && after+1 < len(s.input) && strings.IndexByte("&;,", s.input[after]) >= 0 &&
+			s.input[after+1] != s.input[after] && !closesText(s.input, after+1) {
+			for after < len(s.input) && strings.IndexByte(" \t\r\n", s.input[after]) < 0 {
+				after++
+			}
+		}
+		s.budget -= after - pos
+		pos = nextArgument(s.input, start, after)
+	}
 }
 
 // mergeReplacements sorts repls and joins the ones that overlap.

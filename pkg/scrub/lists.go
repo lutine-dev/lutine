@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"reflect"
 	"regexp"
+	"slices"
 	"strings"
 )
 
@@ -22,14 +23,19 @@ var (
 )
 
 // elementKey returns the name that the elements of the list key have: api_key for api_keys. A list with
-// a name such as pull_secrets mostly holds the names of secrets, so that name stays as it is.
+// a name such as secrets or pull_secrets mostly holds the names of secrets, so that name stays as it is.
 func elementKey(key string) string {
 	singular := strings.TrimRight(key, "sS")
 	if len(singular) != len(key)-1 || isSecretKey(key) || !isSecretKey(singular) {
 		return key
 	}
 	if tokens := splitKeyTokens(singular); tokens[len(tokens)-1] == "secret" {
-		return key
+		if len(tokens) == 1 {
+			return key
+		}
+		if _, elsewhere := secretsElsewhere[tokens[len(tokens)-2]]; elsewhere {
+			return key
+		}
 	}
 	return singular
 }
@@ -50,32 +56,107 @@ func scrubSecretValue(resource, path string, val any, opts Options, rep *Report,
 	return out
 }
 
-// scrubSecretValuePair is scrubSecretValue for both sides of a change.
-func scrubSecretValuePair(resource, path string, before, after any, opts Options, rep *Report, depth int) (any, any) {
-	if isSecretScalar(before) && isSecretScalar(after) {
-		return scrubSecretKeyPair(resource, path, "", before, after, rep)
-	}
+// scrubSecretValuePair is scrubSecretValue for both sides of a change. What Terraform marks as sensitive
+// is masked as usual.
+func scrubSecretValuePair(resource, path string, before, after, beforeSens, afterSens any, opts Options, rep *Report, depth int) (any, any) {
 	bList, bIsList := before.([]any)
 	aList, aIsList := after.([]any)
-	if bIsList && aIsList {
+	if bIsList && aIsList || !marksNothing(beforeSens, before) || !marksNothing(afterSens, after) {
+		bMasks, bFits := elementMasks(beforeSens, before)
+		aMasks, aFits := elementMasks(afterSens, after)
+		if !bFits || !aFits {
+			return scrubPairDepth(resource, path, before, after, beforeSens, afterSens, opts, rep, depth)
+		}
 		bOut, aOut := make([]any, len(bList)), make([]any, len(aList))
 		for i := range max(len(bList), len(aList)) {
-			elementPath := fmt.Sprintf("%s[%d]", path, i)
-			switch {
-			case i >= len(aList):
-				bOut[i] = scrubSecretValue(resource, elementPath, bList[i], opts, rep, depth)
-			case i >= len(bList):
-				aOut[i] = scrubSecretValue(resource, elementPath, aList[i], opts, rep, depth)
-			default:
-				bOut[i], aOut[i] = scrubSecretValuePair(resource, elementPath, bList[i], aList[i], opts, rep, depth)
+			b, a := scrubSecretValuePair(resource, fmt.Sprintf("%s[%d]", path, i), at(bList, i), at(aList, i), at(bMasks, i), at(aMasks, i), opts, rep, depth)
+			if i < len(bList) {
+				bOut[i] = b
+			}
+			if i < len(aList) {
+				aOut[i] = a
 			}
 		}
-		return bOut, aOut
+		var bRet, aRet any
+		if bIsList {
+			bRet = bOut
+		}
+		if aIsList {
+			aRet = aOut
+		}
+		return bRet, aRet
+	}
+	if isSecretScalar(before) && isSecretScalar(after) {
+		return scrubSecretKeyPair(resource, path, "", before, after, rep)
 	}
 	if !bIsList && !aIsList && !isSecretScalar(before) && !isSecretScalar(after) {
 		return scrubPairDepth(resource, path, before, after, nil, nil, opts, rep, depth)
 	}
 	return scrubSecretValue(resource, path, before, opts, rep, depth), scrubSecretValue(resource, path, after, opts, rep, depth)
+}
+
+// marksNothing reports whether mask, which is Terraform's before_sensitive or after_sensitive for val, has
+// the shape of val and marks no part of it as sensitive. Terraform writes [false] for a list without
+// sensitive elements.
+func marksNothing(mask, val any) bool {
+	if isNoSens(mask) {
+		return true
+	}
+	switch mask := mask.(type) {
+	case []any:
+		list, ok := val.([]any)
+		if !ok || len(mask) > 0 && len(mask) < len(list) {
+			return false
+		}
+		for i, m := range mask {
+			if !marksNothing(m, at(list, i)) {
+				return false
+			}
+		}
+		return true
+	case map[string]any:
+		fields, ok := val.(map[string]any)
+		if !ok {
+			return false
+		}
+		for k, m := range mask {
+			if !marksNothing(m, fields[k]) {
+				return false
+			}
+		}
+		return true
+	}
+	return false
+}
+
+// elementMasks returns the masks of the elements of val. It returns false if val is no list or mask does
+// not fit it, but a value that does not exist has no elements. If the mask is too short, the other
+// elements get one that fits no value, so that they are redacted.
+func elementMasks(mask, val any) ([]any, bool) {
+	list, ok := val.([]any)
+	if !ok && val != nil {
+		return nil, false
+	}
+	if isNoSens(mask) {
+		return nil, true
+	}
+	masks, ok := mask.([]any)
+	if !ok || len(masks) == 0 {
+		return nil, ok
+	}
+	masks = slices.Clone(masks)
+	for len(masks) < len(list) {
+		masks = append(masks, "missing")
+	}
+	return masks, true
+}
+
+// at returns the element of list at i, or nil if there is none.
+func at(list []any, i int) any {
+	if i < len(list) {
+		return list[i]
+	}
+	return nil
 }
 
 // sameSecret reports whether two values of a field are the same scalar or list.
@@ -89,18 +170,15 @@ func sameSecret(before, after any) bool {
 
 // listItems collects the elements of a list in a text.
 type listItems struct {
-	first, last listItem
-	secret      bool // one of them is not a placeholder
+	all    []listItem
+	secret bool // one of them is not a placeholder
 }
 
 // A listItem is an element with its quotes, which are this wide.
 type listItem struct{ start, end, quote int }
 
 func (l *listItems) add(input string, item listItem) {
-	if l.first.end == 0 {
-		l.first = item
-	}
-	l.last = item
+	l.all = append(l.all, item)
 	l.secret = l.secret || isSecretKeyValueCandidate("", input[item.start+item.quote:item.end-item.quote])
 }
 
@@ -110,15 +188,16 @@ func (l *listItems) span() (start, end int) {
 	if !l.secret {
 		return 0, 0
 	}
-	if l.first.quote == l.last.quote {
-		return l.first.start + l.first.quote, l.last.end - l.last.quote
+	first, last := l.all[0], l.all[len(l.all)-1]
+	if first.quote == last.quote {
+		return first.start + first.quote, last.end - last.quote
 	}
-	return l.first.start, l.last.end
+	return first.start, last.end
 }
 
-// bracketList returns the span of the elements of the list whose bracket stands at pos, on one or more
-// lines. It ends before the first object, because its own names and values are scanned separately.
-func bracketList(input string, pos int) (start, end int) {
+// bracketItems returns the elements of the list whose bracket stands at pos, on one or more lines. It ends
+// before the first object, because its own names and values are scanned separately.
+func bracketItems(input string, pos int) listItems {
 	var items listItems
 	depth, separated := 0, true
 	for i := pos; i < len(input); {
@@ -139,7 +218,7 @@ func bracketList(input string, pos int) (start, end int) {
 			continue
 		case c == ']':
 			if depth--; depth == 0 {
-				return items.span()
+				return items
 			}
 			i++
 			continue
@@ -171,19 +250,25 @@ func bracketList(input string, pos int) (start, end int) {
 		items.add(input, item)
 		i, separated = item.end, false
 	}
-	return items.span()
+	return items
 }
 
-// blockList returns the span of the elements of the YAML list whose first "-" stands at pos, below its
-// name. It is empty if they are objects. It returns false if there is no such list.
+// blockList returns the span of the elements of a YAML list, as blockItems does.
 func blockList(input string, pos int) (start, end int, ok bool) {
+	items, ok := blockItems(input, pos)
+	start, end = items.span()
+	return start, end, ok
+}
+
+// blockItems returns the elements of the YAML list whose first "-" stands at pos, below its name. There
+// are none if they are objects. It returns false if there is no such list.
+func blockItems(input string, pos int) (items listItems, ok bool) {
 	line := strings.LastIndexByte(input[:pos], '\n') + 1
 	column := pos - line
 	if !isListDash(input, pos) || strings.Trim(input[line:pos], " \t") != "" ||
 		!strings.HasSuffix(strings.TrimRight(input[:line], " \t\r\n"), ":") {
-		return 0, 0, false
+		return items, false
 	}
-	var items listItems
 loop:
 	for line < len(input) {
 		text := lineAt(input, line)
@@ -191,9 +276,10 @@ loop:
 		rest := strings.TrimRight(input[first:line+len(text)], " \t\r")
 		switch {
 		case rest == "", rest[0] == '#', strings.HasPrefix(rest, "{{"), strings.HasPrefix(rest, "{%"):
-		case first-line > column && items.first.end > 0:
+		case first-line > column && len(items.all) > 0:
 			// The rest of an element that spans lines.
-			items.last = listItem{start: items.last.start, end: first + len(rest)}
+			last := &items.all[len(items.all)-1]
+			*last = listItem{start: last.start, end: first + len(rest)}
 			items.secret = true
 		case first-line != column || !isListDash(input, first):
 			break loop
@@ -217,8 +303,7 @@ loop:
 		}
 		line += len(text) + 1
 	}
-	start, end = items.span()
-	return start, end, true
+	return items, true
 }
 
 // beginsList reports whether the value behind the separator that ends at pos is a list. Its name ends at

@@ -899,6 +899,7 @@ func TestIsSecretKeyClassification(t *testing.T) {
 		"secret_access_key", "signing_key", "encryption_key", "master_key",
 		"credentials", "basic_auth", "authorization", "db.password",
 		"PGPASSWORD", "dbpassword", "SECRET_KEY_BASE", "RABBITMQ_DEFAULT_PASS", "MAIL_PASS", "JWT_KEY", "FERNET_KEY",
+		"GH_PAT", "PAT", "azureDevOpsPat", "APP_KEY", "DD_APP_KEY", "appKey", "application_key", "REDISCLI_AUTH", "AZURE_STORAGE_KEY",
 	}
 	for _, k := range shouldMatch {
 		if !isSecretKey(k) {
@@ -916,6 +917,7 @@ func TestIsSecretKeyClassification(t *testing.T) {
 		"api_key_id", "api_key_header", "private_key_algorithm", "credentials_file",
 		"bypass", "compass", "passport", "enable_password", "use_token",
 		"api_key_base", "nopassword",
+		"path", "compat", "patch", "app_key_id", "app_key_name", "storage_key", "auth", "enable_pat",
 	}
 	for _, k := range shouldNotMatch {
 		if isSecretKey(k) {
@@ -1524,6 +1526,9 @@ func TestScrubSeparatorsAndLabels(t *testing.T) {
 		{`if password !== "hunter2" {`, `if password !== "` + r + `" {`},
 		{"password: !!str hunter2", "password: !!str " + r},
 		{"password==hunter2", "password=" + r},
+		{"export GH_PAT=hunter2 APP_KEY=hunter2", "export GH_PAT=" + r + " APP_KEY=" + r},
+		{"AZURE_STORAGE_KEY=hunter2\nREDISCLI_AUTH='hunter2'", "AZURE_STORAGE_KEY=" + r + "\nREDISCLI_AUTH='" + r + "'"},
+		{"path=/srv compat=a storage_key=a/b", "path=/srv compat=a storage_key=a/b"},
 
 		{"<b>Password</b>: hunter2", "<b>Password</b>: " + r},
 		{"<li><b><i>Password</i></b> : hunter2</li>", "<li><b><i>Password</i></b> : " + r + "</li>"},
