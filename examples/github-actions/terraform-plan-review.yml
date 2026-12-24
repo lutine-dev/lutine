@@ -36,9 +36,9 @@ permissions: {}
 
 env:
   # Update the version and both checksums together, from checksums.txt in the release.
-  LUTINE_VERSION: "0.1.2"
-  LUTINE_SHA256_AMD64: 088b55357c311d3a86044a6677b9664d6ca3385a5139785efb325b67a9bb1275
-  LUTINE_SHA256_ARM64: 87e4a77b99f7c1d37950bf2142f4439b958ac92a68c078c2af10d6a25c4d6c89
+  LUTINE_VERSION: "0.1.3"
+  LUTINE_SHA256_AMD64: 913949ae74fa1ce2562115e2a82e665cf2950c8f1230c4de60d06bcdf6182e13
+  LUTINE_SHA256_ARM64: a5872a233d3e68ae3818044deb52fa6411d858c183b3b31d4d49523806425db5
 
 jobs:
   plan:
@@ -138,7 +138,7 @@ jobs:
 
       - name: Generate unified plan review & upsert sticky PR comment
         id: lutine
-        uses: lutine-dev/lutine@4ecb112d1d9a1f57fe98fc02ed348e66e7acb004 # v0.1.2
+        uses: lutine-dev/lutine@882bb5d4ad6c0d11bb1bf94d6660314c34f1fa71 # v0.1.3
         with:
           plans: "scrubbed-plans/*.scrubbed.json"
           # Protect .lutine.yaml via CODEOWNERS or load it from the base branch in untrusted PR workflows.
@@ -149,9 +149,9 @@ jobs:
           html-out: "artifacts/plan-review.html"
           json-out: "artifacts/bundle.v1.json"
           fail-on: "critical"
-          # Optional Phase 2 review server push (using GitHub Actions OIDC). In releases after v0.1.2, the action
-          # does not post its comment if the server posts one (see `github-comment` in action.yml). A comment
-          # it posted earlier stays on the pull request.
+          # Optional Phase 2 review server push (using GitHub Actions OIDC). The action does not post its
+          # comment if the server posts one (see `github-comment` in action.yml). A comment it posted earlier
+          # stays on the pull request.
           # push-url: "https://lutine.internal.example.com"
           # push-oidc: "true"
 
