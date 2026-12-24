@@ -224,3 +224,70 @@ func TestScrubNamedValuesInText(t *testing.T) {
 		}
 	}
 }
+
+// The diff compares the text of a JSON or YAML string. A secret that changed must not look like the old
+// one there, even if it moved to another index.
+func TestScrubShowsChangeOfMovedSecret(t *testing.T) {
+	const r, changed = "[REDACTED:secret-key]", "[REDACTED:secret-key:changed]"
+	for name, c := range map[string]struct{ before, after, want string }{
+		"variable added, secret rotated": {
+			`[{"name":"DB_PASSWORD","value":"hunter2"}]`,
+			`[{"name":"A","value":"1"},{"name":"DB_PASSWORD","value":"hunter3"}]`,
+			`[{"name":"A","value":"1"},{"name":"DB_PASSWORD","value":"` + changed + `"}]`,
+		},
+		"variable added, secret kept": {
+			`[{"name":"DB_PASSWORD","value":"hunter2"}]`,
+			`[{"name":"A","value":"1"},{"name":"DB_PASSWORD","value":"hunter2"}]`,
+			`[{"name":"A","value":"1"},{"name":"DB_PASSWORD","value":"` + r + `"}]`,
+		},
+		"variable removed, secret rotated": {
+			`[{"name":"A","value":"1"},{"name":"DB_PASSWORD","value":"hunter2"}]`,
+			`[{"name":"DB_PASSWORD","value":"hunter3"}]`,
+			`[{"name":"DB_PASSWORD","value":"` + changed + `"}]`,
+		},
+		"new secret": {
+			`[{"name":"DB_PASSWORD","value":"hunter2"}]`,
+			`[{"name":"DB_PASSWORD","value":"hunter2"},{"name":"API_TOKEN","value":"hunter3"}]`,
+			`[{"name":"DB_PASSWORD","value":"` + r + `"},{"name":"API_TOKEN","value":"` + r + `"}]`,
+		},
+		"variable added, one of two secrets rotated": {
+			`[{"name":"API_TOKEN","value":"a1"},{"name":"DB_PASSWORD","value":"hunter2"}]`,
+			`[{"name":"A","value":"1"},{"name":"API_TOKEN","value":"a1"},{"name":"DB_PASSWORD","value":"hunter3"}]`,
+			`[{"name":"A","value":"1"},{"name":"API_TOKEN","value":"` + r + `"},{"name":"DB_PASSWORD","value":"` + changed + `"}]`,
+		},
+		"other secret at the same index": {
+			`[{"name":"API_TOKEN","value":"a1"}]`,
+			`[{"name":"DB_PASSWORD","value":"hunter2"}]`,
+			`[{"name":"DB_PASSWORD","value":"` + changed + `"}]`,
+		},
+		"container added, secret rotated": {
+			`[{"env":[{"name":"DB_PASSWORD","value":"hunter2"}]}]`,
+			`[{"env":[]},{"env":[{"name":"DB_PASSWORD","value":"hunter3"}]}]`,
+			`[{"env":[]},{"env":[{"name":"DB_PASSWORD","value":"` + changed + `"}]}]`,
+		},
+		// It cannot be told which of the two moved.
+		"container added, two values for the name": {
+			`[{"env":[{"name":"DB_PASSWORD","value":"hunter2"}]},{"env":[{"name":"DB_PASSWORD","value":"hunter3"}]}]`,
+			`[{"env":[]},{"env":[{"name":"A","value":"1"},{"name":"DB_PASSWORD","value":"hunter2"}]}]`,
+			`[{"env":[]},{"env":[{"name":"A","value":"1"},{"name":"DB_PASSWORD","value":"` + changed + `"}]}]`,
+		},
+		"secret key": {
+			`[{"password":"hunter2","user":"a"}]`,
+			`[{"user":"b"},{"password":"hunter3","user":"a"}]`,
+			`[{"user":"b"},{"password":"` + changed + `","user":"a"}]`,
+		},
+		"secret inside a text": {
+			`["--password=hunter2"]`, `["-v","--password=hunter3"]`,
+			`["-v","--password=[REDACTED:inline-secret-assignment:changed]"]`,
+		},
+		"YAML": {
+			"- name: DB_PASSWORD\n  value: hunter2\n",
+			"- name: A\n  value: b\n- name: DB_PASSWORD\n  value: hunter3\n",
+			"- name: A\n  value: b\n- name: DB_PASSWORD\n  value: '" + changed + "'\n",
+		},
+	} {
+		if _, got, _ := scrubNote(t, "note", c.before, c.after); got != c.want {
+			t.Errorf("%s: scrubbed to\n%s, want\n%s", name, got, c.want)
+		}
+	}
+}

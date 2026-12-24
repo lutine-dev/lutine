@@ -56,6 +56,18 @@ func namesSecret[K comparable](fields map[K]any, val any) bool {
 	return false
 }
 
+// secretNames returns the names of secrets that the fields such as name and key hold, in a fixed order.
+func secretNames[K comparable](fields map[K]any) string {
+	var names []string
+	for k, v := range fields {
+		if name, ok := v.(string); ok && isNameField(fmt.Sprint(k)) && isSecretKey(name) {
+			names = append(names, name)
+		}
+	}
+	sort.Strings(names)
+	return strings.Join(names, "\n")
+}
+
 // scrubField scrubs the value of the field k of a map.
 func scrubField[K comparable](resource, path string, k K, fields map[K]any, opts Options, rep *Report, depth int) any {
 	key := fmt.Sprint(k)

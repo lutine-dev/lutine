@@ -696,6 +696,7 @@ func scrubStringPairDepth(resource, path, before, after string, opts Options, re
 			beforeFailClosed := rep.FailClosedRedactions
 			sbObj, saObj := scrubPairDepth(resource, path, bJSON, aJSON, nil, nil, opts, rep, depth+1)
 			if rep.SecondaryRedactions > beforeCount || rep.FailClosedRedactions > beforeFailClosed {
+				markMovedSecrets(bJSON, sbObj, aJSON, saObj)
 				sbStr, errB := marshalJSONNoEscape(sbObj)
 				saStr, errA := marshalJSONNoEscape(saObj)
 				if errB == nil && errA == nil {
@@ -725,6 +726,7 @@ func scrubStringPairDepth(resource, path, before, after string, opts Options, re
 				saDocs, _ = saRaw.([]any)
 			}
 			if rep.SecondaryRedactions > beforeCount || rep.FailClosedRedactions > beforeFailClosed {
+				markMovedSecrets(bYAML, sbDocs, aYAML, saDocs)
 				sbStr, errB := marshalYAMLDocs(sbDocs)
 				saStr, errA := marshalYAMLDocs(saDocs)
 				if errB == nil && errA == nil {
@@ -1763,7 +1765,8 @@ func referenceEnd(s string, pos int) int {
 
 // HasMarker reports whether s is, or contains, a value the scrubber replaced. A marker describes the
 // change between one position in before and the same position in after, so equal markers taken from
-// different positions say nothing about whether the values behind them are equal.
+// different positions say nothing about whether the values behind them are equal. Only inside a JSON or
+// YAML string markMovedSecrets makes them comparable.
 func HasMarker(s string) bool {
 	return HasRedaction(s) || paranoidLeafRe.MatchString(s)
 }
