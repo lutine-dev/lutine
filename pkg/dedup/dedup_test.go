@@ -910,6 +910,25 @@ func TestOutputDiffIsNotHTMLEscaped(t *testing.T) {
 	}
 }
 
+// Two projects that reorder different lists must not share a group, which would show only one of them.
+func TestDifferentReordersAreNotGrouped(t *testing.T) {
+	var inputs []ProjectInput
+	for name, letters := range map[string]string{"one": "abc", "two": "xyz"} {
+		var l []any
+		for _, c := range letters {
+			l = append(l, strings.Repeat(string(c), 40))
+		}
+		p := &plan.Plan{FormatVersion: "1.2", ResourceChanges: []plan.ResourceChange{{
+			Address: "aws_x.y", Type: "aws_x", Name: "y",
+			Change: plan.Change{Actions: []string{"update"}, Before: map[string]any{"l": l}, After: map[string]any{"l": []any{l[2], l[0], l[1]}}},
+		}}}
+		inputs = append(inputs, ProjectInput{Name: name, Scrubbed: scrub.Plan(p, scrub.Options{})})
+	}
+	if b := Build(inputs, bundle.Context{}); len(b.DiffGroups) != 2 {
+		t.Fatalf("got %d groups, want 2: %+v", len(b.DiffGroups), b.DiffGroups)
+	}
+}
+
 // Validate runs on every pushed bundle, so it must accept whatever Build makes of a plan.
 func TestEveryBuiltBundleIsValid(t *testing.T) {
 	r := rand.New(rand.NewSource(1))

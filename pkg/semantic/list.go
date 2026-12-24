@@ -2,7 +2,6 @@ package semantic
 
 import (
 	"cmp"
-	"fmt"
 	"hash/fnv"
 	"reflect"
 	"slices"
@@ -53,8 +52,8 @@ func (w *walker) diffList(p diffPath, bs, as, us []any, sensitive any) {
 	m.matchEqual(before, after)
 	equal := slices.Clone(m.after)
 	m.matchSimilar(before, after)
-	if moved := m.moved(); len(moved) > 0 {
-		w.add(p, reorderDiff(bs, withUnknown(as, us), moved, m))
+	if d, ok := reorderDiff(bs, withUnknown(as, us), m); ok {
+		w.add(p, d)
 	}
 	for i := range min(len(before), len(after)) {
 		if m.after[i] < 0 && m.before[i] < 0 {
@@ -204,58 +203,41 @@ func (m *matching) matchSimilar(before, after []element) {
 	}
 }
 
-// moved returns the smallest set of before indices whose elements changed places. Elements that only
-// shifted because others were added or removed keep their relative order and are not included.
-func (m *matching) moved() []int {
-	// Longest increasing subsequence of the after indices: tails[k] ends the best one of length k+1.
-	var tails []int
-	previous := make([]int, len(m.after))
+// reorderDiff reports matched elements that changed places. Elements that only shifted because others
+// were added or removed keep their relative order and do not count. It shows both lists if they are
+// short enough to read, and otherwise a diff with one line per matched element. The rest are left out:
+// they have entries of their own, and their markers must not be compared across indices.
+func reorderDiff(before []any, after any, m *matching) (AttrDiff, bool) {
+	order := slices.DeleteFunc(slices.Clone(m.after), func(j int) bool { return j < 0 })
+	if slices.IsSorted(order) {
+		return AttrDiff{}, false
+	}
+	line := func(i int) string {
+		text, _ := marshalJSON(before[i], "")
+		return text + "\n"
+	}
+	var from, to []string
 	for i, j := range m.after {
-		if j < 0 {
-			continue
-		}
-		k, _ := slices.BinarySearchFunc(tails, j, func(i, j int) int { return cmp.Compare(m.after[i], j) })
-		previous[i] = -1
-		if k > 0 {
-			previous[i] = tails[k-1]
-		}
-		if k == len(tails) {
-			tails = append(tails, i)
-		} else {
-			tails[k] = i
+		if j >= 0 {
+			from = append(from, line(i))
 		}
 	}
-	inOrder := make(map[int]bool, len(tails))
-	if len(tails) > 0 {
-		for i := tails[len(tails)-1]; i >= 0; i = previous[i] {
-			inOrder[i] = true
+	for _, i := range m.before {
+		if i >= 0 {
+			to = append(to, line(i))
 		}
 	}
-	var moved []int
-	for i, j := range m.after {
-		if j >= 0 && !inOrder[i] {
-			moved = append(moved, i)
-		}
+	if slices.Equal(from, to) { // only equal elements were swapped
+		return AttrDiff{}, false
 	}
-	return moved
-}
 
-// reorderDiff shows both lists if they are short enough to read, and otherwise which elements moved.
-func reorderDiff(before []any, after any, moved []int, m *matching) AttrDiff {
 	d := AttrDiff{Action: "update", Format: "scalar", Before: formatScalar(before), After: formatScalar(after)}
 	if max(utf8.RuneCountInString(d.Before), utf8.RuneCountInString(d.After)) <= 80 {
-		return d
+		return d, true
 	}
-	const maxShown = 3
-	var shown []string
-	for _, i := range moved[:min(len(moved), maxShown)] {
-		shown = append(shown, fmt.Sprintf("[%d] → [%d]", i, m.after[i]))
-	}
-	d.Before, d.After = "previous order", "reordered: "+strings.Join(shown, ", ")
-	if len(moved) > maxShown {
-		d.After += fmt.Sprintf(" (+%d more)", len(moved)-maxShown)
-	}
-	return d
+	d = unifiedDiff("json", from, to)
+	d.Action = "update"
+	return d, true
 }
 
 // features returns a sorted list of hashes of the non-empty values in v and where they are.

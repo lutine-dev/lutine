@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"math/rand"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -59,6 +60,8 @@ func TestDiffListMatchesByContent(t *testing.T) {
 		{"reorder", []string{ssh, http, https}, []string{https, ssh, http}, "", []string{"update ingress"}},
 		{"reorder and remove", []string{ssh, http, https}, []string{https, ssh}, "",
 			[]string{"update ingress", "remove ingress[1]"}},
+		{"equal elements that swapped places", []string{`"a"`, `"a"`, `"b"`}, []string{`"c"`, `"a"`, `"a"`}, "",
+			[]string{"add ingress[0]", "remove ingress[2]"}},
 		{"scalars", []string{`"a"`, `"b"`, `"c"`}, []string{`"b"`, `"c"`, `"d"`}, "",
 			[]string{"remove ingress[0]", "add ingress[2]"}},
 		{"changed scalar", []string{`"a"`, `"b"`}, []string{`"a"`, `"x"`}, "", []string{"update ingress[1]"}},
@@ -127,8 +130,42 @@ func TestDiffListReorderEntry(t *testing.T) {
 	}
 	a, b, c := rule(22, "10.0.0.0/8"), rule(80, "0.0.0.0/0"), rule(443, "0.0.0.0/0")
 	long := diffPlan(t, scrub.Options{}, listChange("ingress", []string{a, b, c}, []string{c, a, b}, ""))
-	if len(long) != 1 || long[0].After != "reordered: [2] → [0]" {
-		t.Errorf("got %+v", long)
+	want := "@@ -1,3 +1,3 @@\n+" + c + "\n " + a + "\n " + b + "\n-" + c
+	if len(long) != 1 || long[0].UnifiedDiff != want || long[0].AddedLines != 1 || long[0].RemovedLines != 1 {
+		t.Errorf("got %+v, want\n%s", long, want)
+	}
+
+	// An element that also changed or was removed has its own entry and stays out of this one.
+	mixed := diffPlan(t, scrub.Options{}, listChange("ingress", []string{a, b, c}, []string{rule(443, "10.1.0.0/16"), a}, ""))
+	if got, want := summary(mixed), []string{"update ingress", "update ingress[0].cidr_blocks[0]", "remove ingress[1]"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("got %v, want %v", got, want)
+	}
+	if d := mixed[0].UnifiedDiff; strings.Contains(d, "10.1.0.0/16") || strings.Contains(d, b) {
+		t.Errorf("reorder entry repeats other changes:\n%s", d)
+	}
+}
+
+// Reviews are compared by their content, so two different orders must never look the same.
+func TestDiffListEveryOrderIsDistinct(t *testing.T) {
+	var before []any
+	for i := range 6 {
+		before = append(before, fmt.Sprintf("%d-%s", i, strings.Repeat("x", 30)))
+	}
+	seen := map[string]bool{}
+	var permute func(order, rest []any)
+	permute = func(order, rest []any) {
+		if len(rest) == 0 {
+			diffs := DiffChange(plan.Change{Before: map[string]any{"l": before}, After: map[string]any{"l": order}})
+			seen[fmt.Sprint(diffs)] = true
+			return
+		}
+		for i := range rest {
+			permute(append(slices.Clone(order), rest[i]), slices.Delete(slices.Clone(rest), i, i+1))
+		}
+	}
+	permute(nil, before)
+	if len(seen) != 720 {
+		t.Errorf("720 orders gave %d different results", len(seen))
 	}
 }
 
@@ -272,17 +309,20 @@ func TestDiffListRandomEdits(t *testing.T) {
 
 func TestDiffListLargeListsStayFast(t *testing.T) {
 	const n = 10000
-	var before, renamed, reversed []any
+	var before, renamed, reversed, shuffled []any
 	for i := range n {
 		before = append(before, map[string]any{"name": fmt.Sprint("a", i), "protocol": "tcp", "zone": "x"})
 		renamed = append(renamed, map[string]any{"name": fmt.Sprint("b", i), "protocol": "tcp", "zone": "x"})
 		reversed = append(reversed, map[string]any{"name": fmt.Sprint("a", n-1-i), "protocol": "tcp", "zone": "x"})
 	}
+	for _, i := range rand.New(rand.NewSource(1)).Perm(n) {
+		shuffled = append(shuffled, before[i])
+	}
 	start := time.Now()
 	for _, c := range []struct {
 		after []any
 		want  int
-	}{{renamed, n}, {reversed, 1}, {before[1:], 1}} {
+	}{{renamed, n}, {reversed, 1}, {shuffled, 1}, {before[1:], 1}} {
 		if got := DiffChange(plan.Change{Before: map[string]any{"l": before}, After: map[string]any{"l": c.after}}); len(got) != c.want {
 			t.Errorf("got %d entries, want %d", len(got), c.want)
 		}

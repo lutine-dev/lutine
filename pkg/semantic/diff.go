@@ -243,27 +243,26 @@ func DiffBlob(before, after string) AttrDiff {
 		}
 	}
 
-	rawDiff, err := difflib.GetUnifiedDiffString(difflib.UnifiedDiff{
-		A:       difflib.SplitLines(ensureTrailingNewline(normB)),
-		B:       difflib.SplitLines(ensureTrailingNewline(normA)),
-		Context: 3,
-	})
-	if err != nil {
-		rawDiff = fmt.Sprintf("- %s\n+ %s", normB, normA)
-	}
-
+	d := unifiedDiff(format, difflib.SplitLines(ensureTrailingNewline(normB)), difflib.SplitLines(ensureTrailingNewline(normA)))
+	d.TotalBeforeLines, d.TotalAfterLines = totalB, totalA
 	if format == "hcl" {
-		rawDiff = annotateHCLHunks(rawDiff, normA, normB)
+		d.UnifiedDiff = annotateHCLHunks(d.UnifiedDiff, normA, normB)
 	}
+	return d
+}
 
-	added, removed := countDiffLines(rawDiff)
+// unifiedDiff compares lines that each end in a newline.
+func unifiedDiff(format string, before, after []string) AttrDiff {
+	// Writing to a string cannot fail.
+	text, _ := difflib.GetUnifiedDiffString(difflib.UnifiedDiff{A: before, B: after, Context: 3})
+	added, removed := countDiffLines(text)
 	return AttrDiff{
 		Format:           format,
-		UnifiedDiff:      strings.TrimRight(rawDiff, "\n"),
+		UnifiedDiff:      strings.TrimRight(text, "\n"),
 		AddedLines:       added,
 		RemovedLines:     removed,
-		TotalBeforeLines: totalB,
-		TotalAfterLines:  totalA,
+		TotalBeforeLines: len(before),
+		TotalAfterLines:  len(after),
 	}
 }
 
