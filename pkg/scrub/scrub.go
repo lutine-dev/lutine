@@ -67,11 +67,22 @@ type secretRule struct {
 // part of a password.
 const htmlTag = `(?:</[A-Za-z][\w:.-]*\s*>|<(?i:a|b|blockquote|br|code|dd|div|dl|dt|em|font|h[1-6]|hr|i|img|kbd|label|li|ol|p|pre|small|span|strong|table|tbody|td|th|thead|tr|tt|u|ul)(?:\s[^<>]*)?/?>)`
 
+// bracketPair matches the first name in a nested object, as in { type = string } or {type: string}.
+const (
+	bracketPair = `[A-Za-z_][\w.-]*(?:\s+[:=]|[:=]>?(?:$|[\s"'{\[]))`
+
+	// secretName and secretSep are the name and the separator in inlineSecretKeyRe.
+	secretName = `[A-Za-z0-9_.-]*?(?:password|passwd|passphrase|pwd|pass|secret|token|key|credentials?|creds)(?:[_-]?(?:value|val|string|str|data|text|plain|plaintext|raw|body|content|payload|hash|digest|b64|base64|hex|bytes|binary|pem|pkcs8|openssh))?`
+	secretSep  = `\s*[?+!]?[:=]\s*`
+)
+
 var (
 	envVarPlaceholderRe = regexp.MustCompile(`^\$[A-Z][A-Z0-9_]{1,}$`)
 	// refPlaceholderRe allows an unclosed index because an unquoted value ends at a quote or "]".
 	refPlaceholderRe   = regexp.MustCompile(`^(?:var|local|env|data|module)\.[A-Za-z0-9_.\[\]*"'-]+$`)
 	anglePlaceholderRe = regexp.MustCompile(`^<[A-Za-z0-9_.-]+>$`)
+	// bracePlaceholderRe matches a placeholder such as {token} or {####} at the start of a text.
+	bracePlaceholderRe = regexp.MustCompile(`^\{(?:[\w.-]+|[^A-Za-z0-9{}\r\n]*)\}`)
 	// secretRefRe matches the address of a secret that is stored elsewhere (an AWS ARN, a Vault path or
 	// a Google Secret Manager name), and Vault transit ciphertext, which is at least 28 bytes long.
 	secretRefRe = regexp.MustCompile(`(?i)^(?:` +
@@ -85,19 +96,45 @@ var (
 	redactedConnStringRe = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9+.-]{1,20}://[^:@/\s]*:\[REDACTED:connection-string-credential\]@[A-Za-z0-9.:_-]+(?:/[A-Za-z0-9_.-]*)?$`)
 	// heredocRe matches the first line of a heredoc and captures its delimiter.
 	heredocRe = regexp.MustCompile(`^<<[-~]?["']?([A-Za-z_][\w-]*)["']?[ \t]*\r?\n`)
+	// shellHeredocRe is heredocRe for the first line of a command such as "$(cat <<EOF. It captures the
+	// command as well.
+	shellHeredocRe = regexp.MustCompile(`^\\?["']?(\$\([^\n]*?|` + "`[^\\n`]*?" + `)<<[-~]?[ \t]*\\?["']?([A-Za-z_][\w-]*)["']?[^\n]*\r?\n`)
+	// containerRe matches the opening of a nested object, list or loop, whose names and values are
+	// scanned on their own.
+	containerRe = regexp.MustCompile(`^(?:\{(?:$|[\s"'\\{%]|for\s|` + bracketPair + `)|\[\s*(?:$|["'\\{\[]|for\s|` + bracketPair + `))`)
+	// nextLinePairRe matches a name and its separator on the line below an empty value.
+	nextLinePairRe = regexp.MustCompile(`^["']?[A-Za-z_][\w.-]{0,127}["']?(?::\s|\s+=\s)`)
+	// openingPairRe matches a bracket before a name=value or name: value pair.
+	openingPairRe = regexp.MustCompile(`^\{\s*\\?["']?[A-Za-z_][\w.-]*\\?["']?\s*[:=]`)
 	// labelEndRe matches the markup between a label and its value, as in "<b>Password:</b> hunter2" or
 	// "<td>Password:</td><td>hunter2</td>".
 	labelEndRe = regexp.MustCompile(`^</[A-Za-z][\w:.-]*\s*>(?:\s|&nbsp;|` + htmlTag + `)*`)
 	htmlTagRe  = regexp.MustCompile(`^` + htmlTag)
-	// nextPairRe matches the separator before another name=value pair, as in a URL query or a database
-	// connection string. Only the names listed here may contain a space. An empty value does not count,
-	// because a password can end in "=".
-	nextPairRe = regexp.MustCompile(`(?i)^(?:&amp;|[&;])(?:[a-z_][\w.\[\]-]*|initial catalog|data source|user id|` +
+	// operatorEndRe matches the rest of an operator such as =>, := or == after its first character.
+	operatorEndRe = regexp.MustCompile(`^[=>]{1,2}(?:\s+|(\\?["']))`)
+	// blockScalarRe matches the first line of YAML block text (| or >), with an optional tag or anchor.
+	blockScalarRe = regexp.MustCompile(`^(?:[!&]\S*[ \t]+){0,2}[|>][+-]?[1-9]?[+-]?[ \t]*(?:#[^\n]*)?\r?\n`)
+	yamlTagRe     = regexp.MustCompile(`^!!(?:str|binary|int|float)[ \t]+`)
+	// emphasisEndRe matches the end of bold text or code between a label and its value, as in
+	// "**Password:** hunter2".
+	emphasisEndRe = regexp.MustCompile("^(\\*{1,3}|_{2}|`)[ \\t]+")
+	// nextPairRe matches the separator before another name=value pair, as in a URL query, a list of
+	// options or a database connection string. Only the names listed here may contain a space. An empty
+	// value does not count, because a password can end in "=".
+	nextPairRe = regexp.MustCompile(`(?i)^["')\]}]{0,8}(?:(?:&amp;|[&;,])(?:[a-z_][\w.\[\]-]{0,63}|initial catalog|data source|user id|` +
 		`integrated security|persist security info|(?:connect|connection|command) timeout|application (?:name|intent)|` +
-		`(?:max|min) pool size|multiple active result sets|trust server certificate|ssl mode)=[^=\s"',)}\]]`)
-	connStringCredRe  = regexp.MustCompile(`([A-Za-z][A-Za-z0-9+.-]{1,20}://)([^:@/\s"'<>\\]*):([^@/\s"'\\]+)@`)
-	httpAuthHeaderRe  = regexp.MustCompile(`(?i)\b(?:authorization|proxy-authorization)(?:\\["']|["'])?\s*[:=]\s*(?:\\["']|["'])?(?:bearer|basic|token)\s+`)
-	inlineSecretKeyRe = regexp.MustCompile(`(?i)(?:^|[^A-Za-z0-9_:])(?:\\["']|["'])?([A-Za-z0-9_.-]*?(?:password|passwd|passphrase|pwd|pass|secret|token|key|credentials?|creds)(?:[_-]?(?:value|val|string|str|data|text|plain|plaintext|raw|body|content|payload|hash|digest|b64|base64|hex|bytes|binary|pem|pkcs8|openssh))?)(?:\\["']|["'])?\s*[:=]\s*`)
+		`(?:max|min) pool size|multiple active result sets|trust server certificate|ssl mode)=[^=\s"',)}\]]|` +
+		`,(?:[a-z_][\w.-]{0,63}=["'][^\s"']|\\?["'][\w.-]{1,64}\\?["']\s*(?::|=>)|[a-z_][\w.-]{0,63}:[\s"']))`)
+	// nextElementRe matches the end of a list element or argument before the next one, as in
+	// ["PASSWORD=abc","USER=app"], and the end of an HTML attribute.
+	nextElementRe    = regexp.MustCompile(`^(?:["'][)\]}]{0,8},\\*["'{\[(]|[)\]}]{1,8},\\*["'{\[(]|["'][ \t]*/?>)`)
+	connStringCredRe = regexp.MustCompile(`([A-Za-z][A-Za-z0-9+.-]{1,20}://)([^:@/\s"'<>\\]*):([^@/\s"'\\]+)@`)
+	httpAuthHeaderRe = regexp.MustCompile(`(?i)\b(?:authorization|proxy-authorization)(?:\\["']\]?|["'` + "`" + `]\]?|\]|\*{1,3}|_{2}|(?:</[a-z][\w:.-]*\s*>\s*)+)?\s*(?:=>|[:=])\s*(?:\\["']|["'])?(?:bearer|basic|token)\s+`)
+	// inlineSecretKeyRe matches a secret name and the separator after it. The name may be quoted, bold or
+	// inside an HTML tag, as in **Password**: or <b>Password</b>:, and be an index, as in env["PASSWORD"] =.
+	// It needs a character before the name.
+	inlineSecretKeyRe = regexp.MustCompile(`(?i)[^A-Za-z0-9_:](?:\\["']|["']|:)?(` + secretName + `)(?:\\["']\]?|["'` + "`" + `]\]?|\*{1,3}|_{2}|(?:</[a-z][\w:.-]*\s*>\s*)+)?` + secretSep +
+		`|\[:?(` + secretName + `)\]` + secretSep)
 )
 
 var defaultSecretRules = []secretRule{
@@ -980,9 +1017,12 @@ func findHTTPAuthHeaders(input string) []rawReplacement {
 	return repls
 }
 
-// headerPlaceholderEnd returns the end of the template or <token> that starts at pos, or -1 if there is
-// none. An HTML tag is not a placeholder: the credentials may follow it.
+// headerPlaceholderEnd returns the end of the template, {token} or <token> that starts at pos, or -1 if
+// there is none. An HTML tag is not a placeholder: the credentials may follow it.
 func headerPlaceholderEnd(input string, pos int) int {
+	if loc := bracePlaceholderRe.FindStringIndex(input[pos:min(len(input), pos+maxReferenceLen)]); loc != nil {
+		return pos + loc[1]
+	}
 	i := strings.IndexByte(input[pos:min(len(input), pos+maxReferenceLen)], '>')
 	if i < 0 || !anglePlaceholderRe.MatchString(input[pos:pos+i+1]) || htmlTagRe.MatchString(input[pos:pos+i+1]) {
 		return referenceEnd(input, pos)
@@ -993,55 +1033,173 @@ func headerPlaceholderEnd(input string, pos int) int {
 // headerValueEnd returns the end of the credentials that begin at start. Templates belong to them, even
 // with spaces inside, as in $(cat /run/token), and so does the opening of an unclosed one.
 func headerValueEnd(input string, start int) int {
-	pos := start
+	pos := max(start, headerPlaceholderEnd(input, start))
+	nameFrom := -1
+loop:
 	for pos < len(input) {
+		c := input[pos]
 		switch end := referenceEnd(input, pos); {
 		case end > 0:
 			pos = end
 		case strings.HasPrefix(input[pos:], "${"), strings.HasPrefix(input[pos:], "{{"):
 			pos += 2
-		case strings.IndexByte(" \t\r\n\f\"',;}{\\", input[pos]) >= 0, (input[pos] == '<' || input[pos] == '>') && separatesMarkup(input, start, pos):
-			return pos
+		case strings.IndexByte("\"'\\", c) >= 0, strings.IndexByte("&)]", c) < 0 && endsValue(input, start, pos),
+			c == '{' && openingPairRe.MatchString(input[pos:min(len(input), pos+maxPairLen)]):
+			break loop
 		default:
+			if nameFrom < 0 && strings.IndexByte(",;{}", c) >= 0 {
+				nameFrom = pos
+			}
 			pos++
 		}
 	}
-	return pos
+	if nameFrom < 0 {
+		return pos
+	}
+	return nextSecretName(input, nameFrom, pos)
+}
+
+// nextSecretName returns the start of the first name of a secret between start and end, or end if there
+// is none. "+" and "/" don't count as the character before it, because they are common in credentials.
+func nextSecretName(input string, start, end int) int {
+	text := input[start:min(len(input), end+maxPairLen)]
+	for _, loc := range inlineSecretKeyRe.FindAllStringSubmatchIndex(text, -1) {
+		if loc[2] <= 0 || start+loc[2] >= end || strings.IndexByte("+/", text[loc[2]-1]) >= 0 || !isSecretKey(text[loc[2]:loc[3]]) {
+			continue
+		}
+		return start + loc[2]
+	}
+	return end
 }
 
 func findInlineSecretAssignments(input string) []rawReplacement {
-	indices := inlineSecretKeyRe.FindAllStringSubmatchIndex(input, -1)
 	var repls []rawReplacement
 	minStart := 0
+	text := "\n" + input
 
-	for _, loc := range indices {
-		sepEnd := loc[1]
-		keyStart, keyEnd := loc[2], loc[3]
-		// A key inside the previous value still counts if its own value lies beyond it.
-		if sepEnd < minStart || keyStart < 0 || keyEnd <= keyStart || sepEnd >= len(input) {
+	for from := 0; from < len(text); {
+		loc := inlineSecretKeyRe.FindStringSubmatchIndex(text[from:])
+		if loc == nil {
+			break
+		}
+		if loc[2] < 0 {
+			loc[2], loc[3] = loc[4], loc[5]
+		}
+		// Positions in input, which begins one character later than text.
+		keyStart, keyEnd, sepEnd := from+loc[2]-1, from+loc[3]-1, from+loc[1]-1
+		// The end of a separator can be the character before the next name.
+		if from = sepEnd + 1; strings.IndexByte("= \t\r\n", text[from-1]) >= 0 {
+			from--
+		}
+		if keyEnd <= keyStart || sepEnd >= len(input) {
+			continue
+		}
+		// A key inside the previous value still counts if its own value ends beyond it.
+		if minStart-sepEnd > maxReferenceLen {
 			continue
 		}
 		keyName := input[keyStart:keyEnd]
 		if !isSecretKey(keyName) {
 			continue
 		}
-		valStart, valEnd, ok := parseAssignedValueSpan(input, sepEnd)
-		if !ok || valEnd <= valStart {
+		// "DB_PASSWORD:" without a value, and "PORT: 80" on the next line.
+		if strings.Contains(input[keyEnd:sepEnd], "\n") && nextLinePairRe.MatchString(input[sepEnd:min(len(input), sepEnd+maxPairLen)]) {
+			continue
+		}
+		valStart, valEnd, ok := assignedValueSpan(input, keyStart, keyEnd, sepEnd)
+		if !ok || valEnd <= valStart || valEnd <= minStart {
 			continue
 		}
 		candidate := input[valStart:valEnd]
 		if !isSecretKeyValueCandidate(keyName, candidate) {
 			continue
 		}
-		repls = append(repls, rawReplacement{start: valStart, end: valEnd})
+		if valStart < minStart {
+			repls[len(repls)-1].end = valEnd
+		} else {
+			repls = append(repls, rawReplacement{start: valStart, end: valEnd})
+		}
 		minStart = valEnd
 	}
 	return repls
 }
 
+// assignedValueSpan returns the span of the value behind the separator that ends at pos. The name of the
+// secret stands between keyStart and keyEnd.
+func assignedValueSpan(input string, keyStart, keyEnd, pos int) (start, end int, ok bool) {
+	if start, end, ok = blockScalarBody(input, keyStart, pos); ok {
+		return start, end, ok
+	}
+	if start, end, ok = bracedConnStringValue(input, keyStart, pos); ok {
+		return start, end, ok
+	}
+	return parseAssignedValueSpan(input, skipOperator(input, keyEnd, pos))
+}
+
+// blockScalarBody returns the span of the YAML block text whose first line begins at pos. It is empty
+// if there is no text. The name of the secret begins at keyStart: the lines that belong to the text are
+// indented further. Template lines such as {{ if }} may stand anywhere between them.
+func blockScalarBody(input string, keyStart, pos int) (start, end int, ok bool) {
+	loc := blockScalarRe.FindStringIndex(input[pos:min(len(input), pos+maxReferenceLen)])
+	if loc == nil || !strings.HasSuffix(strings.TrimRight(input[:pos], " \t\r\n"), ":") {
+		return 0, 0, false
+	}
+	lineStart := strings.LastIndexByte(input[:keyStart], '\n') + 1
+	prefix := input[lineStart:keyStart]
+	column := len(strings.TrimRight(prefix, `\"'`))
+	if strings.Trim(prefix, " \t-?\\\"'") != "" {
+		column = len(prefix) - len(strings.TrimLeft(prefix, " \t"))
+	}
+	for line := pos + loc[1]; line < len(input); {
+		next := len(input)
+		if i := strings.IndexByte(input[line:], '\n'); i >= 0 {
+			next = line + i + 1
+		}
+		text := strings.TrimLeft(input[line:next], " \t")
+		switch indent := next - line - len(text); {
+		case strings.TrimSpace(text) == "":
+		case indent > column:
+			if end == 0 {
+				start = line + indent
+			}
+			end = line + len(strings.TrimRight(input[line:next], " \t\r\n"))
+		case !strings.HasPrefix(text, "{{") && !strings.HasPrefix(text, "{%"):
+			return start, end, true
+		}
+		line = next
+	}
+	return start, end, true
+}
+
+// skipOperator returns the position of the value behind the separator that ends at pos. The name of the
+// secret ends at keyEnd.
+func skipOperator(input string, keyEnd, pos int) int {
+	rest := input[pos:min(len(input), pos+maxReferenceLen)]
+	if loc := yamlTagRe.FindStringIndex(rest); loc != nil {
+		return pos + loc[1]
+	}
+	if loc := operatorEndRe.FindStringSubmatchIndex(rest); loc != nil {
+		if loc[2] >= 0 {
+			return pos + loc[2]
+		}
+		return pos + loc[1]
+	}
+	if loc := emphasisEndRe.FindStringSubmatchIndex(rest); loc != nil {
+		label := input[max(0, keyEnd-maxReferenceLen):keyEnd]
+		if strings.Contains(label[strings.LastIndexByte(label, '\n')+1:], rest[:loc[3]]) {
+			return pos + loc[1]
+		}
+	}
+	return pos
+}
+
 func parseAssignedValueSpan(input string, pos int) (int, int, bool) {
 	if pos >= len(input) {
 		return 0, 0, false
+	}
+
+	if start, end, ok := heredocBody(input, pos); ok {
+		return start, end, end > start
 	}
 
 	// Escaped quote value: \"...\" or \'...\'
@@ -1103,14 +1261,12 @@ func parseAssignedValueSpan(input string, pos int) (int, int, bool) {
 		return 0, 0, false
 	}
 
-	// Do not treat nested objects/arrays as scalar values, unlike templates and markers.
 	rest := input[pos:]
 	if (rest[0] == '{' || rest[0] == '[') &&
 		!strings.HasPrefix(rest, "{{") && !strings.HasPrefix(rest, "[REDACTED:") && !strings.HasPrefix(rest, "[SENSITIVE") {
-		return 0, 0, false
-	}
-	if start, end, ok := heredocBody(input, pos); ok {
-		return start, end, end > start
+		if start, end, ok := bracketContent(input, pos); ok {
+			return start, end, end > start
+		}
 	}
 	if loc := labelEndRe.FindStringIndex(rest); loc != nil {
 		return parseAssignedValueSpan(input, pos+loc[1])
@@ -1118,11 +1274,11 @@ func parseAssignedValueSpan(input string, pos int) (int, int, bool) {
 
 	// An empty value followed by a comment, as in an .env or INI file.
 	if (rest[0] == '#' || rest[0] == ';') &&
-		(endsValue(input, pos+1) || strings.HasSuffix(strings.TrimRight(input[:pos], " \t"), "\n")) {
+		(closesText(input, pos+1) || strings.HasSuffix(strings.TrimRight(input[:pos], " \t"), "\n")) {
 		return 0, 0, false
 	}
 
-	// Unquoted value: stop at whitespace or common delimiters outside markers and templates.
+	// Unquoted value: stop at the text around it, but not inside markers and templates.
 	valStart := pos
 	i := valStart
 	for i < len(input) {
@@ -1130,7 +1286,7 @@ func parseAssignedValueSpan(input string, pos int) (int, int, bool) {
 			i = end
 			continue
 		}
-		if endsValue(input, i) || separatesValue(input, valStart, i) {
+		if endsValue(input, valStart, i) {
 			break
 		}
 		i++
@@ -1138,12 +1294,95 @@ func parseAssignedValueSpan(input string, pos int) (int, int, bool) {
 	return valStart, i, i > valStart
 }
 
-// heredocBody returns the span of the lines between the heredoc opener at pos and its delimiter. The
-// delimiter may be indented, as in HCL. Without one, the body goes on to the end of the input.
-func heredocBody(input string, pos int) (start, end int, ok bool) {
-	loc := heredocRe.FindStringSubmatchIndex(input[pos:])
-	if loc == nil {
+// bracketContent returns the span of what the bracket at pos holds, as in password=[hunter2]. It is
+// empty for a placeholder and for a nested object or list, whose own names and values are scanned
+// separately. It returns false if the bracket is part of the value, as in password=[hunter2.
+func bracketContent(input string, pos int) (start, end int, ok bool) {
+	line := input[pos:min(len(input), pos+maxReferenceLen)]
+	if i := strings.IndexAny(line, "\r\n"); i >= 0 {
+		line = line[:i]
+	}
+	if containerRe.MatchString(line) {
+		return 0, 0, true
+	}
+	closing := matchingBracket(line)
+	if closing < 0 || !endsValue(input, pos, pos+closing+1) {
 		return 0, 0, false
+	}
+	if loc := bracePlaceholderRe.FindStringIndex(line); loc != nil && loc[1] == closing+1 {
+		return 0, 0, true
+	}
+	placeholders := true
+	for _, element := range strings.Split(line[1:closing], ",") {
+		placeholders = placeholders && isPlaceholder(strings.TrimSpace(element))
+	}
+	if placeholders {
+		return 0, 0, true
+	}
+	return pos + 1, pos + closing, true
+}
+
+// matchingBracket returns the index of the bracket that closes the one s begins with, or -1.
+func matchingBracket(s string) int {
+	closing := byte('}')
+	if s[0] == '[' {
+		closing = ']'
+	}
+	depth := 0
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case s[0]:
+			depth++
+		case closing:
+			if depth--; depth == 0 {
+				return i
+			}
+		}
+	}
+	return -1
+}
+
+// bracedConnStringValue returns the span of a value in braces inside an ODBC connection string, as in
+// Pwd={hunter2;x};Server=db. "}}" stands for a brace in the value. The name of the secret begins at
+// keyStart.
+func bracedConnStringValue(input string, keyStart, pos int) (start, end int, ok bool) {
+	if input[pos] != '{' || strings.HasPrefix(input[pos:], "{{") {
+		return 0, 0, false
+	}
+	for end = pos + 1; end < min(len(input), pos+maxReferenceLen) && input[end] != '\n'; end++ {
+		if input[end] != '}' {
+			continue
+		}
+		if strings.HasPrefix(input[end:], "}}") {
+			end++
+			continue
+		}
+		next := input[end+1 : min(len(input), end+1+maxPairLen)]
+		return pos + 1, end, strings.HasSuffix(strings.TrimRight(input[:keyStart], " "), ";") ||
+			strings.HasPrefix(next, ";") && nextPairRe.MatchString(next)
+	}
+	return 0, 0, false
+}
+
+// heredocBody returns the span of the lines between the heredoc opener at pos and its delimiter. The
+// delimiter may be indented, as in HCL. Without one, the body goes on to the end of the input. The
+// opener may stand inside a shell command, as in $(cat <<EOF.
+func heredocBody(input string, pos int) (start, end int, ok bool) {
+	head, closing := input[pos:min(len(input), pos+maxReferenceLen)], ""
+	loc := heredocRe.FindStringSubmatchIndex(head)
+	if loc == nil {
+		if loc = shellHeredocRe.FindStringSubmatchIndex(head); loc == nil {
+			return 0, 0, false
+		}
+		// "<<<" begins no heredoc, and neither does "<<" after the end of the command.
+		if command := head[loc[2]:loc[3]]; strings.HasSuffix(command, "<") || referenceEnd(command, 0) > 0 {
+			return 0, 0, false
+		}
+		// Text right after the command belongs to the value as well.
+		if end := referenceEnd(input, pos); end > 0 && !endsValue(input, pos, end) {
+			return 0, 0, false
+		}
+		loc, closing = []int{loc[0], loc[1], loc[4], loc[5]}, ")`\\\"'; "
 	}
 	delimiter := input[pos+loc[2] : pos+loc[3]]
 	start = pos + loc[1]
@@ -1152,7 +1391,7 @@ func heredocBody(input string, pos int) (start, end int, ok bool) {
 		if i := strings.IndexByte(input[line:], '\n'); i >= 0 {
 			next = line + i + 1
 		}
-		if strings.TrimSpace(input[line:next]) == delimiter {
+		if strings.TrimRight(strings.TrimSpace(input[line:next]), closing) == delimiter {
 			return start, start + len(strings.TrimRight(input[start:line], "\r\n")), true
 		}
 		line = next
@@ -1160,33 +1399,61 @@ func heredocBody(input string, pos int) (start, end int, ok bool) {
 	return start, len(input), true
 }
 
-// endsValue reports whether an unquoted value ends before pos, whatever follows.
-func endsValue(input string, pos int) bool {
-	return pos >= len(input) || strings.IndexByte(" \t\r\n,}])\"'", input[pos]) >= 0
-}
-
-// separatesValue reports whether the character at pos belongs to the text around the unquoted value
-// that begins at start. A password may contain "&", ";", "<", ">" and "#", so they only count as a
-// separator when what follows shows it.
-func separatesValue(input string, start, pos int) bool {
+// endsValue reports whether an unquoted value that begins at start ends before pos. A password may
+// contain punctuation, so a character such as "," or ")" only ends it when what follows shows that it
+// belongs to the text around the value.
+func endsValue(input string, start, pos int) bool {
+	if pos >= len(input) {
+		return true
+	}
 	switch input[pos] {
-	case '&', ';':
-		return endsValue(input, pos+1) || nextPairRe.MatchString(input[pos:min(len(input), pos+maxReferenceLen)])
+	case ' ', '\t', '\r', '\n', '\f':
+		return true
+	case ',', ')', ']', '}', '"', '\'', '&', ';':
+		if (input[pos] != '&' && input[pos] != ';' || closesText(input, pos+1)) && endsText(input, pos) {
+			return true
+		}
+		next := input[pos:min(len(input), pos+maxPairLen)]
+		return nextPairRe.MatchString(next) || nextElementRe.MatchString(next)
 	case '<', '>':
 		return separatesMarkup(input, start, pos)
 	}
 	return false
 }
 
-// separatesMarkup is separatesValue for "<" and ">". A value that itself begins with "<" goes on past
-// both, because the tag may only wrap the secret: password=<b>hunter2</b>.
+// maxPairLen is enough for nextPairRe and nextElementRe.
+const maxPairLen = 160
+
+// endsText reports whether only closing punctuation stands between pos and the next space.
+func endsText(input string, pos int) bool {
+	for end := min(len(input), pos+16); pos < end; pos++ {
+		switch c := input[pos]; {
+		case c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\f':
+			return true
+		case c == '\\' && pos+1 < len(input) && strings.IndexByte("nrt", input[pos+1]) >= 0:
+			return true
+		case strings.IndexByte(",;:.&)]}\"'`>\\", c) < 0:
+			return false
+		}
+	}
+	return pos >= len(input)
+}
+
+// closesText reports whether pos is at the end of the input, a space, a quote or closing punctuation. "&",
+// ";" and ">" need this right after them, because they are more common in passwords.
+func closesText(input string, pos int) bool {
+	return pos >= len(input) || strings.IndexByte(" \t\r\n,}])\"'", input[pos]) >= 0
+}
+
+// separatesMarkup is endsValue for "<" and ">". A value that itself begins with "<" goes on past both,
+// because the tag may only wrap the secret: password=<b>hunter2</b>.
 func separatesMarkup(input string, start, pos int) bool {
 	if input[start] == '<' {
 		return false
 	}
 	next := input[pos:min(len(input), pos+maxReferenceLen)]
 	if input[pos] == '>' {
-		return endsValue(input, pos+1) || htmlTagRe.MatchString(next[1:])
+		return closesText(input, pos+1) && endsText(input, pos+1) || htmlTagRe.MatchString(next[1:])
 	}
 	return htmlTagRe.MatchString(next)
 }
