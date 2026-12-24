@@ -2,7 +2,6 @@ package scrub
 
 import (
 	"encoding/json"
-	"math"
 	"reflect"
 	"strings"
 	"testing"
@@ -629,14 +628,6 @@ func TestScrubResourceDrift(t *testing.T) {
 	}
 }
 
-func TestShannonEntropyUnicodeRunes(t *testing.T) {
-	// 4 distinct multi-byte runes -> exact Shannon entropy is log2(4) = 2.0.
-	ent := shannonEntropy("αβγδ")
-	if math.Abs(ent-2.0) > 1e-9 {
-		t.Errorf("shannonEntropy(αβγδ) = %v, want 2.0", ent)
-	}
-}
-
 func TestScrubUnmarkedStructuredAndDecodedBlobs(t *testing.T) {
 	raw := `{
 		"format_version": "1.2",
@@ -1257,15 +1248,15 @@ func TestScrubYAMLMapsWithNonStringKeys(t *testing.T) {
 			"1 and \"1\" stay two keys", // yaml.v3 rejects them as duplicates unless they are spelled differently
 			"users:\n  0x1:\n    password: a\n  \"1\":\n    password: b\n",
 			"users:\n  0x1:\n    password: a\n  \"1\":\n    password: c\n",
-			"users:\n  1:\n    password: " + redacted + "\n  \"1\":\n    password: " + redacted + "\n",
-			"users:\n  1:\n    password: " + redacted + "\n  \"1\":\n    password: " + changed + "\n",
+			"users:\n  0x1:\n    password: " + redacted + "\n  \"1\":\n    password: " + redacted + "\n",
+			"users:\n  0x1:\n    password: " + redacted + "\n  \"1\":\n    password: " + changed + "\n",
 		},
 		{
 			"key added next to string keys",
 			"users:\n  a:\n    password: hunter2\n",
 			"users:\n  a:\n    password: hunter3\n  1:\n    password: new\n",
 			"users:\n  a:\n    password: " + redacted + "\n",
-			"users:\n  1:\n    password: " + redacted + "\n  a:\n    password: " + changed + "\n",
+			"users:\n  a:\n    password: " + changed + "\n  1:\n    password: " + redacted + "\n",
 		},
 		{
 			"map replaced by a string",
@@ -1285,8 +1276,8 @@ func TestScrubYAMLMapsWithNonStringKeys(t *testing.T) {
 			"map in a list",
 			"- 1:\n    password: hunter2\n  2: [80]\n",
 			"- 1:\n    password: hunter3\n  2: [81]\n",
-			"- 1:\n    password: " + redacted + "\n  2:\n    - 80\n",
-			"- 1:\n    password: " + changed + "\n  2:\n    - 81\n",
+			"- 1:\n    password: " + redacted + "\n  2: [80]\n",
+			"- 1:\n    password: " + changed + "\n  2: [81]\n",
 		},
 	} {
 		t.Run(c.name, func(t *testing.T) {

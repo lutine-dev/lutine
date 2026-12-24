@@ -24,7 +24,7 @@ func TestScrubSecretMaps(t *testing.T) {
 		"fields about them": {obj{"tokens": obj{"a": "hunter2", "type": "jwt", "token_ttl": 60.0, "max_age": 5.0}}, obj{"tokens": obj{"a": r, "type": "jwt", "token_ttl": 60.0, "max_age": 5.0}}},
 		"JSON":              {`{"n":1,"passwords":{"a":"hunter2"}}`, `{"n":1,"passwords":{"a":"` + r + `"}}`},
 		"JSON under it":     {obj{"passwords": `{"a":"hunter2"}`}, obj{"passwords": `{"a":"` + r + `"}`}},
-		"YAML":              {"n: 1\npasswords:\n  a: hunter2\n  1: hunter3\n", "\"n\": 1\npasswords:\n  1: '" + r + "'\n  a: '" + r + "'\n"},
+		"YAML":              {"n: 1\npasswords:\n  a: hunter2\n  1: hunter3\n", "n: 1\npasswords:\n  a: '" + r + "'\n  1: '" + r + "'\n"},
 
 		"manifest": {
 			obj{"kind": "Secret", "metadata": obj{"name": "a"}, "type": "Opaque", "data": obj{"a": "aHVudGVyMg==", "type": "hunter2"}, "stringData": obj{"b.c": "hunter2"}},
@@ -32,7 +32,7 @@ func TestScrubSecretMaps(t *testing.T) {
 		},
 		"YAML manifest": {
 			"kind: ConfigMap\ndata:\n  a: b\n---\nkind: Secret\ndata:\n  a: hunter2\n",
-			"data:\n  a: b\nkind: ConfigMap\n---\ndata:\n  a: '" + r + "'\nkind: Secret\n",
+			"kind: ConfigMap\ndata:\n  a: b\n---\nkind: Secret\ndata:\n  a: '" + r + "'\n",
 		},
 		"part of a manifest": {obj{"stringData": obj{"a": "hunter2"}}, obj{"stringData": obj{"a": r}}},
 

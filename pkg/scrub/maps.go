@@ -3,6 +3,7 @@ package scrub
 import (
 	"fmt"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 )
@@ -30,6 +31,7 @@ var describingFields = map[string]struct{}{
 // surroundings are what the fields around a value say about it.
 type surroundings struct {
 	secretEntries bool // every value in this map is a secret
+	namedSecret   bool // another element of the list says that the value field of this one is a secret
 
 	// before and after are the parts of a command before the value, on both sides of a change. If only one
 	// side is scrubbed, it is before.
@@ -49,7 +51,58 @@ func isSecretMapName(name string) bool {
 	}
 	// A list called secrets mostly holds names, but a map gives each of them a value.
 	tokens := splitKeyTokens(name)
-	return len(tokens) == 1 && tokens[0] == "secrets"
+	n := len(tokens)
+	if n == 1 {
+		return tokens[0] == "secrets"
+	}
+	if n == 0 {
+		return false
+	}
+	// db_password_by_env, api_key_per_region
+	if i := slices.IndexFunc(tokens, func(t string) bool { return t == "by" || t == "per" }); i > 0 && i < n-1 {
+		before := strings.Join(tokens[:i], "_")
+		return isSecretKey(before) || isSecretMapName(before)
+	}
+	if tokens[n-1] == "map" {
+		return isSecretMapName(strings.Join(tokens[:n-1], "_")) || isSecretKey(strings.Join(tokens[:n-1], "_"))
+	}
+	// secretEnv, secret_data, secureJsonData
+	switch tokens[n-1] {
+	case "env", "envs", "data", "vars", "variables", "environment", "values", "strings":
+		first := tokens[n-2]
+		if first == "json" && n >= 3 {
+			first = tokens[n-3]
+		}
+		return first == "secret" || first == "secrets" || first == "secure" || first == "sensitive"
+	}
+	return false
+}
+
+// holdsSecretsByKey reports whether the fields of a map are the values of one secret, by environment or
+// by user: { db_password = { dev = "a", prod = "b" } }. name is the name of the map.
+func holdsSecretsByKey[K comparable](name string, fields map[K]any) bool {
+	if len(fields) == 0 || !isSecretKey(name) {
+		return false
+	}
+	for k, v := range fields {
+		key := fmt.Sprint(k)
+		if v != nil && !isSecretScalar(v) || isDescribingField(key) || isNameField(key) || isValueField(key) {
+			return false
+		}
+		// A field with a name of its own for the secret is next to others that are none.
+		if _, known := fieldsNextToSecrets[strings.ToLower(key)]; known || isSecretKey(key) || isWeakName(key) {
+			return false
+		}
+	}
+	return true
+}
+
+// fieldsNextToSecrets are fields that objects such as credentials and token have besides the secret.
+var fieldsNextToSecrets = map[string]struct{}{
+	"registry": {}, "username": {}, "user": {}, "login": {}, "email": {}, "host": {}, "hostname": {}, "port": {}, "region": {}, "provider": {}, "audience": {},
+	"issuer": {}, "scope": {}, "scopes": {}, "namespace": {}, "secretname": {}, "secret_name": {}, "secret": {}, "source": {}, "from": {}, "ref": {},
+	"engine": {}, "database": {}, "account": {}, "endpoint": {}, "server": {}, "domain": {}, "tenant": {}, "role": {}, "method": {}, "mode": {},
+	"special": {}, "override_special": {}, "upper": {}, "lower": {}, "numeric": {}, "keepers": {}, "stage": {}, "environment": {},
 }
 
 // isDescribingField reports whether key describes the secrets next to it, such as type or max_length.
@@ -65,7 +118,46 @@ func isDescribingField(key string) bool {
 
 // inSecretMap reports whether key names a secret because of the name of the map around it, which is at
 // path.
-func inSecretMap(resource, path, key string) bool {
+func inSecretMap[K comparable](resource, path, key string, fields map[K]any) bool {
+	if _, name := splitPath(resource, listIndexRe.ReplaceAllString(path, "")); path != "" && holdsSecretsByKey(name, fields) {
+		return true
+	}
+	return inNamedMap(resource, path, key) || !isDescribingField(key) && inMapOfPasswords(resource, path) && len(fields) > 0 && !hasValueField(fields)
+}
+
+// hasValueField reports whether a map has a field for the secret, so that the other ones describe it.
+func hasValueField[K comparable](fields map[K]any) bool {
+	for k, v := range fields {
+		key := fmt.Sprint(k)
+		if _, known := fieldsNextToSecrets[strings.ToLower(key)]; known || isValueField(key) || isSecretKey(key) || !isSecretScalar(v) && v != nil {
+			return true
+		}
+	}
+	return false
+}
+
+// inMapOfPasswords reports whether the map at path is inside of one that holds only passwords, as in
+// { passwords = { prod = { admin = "hunter2" } } }. An entry of tokens or secrets is often an object with
+// fields that are no secrets.
+func inMapOfPasswords(resource, path string) bool {
+	for depth := 0; path != "" && depth < maxSecretMapDepth; depth++ {
+		parent, name := splitPath(resource, path)
+		if tokens := splitKeyTokens(name); len(tokens) > 0 {
+			switch tokens[len(tokens)-1] {
+			case "passwords", "passwds", "passphrases", "pwds":
+				return true
+			}
+		}
+		if strings.HasSuffix(name, "]") {
+			return false
+		}
+		path = parent
+	}
+	return false
+}
+
+// inNamedMap is inSecretMap for maps whose name alone says it.
+func inNamedMap(resource, path, key string) bool {
 	if isDescribingField(key) {
 		return false
 	}
@@ -77,6 +169,9 @@ func inSecretMap(resource, path, key string) bool {
 		path = parent // { passwords = { value = { admin = "hunter2" } } }
 	}
 }
+
+// maxSecretMapDepth is how many maps a map of passwords is searched for.
+const maxSecretMapDepth = 3
 
 // splitPath returns the last key of path and the path before it. The name of an output is the key of its
 // whole value.
@@ -131,7 +226,7 @@ var (
 	mapEntryRe = regexp.MustCompile(`(?:\\*["']([^"'\\\r\n]{1,128})\\*["']|([\w./@+-]+))\s*[?+!]?[:=]>?`)
 	// mapOwnerRe matches the name in front of a map. Unlike in namedOwnerRe the map can't be the element of
 	// a list, because those have fields of their own: api_keys = [{ id = "a", stage = "b" }].
-	mapOwnerRe = regexp.MustCompile(`([\w.-]+)\\*["']?\s*(?:=>|[:=])\s*$`)
+	mapOwnerRe = regexp.MustCompile(`([\w.-]+)\\*["']?\s*(?:=>|[:=])\s*$|(?:^|\n)[ \t]*(passwords|tokens|secrets)[ \t]+$`)
 	// secretKindRe matches the kind of a Kubernetes Secret, and documentRe the line between two documents.
 	secretKindRe = regexp.MustCompile(`(?:^|[^\w.-])kind\\*["']?\s*[:=]\s*\\*["']?Secret(?:[^\w.-]|$)`)
 	documentRe   = regexp.MustCompile(`(?m)^---`)
@@ -181,6 +276,8 @@ func (m *mapScan) addEntry(f namedField) int {
 	if top.group == nil {
 		top.group = &fieldGroup{}
 		if owner := mapOwnerRe.FindStringSubmatch(m.input[max(0, top.owner-maxPairLen):top.owner]); owner != nil && !top.isElement {
+			top.group.isBlock = owner[2] != ""
+			owner[1] += owner[2]
 			isData, always := isSecretData(owner[1])
 			top.group.allSecret = always || isData && m.inManifest(top.owner)
 			top.group.secret = top.group.allSecret || isSecretMapName(owner[1])
@@ -195,8 +292,11 @@ func (m *mapScan) addEntry(f namedField) int {
 		return pos
 	}
 	m.entryEnd = end
+	if top.group.isBlock && !isDistinctive(m.input[start:end]) {
+		return pos
+	}
 	if (top.group.allSecret || !isDescribingField(m.input[f.start:f.end])) &&
-		(end-start > 4*maxReferenceLen || isSecretKeyValueCandidate("", m.input[start:end])) {
+		(end-start > 4*maxReferenceLen || isSecretKeyValueCandidate(m.input[f.start:f.end], m.input[start:end])) {
 		m.values = append(m.values, rawReplacement{start: start, end: end})
 	}
 	if quote := skipAny(m.input, end, "\\"); quote < len(m.input) && m.input[quote] == '"' {

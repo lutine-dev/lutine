@@ -24,7 +24,7 @@ func TestScrubArgumentsInAnotherField(t *testing.T) {
 		"sshpass":            {obj{"command": l{"sshpass"}, "args": "-p hunter2 ssh -p 22 x"}, obj{"command": l{"sshpass"}, "args": "-p " + i + " ssh -p 22 x"}},
 		"login in a text":    {obj{"command": l{"docker", "login"}, "args": "-p hunter2"}, obj{"command": l{"docker", "login"}, "args": "-p " + i}},
 		"longer names":       {obj{"init_command": l{"curl"}, "extraArgs": l{"-u", "app:hunter2"}}, obj{"init_command": l{"curl"}, "extraArgs": l{"-u", "app:" + r}}},
-		"YAML":               {"a: 1\ncommand: [curl]\nargs: [-u, 'app:hunter2']\n", "a: 1\nargs:\n  - -u\n  - app:" + r + "\ncommand:\n  - curl\n"},
+		"YAML":               {"a: 1\ncommand: [curl]\nargs: [-u, 'app:hunter2']\n", "a: 1\ncommand: [curl]\nargs: [-u, 'app:" + r + "']\n"},
 		"known token":        {obj{"command": "curl", "args": "-H AKIAIOSFODNN7EXAMPLE -u a:hunter2"}, obj{"command": "curl", "args": "-H [REDACTED:aws-access-key] -u a:" + i}},
 
 		"other command":     {obj{"command": l{"id"}, "args": l{"-u", "app:x"}}, nil},

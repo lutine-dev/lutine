@@ -18,7 +18,7 @@ import (
 var nameFields = map[string]struct{}{
 	"name": {}, "key": {}, "path": {}, "id": {}, "label": {}, "type": {}, "kind": {},
 	"env": {}, "variable": {}, "var": {}, "parameter": {}, "param": {}, "option": {},
-	"property": {}, "field": {}, "header": {}, "attribute": {}, "setting": {},
+	"property": {}, "field": {}, "header": {}, "attribute": {}, "setting": {}, "k": {}, "filename": {}, "file": {}, "flag": {},
 }
 
 // isNameField reports whether key is a field such as name, key or ParameterKey.
@@ -51,6 +51,111 @@ func isValueField(key string) bool {
 	return singular == key || tokens[0] != "allowed" && tokens[0] != "valid"
 }
 
+// contentFields are the names of fields that hold a value next to a name field, but often something else.
+var contentFields = map[string]struct{}{
+	"content": {}, "contents": {}, "text": {}, "default": {}, "v": {}, "s": {}, "plaintext": {}, "default_value": {},
+}
+
+func isContentField(key string) bool {
+	_, ok := contentFields[strings.ToLower(key)]
+	return ok
+}
+
+// secretFlags are fields that say that the value next to them is a secret.
+var secretFlags = map[string]struct{}{
+	"secret": {}, "issecret": {}, "sensitive": {}, "issensitive": {}, "secure": {}, "issecure": {}, "noecho": {}, "masked": {}, "ismasked": {},
+	"encrypted": {}, "isencrypted": {}, "private": {}, "hidden": {},
+}
+
+// marksSecret reports whether a field such as is_secret = true or type = "SecureString" says that the
+// value next to it is a secret.
+func marksSecret(key string, val any) bool {
+	switch val := val.(type) {
+	case bool:
+		_, ok := secretFlags[strings.ReplaceAll(strings.Join(splitKeyTokens(key), ""), "_", "")]
+		return val && ok
+	case string:
+		switch strings.ToLower(strings.ReplaceAll(val, "_", "")) {
+		case "securestring", "secrettext", "secretstring":
+			return true
+		case "true":
+			return marksSecret(key, true)
+		}
+	}
+	return false
+}
+
+// unwrapped returns the text in an object that only says what type it has, as in {"S": "hunter2"} and
+// {"stringValue": "hunter2"}.
+func unwrapped(val any) any {
+	if m, ok := val.(map[string]any); ok && len(m) == 1 {
+		for k, v := range m {
+			if k == "S" || k == "s" || k == "N" || strings.EqualFold(strings.ReplaceAll(k, "_", ""), "stringValue") {
+				return v
+			}
+		}
+	}
+	return val
+}
+
+// namesSecretValue reports whether a name, which may be a path or an address in the values of a Helm
+// chart, belongs to a secret.
+func namesSecretValue(name string) bool {
+	if isSecretKey(strings.TrimSuffix(strings.TrimSuffix(name, ".txt"), ".secret")) {
+		return true
+	}
+	// secrets.stripe, but not auth.secretKeys.adminPasswordKey, which holds the name of a key.
+	parent, key := splitPath("", name)
+	_, owner := splitPath("", parent)
+	switch strings.ToLower(owner) {
+	case "secrets", "passwords", "tokens":
+		return !strings.ContainsAny(name, "/ ") && !isDescribingField(key)
+	}
+	return false
+}
+
+// namedInList returns which elements of a list hold the value of a secret that another element names:
+//
+//	set { name = "env[0].name", value = "DB_PASSWORD" }
+//	set { name = "env[0].value", value = "hunter2" }
+func namedInList(list []any) map[int]bool {
+	if len(list) < 2 {
+		return nil
+	}
+	var secrets map[string]struct{}
+	each := func(visit func(i int, prefix, field, value string)) {
+		for i, v := range list {
+			fields, ok := v.(map[string]any)
+			if !ok {
+				return
+			}
+			name, _ := fields["name"].(string)
+			value, _ := fields["value"].(string)
+			if dot := strings.LastIndexByte(name, '.'); dot > 0 {
+				visit(i, name[:dot], name[dot+1:], value)
+			}
+		}
+	}
+	each(func(_ int, prefix, field, value string) {
+		if isNameField(field) && isSecretKey(value) {
+			if secrets == nil {
+				secrets = make(map[string]struct{})
+			}
+			secrets[prefix] = struct{}{}
+		}
+	})
+	if secrets == nil {
+		return nil
+	}
+	named := make(map[int]bool)
+	each(func(i int, prefix, field, _ string) {
+		if _, ok := secrets[prefix]; ok && isValueField(field) {
+			named[i] = true
+		}
+	})
+	return named
+}
+
 // isDocumentList reports whether val is a list with a JSON or YAML document, such as the values of a
 // helm_release. The name of the release says nothing about them, and they are scrubbed on their own.
 func isDocumentList(val any) bool {
@@ -70,23 +175,36 @@ func isDocumentList(val any) bool {
 // namesSecret reports whether a field next to val, such as name or key, says that val is a secret or a
 // list of them.
 func namesSecret[K comparable](fields map[K]any, val any) bool {
+	val = unwrapped(val)
 	_, isList := val.([]any)
 	if !isList && !isSecretScalar(val) || isDocumentList(val) {
 		return false
 	}
 	for k, v := range fields {
-		name, ok := v.(string)
+		if marksSecret(fmt.Sprint(k), v) && holdsSecret("", val) {
+			return true
+		}
+		name, ok := unwrapped(v).(string)
 		if !ok || !isNameField(fmt.Sprint(k)) {
 			continue
 		}
 		if isList {
 			name = elementKey(name)
 		}
-		if isSecretKey(name) && holdsSecret(name, val) {
+		if namesSecretValue(name) && holdsSecret(name, val) || !isList && isWeakSecret(name, fmt.Sprint(val)) {
 			return true
 		}
 	}
 	return false
+}
+
+// isNamedSecret reports whether the field called key holds a secret that the fields next to it, or
+// another element of the list around them, name.
+func isNamedSecret[K comparable](around surroundings, fields map[K]any, key string, val any) bool {
+	if isValueField(key) && around.namedSecret && holdsSecret("", val) {
+		return true
+	}
+	return (isValueField(key) || isContentField(key)) && namesSecret(fields, val)
 }
 
 // holdsSecret reports whether val, or an element if it is a list, can be the secret called name.
@@ -109,13 +227,56 @@ func secretNames[K comparable](fields map[K]any) string {
 	return strings.Join(names, "\n")
 }
 
+// resourceNameRe captures the name of a resource and its key in for_each.
+var resourceNameRe = regexp.MustCompile(`(?:^|\.)([\w-]+)(?:\[(?:"((?:[^"\\]|\\.)*)"|\d+)\])?$`)
+
+// resourceName returns the name of a resource, or its key, if that is the name of a secret, as in
+// random_string.db_password and random_string.this["db_password"].
+func resourceName(resource string) string {
+	if strings.HasPrefix(resource, "output.") {
+		return ""
+	}
+	if m := resourceNameRe.FindStringSubmatch(resource); m != nil {
+		for _, name := range []string{m[2], m[1]} {
+			if isSecretKey(name) {
+				return name
+			}
+		}
+	}
+	return ""
+}
+
+// isResourceValue reports whether an attribute holds what its resource is there for.
+func isResourceValue(key string) bool {
+	switch key {
+	case "result", "value", "input", "output", "content", "plaintext", "hex", "b64_std", "b64_url", "b64":
+		return true
+	}
+	return false
+}
+
+// isReferenceField reports whether path is a field of a reference to a secret, which holds its name:
+// { secret_key_ref = { secret = "db", version = "latest" } }.
+func isReferenceField(resource, path string) bool {
+	parent, key := splitPath(resource, path)
+	switch strings.ToLower(key) {
+	case "secret", "key":
+	default:
+		return false
+	}
+	_, name := splitPath(resource, listIndexRe.ReplaceAllString(parent, ""))
+	tokens := splitKeyTokens(name)
+	return len(tokens) > 1 && (tokens[len(tokens)-1] == "ref" || tokens[len(tokens)-1] == "reference")
+}
+
 // scrubField scrubs the value of the field k of a map.
 func scrubField[K comparable](resource, path string, k K, fields map[K]any, opts Options, rep *Report, depth int) any {
 	key := fmt.Sprint(k)
 	childPath := joinPath(path, key)
-	isEntry := opts.around.secretEntries || inSecretMap(resource, path, key)
+	isSecret := opts.around.secretEntries || inSecretMap(resource, path, key, fields) || isNamedSecret(opts.around, fields, key, fields[k])
 	opts.around = surroundings{secretEntries: holdsSecretEntries(fields, key), before: commandBefore(fields, key)}
-	if !opts.Paranoid && !opts.DisableSecondaryScanner && (isEntry || isValueField(key) && namesSecret(fields, fields[k])) {
+	if !opts.Paranoid && !opts.DisableSecondaryScanner && isSecret {
+		opts.around.secretEntries = opts.around.secretEntries || isSecretScalar(unwrapped(fields[k]))
 		return scrubSecretValue(resource, childPath, fields[k], opts, rep, depth)
 	}
 	return scrubLeafDepth(resource, childPath, fields[k], opts, rep, depth)
@@ -128,16 +289,18 @@ func scrubFieldPair[K comparable](resource, path string, k K, bFields, aFields m
 	key, before, after := fmt.Sprint(k), bFields[k], aFields[k]
 	childPath := joinPath(path, key)
 	bSecret, aSecret := false, false
-	isEntry := opts.around.secretEntries || inSecretMap(resource, path, key)
 	outer := opts.around
+	isEntry := outer.secretEntries || inSecretMap(resource, path, key, bFields) || inSecretMap(resource, path, key, aFields)
 	opts.around = surroundings{
 		secretEntries: holdsSecretEntries(bFields, key) || holdsSecretEntries(aFields, key),
 		before:        commandBefore(bFields, key),
 		after:         commandBefore(aFields, key),
 	}
 	if !opts.Paranoid && !opts.DisableSecondaryScanner {
-		bSecret = isEntry || isValueField(key) && namesSecret(bFields, before)
-		aSecret = isEntry || isValueField(key) && namesSecret(aFields, after)
+		bSecret = isEntry || isNamedSecret(outer, bFields, key, before)
+		aSecret = isEntry || isNamedSecret(outer, aFields, key, after)
+		opts.around.secretEntries = opts.around.secretEntries ||
+			bSecret && isSecretScalar(unwrapped(before)) || aSecret && isSecretScalar(unwrapped(after))
 	}
 	switch {
 	case !bSecret && !aSecret:
@@ -175,6 +338,7 @@ type fieldGroup struct {
 	keys      map[string]struct{}
 	nameFirst bool
 	secret    bool // one of the names is the name of a secret
+	isBlock   bool // it is a block in HCL such as tokens { }, which may hold other things
 	allSecret bool // not even fields such as type describe the secret
 	values    []rawReplacement
 }
