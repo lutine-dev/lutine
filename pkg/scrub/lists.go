@@ -170,18 +170,15 @@ func sameSecret(before, after any) bool {
 
 // listItems collects the elements of a list in a text.
 type listItems struct {
-	first, last listItem
-	secret      bool // one of them is not a placeholder
+	all    []listItem
+	secret bool // one of them is not a placeholder
 }
 
 // A listItem is an element with its quotes, which are this wide.
 type listItem struct{ start, end, quote int }
 
 func (l *listItems) add(input string, item listItem) {
-	if l.first.end == 0 {
-		l.first = item
-	}
-	l.last = item
+	l.all = append(l.all, item)
 	l.secret = l.secret || isSecretKeyValueCandidate("", input[item.start+item.quote:item.end-item.quote])
 }
 
@@ -191,15 +188,16 @@ func (l *listItems) span() (start, end int) {
 	if !l.secret {
 		return 0, 0
 	}
-	if l.first.quote == l.last.quote {
-		return l.first.start + l.first.quote, l.last.end - l.last.quote
+	first, last := l.all[0], l.all[len(l.all)-1]
+	if first.quote == last.quote {
+		return first.start + first.quote, last.end - last.quote
 	}
-	return l.first.start, l.last.end
+	return first.start, last.end
 }
 
-// bracketList returns the span of the elements of the list whose bracket stands at pos, on one or more
-// lines. It ends before the first object, because its own names and values are scanned separately.
-func bracketList(input string, pos int) (start, end int) {
+// bracketItems returns the elements of the list whose bracket stands at pos, on one or more lines. It ends
+// before the first object, because its own names and values are scanned separately.
+func bracketItems(input string, pos int) listItems {
 	var items listItems
 	depth, separated := 0, true
 	for i := pos; i < len(input); {
@@ -220,7 +218,7 @@ func bracketList(input string, pos int) (start, end int) {
 			continue
 		case c == ']':
 			if depth--; depth == 0 {
-				return items.span()
+				return items
 			}
 			i++
 			continue
@@ -252,19 +250,25 @@ func bracketList(input string, pos int) (start, end int) {
 		items.add(input, item)
 		i, separated = item.end, false
 	}
-	return items.span()
+	return items
 }
 
-// blockList returns the span of the elements of the YAML list whose first "-" stands at pos, below its
-// name. It is empty if they are objects. It returns false if there is no such list.
+// blockList returns the span of the elements of a YAML list, as blockItems does.
 func blockList(input string, pos int) (start, end int, ok bool) {
+	items, ok := blockItems(input, pos)
+	start, end = items.span()
+	return start, end, ok
+}
+
+// blockItems returns the elements of the YAML list whose first "-" stands at pos, below its name. There
+// are none if they are objects. It returns false if there is no such list.
+func blockItems(input string, pos int) (items listItems, ok bool) {
 	line := strings.LastIndexByte(input[:pos], '\n') + 1
 	column := pos - line
 	if !isListDash(input, pos) || strings.Trim(input[line:pos], " \t") != "" ||
 		!strings.HasSuffix(strings.TrimRight(input[:line], " \t\r\n"), ":") {
-		return 0, 0, false
+		return items, false
 	}
-	var items listItems
 loop:
 	for line < len(input) {
 		text := lineAt(input, line)
@@ -272,9 +276,10 @@ loop:
 		rest := strings.TrimRight(input[first:line+len(text)], " \t\r")
 		switch {
 		case rest == "", rest[0] == '#', strings.HasPrefix(rest, "{{"), strings.HasPrefix(rest, "{%"):
-		case first-line > column && items.first.end > 0:
+		case first-line > column && len(items.all) > 0:
 			// The rest of an element that spans lines.
-			items.last = listItem{start: items.last.start, end: first + len(rest)}
+			last := &items.all[len(items.all)-1]
+			*last = listItem{start: last.start, end: first + len(rest)}
 			items.secret = true
 		case first-line != column || !isListDash(input, first):
 			break loop
@@ -298,8 +303,7 @@ loop:
 		}
 		line += len(text) + 1
 	}
-	start, end = items.span()
-	return start, end, true
+	return items, true
 }
 
 // beginsList reports whether the value behind the separator that ends at pos is a list. Its name ends at

@@ -114,7 +114,7 @@ func scrubField[K comparable](resource, path string, k K, fields map[K]any, opts
 	key := fmt.Sprint(k)
 	childPath := joinPath(path, key)
 	isEntry := opts.around.secretEntries || inSecretMap(resource, path, key)
-	opts.around = surroundings{secretEntries: holdsSecretEntries(fields, key)}
+	opts.around = surroundings{secretEntries: holdsSecretEntries(fields, key), before: commandBefore(fields, key)}
 	if !opts.Paranoid && !opts.DisableSecondaryScanner && (isEntry || isValueField(key) && namesSecret(fields, fields[k])) {
 		return scrubSecretValue(resource, childPath, fields[k], opts, rep, depth)
 	}
@@ -130,7 +130,11 @@ func scrubFieldPair[K comparable](resource, path string, k K, bFields, aFields m
 	bSecret, aSecret := false, false
 	isEntry := opts.around.secretEntries || inSecretMap(resource, path, key)
 	outer := opts.around
-	opts.around = surroundings{secretEntries: holdsSecretEntries(bFields, key) || holdsSecretEntries(aFields, key)}
+	opts.around = surroundings{
+		secretEntries: holdsSecretEntries(bFields, key) || holdsSecretEntries(aFields, key),
+		before:        commandBefore(bFields, key),
+		after:         commandBefore(aFields, key),
+	}
 	if !opts.Paranoid && !opts.DisableSecondaryScanner {
 		bSecret = isEntry || isValueField(key) && namesSecret(bFields, before)
 		aSecret = isEntry || isValueField(key) && namesSecret(aFields, after)

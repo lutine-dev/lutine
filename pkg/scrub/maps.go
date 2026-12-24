@@ -30,6 +30,16 @@ var describingFields = map[string]struct{}{
 // surroundings are what the fields around a value say about it.
 type surroundings struct {
 	secretEntries bool // every value in this map is a secret
+
+	// before and after are the parts of a command before the value, on both sides of a change. If only one
+	// side is scrubbed, it is before.
+	before, after commandLine
+}
+
+// afterSide returns opts for the value after the change.
+func (opts Options) afterSide() Options {
+	opts.around.before = opts.around.after
+	return opts
 }
 
 // isSecretMapName reports whether a map with this name holds a secret under each of its keys.

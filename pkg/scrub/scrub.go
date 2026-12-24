@@ -370,7 +370,7 @@ func scrubPairDepth(resource, path string, before, after, beforeSens, afterSens 
 			rep.Findings = append(rep.Findings, Finding{Resource: resource, Path: path, RuleID: "fail-closed-shape-mismatch"})
 			return redactPair(before, after)
 		}
-		bArgs, aArgs := secretArguments(resource, path, bs, opts), secretArguments(resource, path, as, opts)
+		bArgs, aArgs := secretArguments(resource, path, bs, opts.around.before, opts), secretArguments(resource, path, as, opts.around.after, opts)
 		opts.around = surroundings{}
 		n := max(len(bs), len(as))
 		var outB, outA []any
@@ -467,7 +467,7 @@ func scrubPairDepth(resource, path string, before, after, beforeSens, afterSens 
 		}
 	}
 
-	return scrubLeafDepth(resource, path, before, opts, rep, depth), scrubLeafDepth(resource, path, after, opts, rep, depth)
+	return scrubLeafDepth(resource, path, before, opts, rep, depth), scrubLeafDepth(resource, path, after, opts.afterSide(), rep, depth)
 }
 
 func scrubLeafDepth(resource, path string, val any, opts Options, rep *Report, depth int) any {
@@ -494,7 +494,7 @@ func scrubLeafDepth(resource, path string, val any, opts Options, rep *Report, d
 		return out
 	case []any:
 		out := make([]any, len(v))
-		args := secretArguments(resource, path, v, opts)
+		args := secretArguments(resource, path, v, opts.around.before, opts)
 		opts.around = surroundings{}
 		for i, cv := range v {
 			out[i] = scrubArgument(resource, fmt.Sprintf("%s[%d]", path, i), cv, args[i], opts, rep, depth)
@@ -574,7 +574,7 @@ func scrubSingleStringDepth(resource, path, s string, opts Options, rep *Report,
 		}
 	}
 
-	redacted, _ := scanAndRedactStringSlots(resource, path, s, rep)
+	redacted, _ := scanArguments(resource, path, s, opts.around.before, rep)
 	return redacted
 }
 
@@ -610,7 +610,7 @@ func scrubStringPairDepth(resource, path, before, after string, opts Options, re
 		}
 		if okBJ != okAJ {
 			return scrubSingleStringDepth(resource, path, before, opts, rep, depth),
-				scrubSingleStringDepth(resource, path, after, opts, rep, depth)
+				scrubSingleStringDepth(resource, path, after, opts.afterSide(), rep, depth)
 		}
 
 		bYAML, okBY := tryParseYAMLBlob(before)
@@ -638,11 +638,11 @@ func scrubStringPairDepth(resource, path, before, after string, opts Options, re
 			}
 		} else if okBY != okAY {
 			return scrubSingleStringDepth(resource, path, before, opts, rep, depth),
-				scrubSingleStringDepth(resource, path, after, opts, rep, depth)
+				scrubSingleStringDepth(resource, path, after, opts.afterSide(), rep, depth)
 		}
 	}
 
-	return scrubTextStringPair(resource, path, before, after, rep)
+	return scrubTextStringPair(resource, path, before, after, opts.around, rep)
 }
 
 // scrubSecretKeyPair redacts both values of a secret key. They are compared before that, with their
@@ -688,9 +688,9 @@ func matchFullTokenRuleID(val string) string {
 	return ""
 }
 
-func scrubTextStringPair(resource, path, before, after string, rep *Report) (string, string) {
-	bRedacted, bSpans := scanAndRedactStringSlots(resource, path, before, rep)
-	aRedacted, aSpans := scanAndRedactStringSlots(resource, path, after, rep)
+func scrubTextStringPair(resource, path, before, after string, around surroundings, rep *Report) (string, string) {
+	bRedacted, bSpans := scanArguments(resource, path, before, around.before, rep)
+	aRedacted, aSpans := scanArguments(resource, path, after, around.after, rep)
 
 	if len(aSpans) == 0 || before == after {
 		return bRedacted, aRedacted
@@ -1204,7 +1204,8 @@ func bracketContent(input string, pos int) (start, end int, ok bool) {
 	}
 	if containerRe.MatchString(line) {
 		if line[0] == '[' {
-			start, end = bracketList(input, pos)
+			items := bracketItems(input, pos)
+			start, end = items.span()
 		}
 		return start, end, true
 	}
