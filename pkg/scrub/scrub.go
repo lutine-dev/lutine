@@ -72,7 +72,7 @@ const (
 	bracketPair = `[A-Za-z_][\w.-]*(?:\s+[:=]|[:=]>?(?:$|[\s"'{\[]))`
 
 	// secretName and secretSep are the name and the separator in inlineSecretKeyRe.
-	secretName = `[A-Za-z0-9_.-]*?(?:passwords?|passwds?|passphrases?|pwds?|pass|secret|tokens?|secret[_-]?key[_-]?base|keys?|credentials?|creds)(?:[_-]?(?:value|val|string|str|data|text|plain|plaintext|raw|body|content|payload|hash|digest|b64|base64|hex|bytes|binary|pem|pkcs8|openssh))?`
+	secretName = `[A-Za-z0-9_.-]*?(?:passwords?|passwds?|passphrases?|pwds?|pass|secret|tokens?|secret[_-]?key[_-]?base|keys?|credentials?|creds|pat|(?:basic|rediscli)[_-]?auth)(?:[_-]?(?:value|val|string|str|data|text|plain|plaintext|raw|body|content|payload|hash|digest|b64|base64|hex|bytes|binary|pem|pkcs8|openssh))?`
 	secretSep  = `\s*[?+!]?[:=]\s*`
 )
 
@@ -1429,12 +1429,14 @@ var (
 		"sharedsecret": {}, "signingkey": {}, "encryptionkey": {}, "masterkey": {},
 		"passkey": {}, "credential": {}, "credentials": {}, "creds": {},
 		"authorization": {},
+		// A personal access token, as in GH_PAT.
+		"pat": {},
 	}
 	secretKeyCompoundPrefixes = map[string]struct{}{
 		"api": {}, "private": {}, "secret": {}, "access": {}, "signing": {},
 		"encryption": {}, "decryption": {}, "master": {}, "auth": {}, "client": {},
 		"hmac": {}, "aes": {}, "license": {}, "webhook": {}, "session": {},
-		"account": {}, "pass": {}, "jwt": {}, "fernet": {},
+		"account": {}, "pass": {}, "jwt": {}, "fernet": {}, "app": {}, "application": {},
 	}
 	secretPassCompoundPrefixes = map[string]struct{}{
 		"db": {}, "database": {}, "user": {}, "admin": {}, "root": {},
@@ -1467,6 +1469,10 @@ func isSecretKey(key string) bool {
 	if n >= 2 {
 		prev := tokens[n-2]
 		if last == "key" {
+			// A storage_key is often the path of an object, but AZURE_STORAGE_KEY opens the account.
+			if prev == "storage" && n >= 3 && tokens[n-3] == "azure" {
+				return true
+			}
 			_, ok := secretKeyCompoundPrefixes[prev]
 			return ok
 		}
@@ -1474,7 +1480,7 @@ func isSecretKey(key string) bool {
 			_, ok := secretPassCompoundPrefixes[prev]
 			return ok
 		}
-		if last == "auth" && prev == "basic" {
+		if last == "auth" && (prev == "basic" || prev == "rediscli") {
 			return true
 		}
 		// SECRET_KEY_BASE is the master secret of a Rails application.
