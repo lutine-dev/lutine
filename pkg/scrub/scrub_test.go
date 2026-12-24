@@ -1299,3 +1299,59 @@ func TestScrubYAMLMapsWithNonStringKeys(t *testing.T) {
 		t.Errorf("finding paths = %q, want %q", paths, want)
 	}
 }
+
+func TestScrubEndOfUnquotedValue(t *testing.T) {
+	const r = "[REDACTED:inline-secret-assignment]"
+	for _, c := range []struct{ in, want string }{
+		// The rest of the password.
+		{"db_password=s3cr3t<tail99", "db_password=" + r},
+		{"db_password=s3cr3t>tail99", "db_password=" + r},
+		{"db_password=s3cr3t#tail99", "db_password=" + r},
+		{"db_password=s3cr3t&tail99", "db_password=" + r},
+		{"db_password=s3cr3t;tail99", "db_password=" + r},
+		{"db_password=s3cr3t<tail>99 end", "db_password=" + r + " end"},
+		{"db_password=s3cr3t&tail99== end", "db_password=" + r + " end"},
+		{"db_password=s3cr3t;tail99=", "db_password=" + r},
+		{"db_password=s3cr3t;tail99 and x=1", "db_password=" + r + " and x=1"},
+		{"db_password=a&b;c#d<e>f end", "db_password=" + r + " end"},
+		{"db_password=#tail99", "db_password=" + r},
+		{"db_password=&tail99", "db_password=" + r},
+		{"db_password=<s3cr3t</b>tail99", "db_password=" + r},
+		{"db_password=<p><b>s3cr3t</b></p> end", "db_password=" + r + " end"},
+		{"db_password=<br><br>s3cr3t end", "db_password=" + r + " end"},
+		{"db_password=s3cr3t<tail99 db_token=x&y", "db_password=" + r + " db_token=" + r},
+
+		// The text around it.
+		{"https://x/?token=abcdefgh&user=1", "https://x/?token=" + r + "&user=1"},
+		{"https://x/?token=abcdefgh&amp;user=1", "https://x/?token=" + r + "&amp;user=1"},
+		{"https://x/?token=abcdefgh&f[a]=1&b=2", "https://x/?token=" + r + "&f[a]=1&b=2"},
+		{"https://x/?token=&user=1", "https://x/?token=&user=1"},
+		{"Pwd=abcdefgh;Server=db1", "Pwd=" + r + ";Server=db1"},
+		{"Password=abcdefgh;Initial Catalog=app;User ID=sa", "Password=" + r + ";Initial Catalog=app;User ID=sa"},
+		{"Pwd=;Server=db1", "Pwd=;Server=db1"},
+		{"Pwd=abcdefgh;", "Pwd=" + r + ";"},
+		{`cs = "Uid=sa;Pwd=abcdefgh;"`, `cs = "Uid=sa;Pwd=` + r + `;"`},
+		{"export PASSWORD=abcdefgh; run", "export PASSWORD=" + r + "; run"},
+		{"PASSWORD=abcdefgh & run", "PASSWORD=" + r + " & run"},
+		{"<p>password=abcdefgh</p>", "<p>password=" + r + "</p>"},
+		{"password=abcdefgh<br>next", "password=" + r + "<br>next"},
+		{"password=abcdefgh<BR />next", "password=" + r + "<BR />next"},
+		{`password=abcdefgh<span class="x">next`, "password=" + r + `<span class="x">next`},
+		{"<x password=abcdefgh>", "<x password=" + r + ">"},
+		{"DB_PASSWORD=\n#REGION=eu\n", "DB_PASSWORD=\n#REGION=eu\n"},
+		{"DB_PASSWORD=\n  # the region\nREGION=eu", "DB_PASSWORD=\n  # the region\nREGION=eu"},
+		{"password=\n;server=db1\n", "password=\n;server=db1\n"},
+		{"password: # set in vault", "password: # set in vault"},
+	} {
+		if got, _, _ := scrubNote(t, "note", c.in, c.in); got != c.want {
+			t.Errorf("%q scrubbed to\n%q, want\n%q", c.in, got, c.want)
+		}
+	}
+
+	for _, sep := range []string{"<", ">", "#", "&", ";"} {
+		_, after, _ := scrubNote(t, "note", "db_password=s3cr3t"+sep+"tail98", "db_password=s3cr3t"+sep+"tail99")
+		if want := "db_password=[REDACTED:inline-secret-assignment:changed]"; after != want {
+			t.Errorf("change after %q: got %q, want %q", sep, after, want)
+		}
+	}
+}

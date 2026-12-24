@@ -63,6 +63,10 @@ type secretRule struct {
 	fullToken  bool // true for self-identifying secret token formats (AWS, GitHub, Vault, PEM, etc.)
 }
 
+// htmlTag matches any closing tag, but only the opening tags that are common in text: "<x>" may be
+// part of a password.
+const htmlTag = `(?:</[A-Za-z][\w:.-]*\s*>|<(?i:a|b|blockquote|br|code|dd|div|dl|dt|em|font|h[1-6]|hr|i|img|kbd|label|li|ol|p|pre|small|span|strong|table|tbody|td|th|thead|tr|tt|u|ul)(?:\s[^<>]*)?/?>)`
+
 var (
 	envVarPlaceholderRe = regexp.MustCompile(`^\$[A-Z][A-Z0-9_]{1,}$`)
 	// refPlaceholderRe allows an unclosed index because an unquoted value ends at a quote or "]".
@@ -81,7 +85,14 @@ var (
 	redactedConnStringRe = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9+.-]{1,20}://[^:@/\s]*:\[REDACTED:connection-string-credential\]@[A-Za-z0-9.:_-]+(?:/[A-Za-z0-9_.-]*)?$`)
 	// markupRe matches what follows "password:" or "password =" without being its value: a closing
 	// tag or a heredoc opener.
-	markupRe          = regexp.MustCompile(`^(?:</[A-Za-z][A-Za-z0-9]*>|<<[-~]?["']?[A-Za-z_][A-Za-z0-9_]*["']?[ \t]*\r?\n)`)
+	markupRe  = regexp.MustCompile(`^(?:</[A-Za-z][A-Za-z0-9]*>|<<[-~]?["']?[A-Za-z_][A-Za-z0-9_]*["']?[ \t]*\r?\n)`)
+	htmlTagRe = regexp.MustCompile(`^` + htmlTag)
+	// nextPairRe matches the separator before another name=value pair, as in a URL query or a database
+	// connection string. Only the names listed here may contain a space. An empty value does not count,
+	// because a password can end in "=".
+	nextPairRe = regexp.MustCompile(`(?i)^(?:&amp;|[&;])(?:[a-z_][\w.\[\]-]*|initial catalog|data source|user id|` +
+		`integrated security|persist security info|(?:connect|connection|command) timeout|application (?:name|intent)|` +
+		`(?:max|min) pool size|multiple active result sets|trust server certificate|ssl mode)=[^=\s"',)}\]]`)
 	connStringCredRe  = regexp.MustCompile(`([A-Za-z][A-Za-z0-9+.-]{1,20}://)([^:@/\s"'<>\\]*):([^@/\s"'\\]+)@`)
 	httpAuthHeaderRe  = regexp.MustCompile(`(?i)\b(?:authorization|proxy-authorization)(?:\\["']|["'])?\s*[:=]\s*(?:\\["']|["'])?(?:bearer|basic|token)\s+`)
 	inlineSecretKeyRe = regexp.MustCompile(`(?i)(?:^|[^A-Za-z0-9_:])(?:\\["']|["'])?([A-Za-z0-9_.-]*?(?:password|passwd|passphrase|pwd|pass|secret|token|key|credentials?|creds)(?:[_-]?(?:value|val|string|str|data|text|plain|plaintext|raw|body|content|payload|hash|digest|b64|base64|hex|bytes|binary|pem|pkcs8|openssh))?)(?:\\["']|["'])?\s*[:=]\s*`)
@@ -975,6 +986,12 @@ func parseAssignedValueSpan(input string, pos int) (int, int, bool) {
 		return 0, 0, false
 	}
 
+	// An empty value followed by a comment, as in an .env or INI file.
+	if (rest[0] == '#' || rest[0] == ';') &&
+		(endsValue(input, pos+1) || strings.HasSuffix(strings.TrimRight(input[:pos], " \t"), "\n")) {
+		return 0, 0, false
+	}
+
 	// Unquoted value: stop at whitespace or common delimiters outside markers and templates.
 	valStart := pos
 	i := valStart
@@ -983,19 +1000,43 @@ func parseAssignedValueSpan(input string, pos int) (int, int, bool) {
 			i = end
 			continue
 		}
-		c := input[i]
-		if input[valStart] == '<' && (c == '<' || c == '>') {
-			i++
-			continue
-		}
-		if c == ' ' || c == '\t' || c == '\r' || c == '\n' ||
-			c == ',' || c == ';' || c == '}' || c == ']' || c == ')' ||
-			c == '&' || c == '#' || c == '"' || c == '\'' || c == '<' || c == '>' {
+		if endsValue(input, i) || separatesValue(input, valStart, i) {
 			break
 		}
 		i++
 	}
 	return valStart, i, i > valStart
+}
+
+// endsValue reports whether an unquoted value ends before pos, whatever follows.
+func endsValue(input string, pos int) bool {
+	return pos >= len(input) || strings.IndexByte(" \t\r\n,}])\"'", input[pos]) >= 0
+}
+
+// separatesValue reports whether the character at pos belongs to the text around the unquoted value
+// that begins at start. A password may contain "&", ";", "<", ">" and "#", so they only count as a
+// separator when what follows shows it.
+func separatesValue(input string, start, pos int) bool {
+	switch input[pos] {
+	case '&', ';':
+		return endsValue(input, pos+1) || nextPairRe.MatchString(input[pos:min(len(input), pos+maxReferenceLen)])
+	case '<', '>':
+		return separatesMarkup(input, start, pos)
+	}
+	return false
+}
+
+// separatesMarkup is separatesValue for "<" and ">". A value that itself begins with "<" goes on past
+// both, because the tag may only wrap the secret: password=<b>hunter2</b>.
+func separatesMarkup(input string, start, pos int) bool {
+	if input[start] == '<' {
+		return false
+	}
+	next := input[pos:min(len(input), pos+maxReferenceLen)]
+	if input[pos] == '>' {
+		return endsValue(input, pos+1) || htmlTagRe.MatchString(next[1:])
+	}
+	return htmlTagRe.MatchString(next)
 }
 
 func keyFromContext(resource, path string) string {
