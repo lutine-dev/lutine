@@ -142,3 +142,42 @@ func TestScrubSecretListsInText(t *testing.T) {
 		}
 	}
 }
+
+// Terraform writes [false] or [] as the mask of a list without sensitive elements.
+func TestScrubSecretListsWithMasks(t *testing.T) {
+	const r, c = "[REDACTED:secret-key]", "[REDACTED:secret-key:changed]"
+	type l = []any
+	for _, tc := range []struct {
+		name                                                        string
+		before, after, beforeSens, afterSens, wantBefore, wantAfter any
+	}{
+		{"created", nil, l{"hunter2"}, nil, l{false}, nil, l{r}},
+		{"deleted", l{"hunter2"}, nil, l{false}, nil, l{r}, nil},
+		{"no elements in the mask", l{"hunter2"}, l{"hunter3"}, l{}, l{}, l{r}, l{c}},
+		{"rotated", l{"hunter2", "a"}, l{"hunter3", "a"}, l{false, false}, l{false, false}, l{r, r}, l{c, r}},
+		{"one is sensitive", l{"hunter2", "a"}, l{"hunter3", "b"}, l{true, false}, l{false, false}, l{SensitiveSentinel, r}, l{SensitiveChangedSentinel, c}},
+		{"list in a list", nil, l{l{"hunter2"}}, nil, l{l{false}}, nil, l{l{r}}},
+		{"object in a list", nil, l{obj{"a": "b", "c": "x"}, "hunter2"}, nil, l{obj{"c": true}, false}, nil, l{obj{"a": "b", "c": SensitiveChangedSentinel}, r}},
+		{"all of it is sensitive", l{"hunter2"}, l{"hunter2"}, false, true, SensitiveSentinel, SensitiveSentinel},
+		{"mask of a map", nil, l{"hunter2"}, nil, obj{}, nil, SensitiveChangedSentinel},
+		{"mask is too short", nil, l{"hunter2", "hunter3"}, nil, l{false}, nil, l{r, SensitiveChangedSentinel}},
+	} {
+		fields := func(v any) any {
+			if v == nil {
+				return nil
+			}
+			return obj{"name": "DB_PASSWORD", "value": v}
+		}
+		res := Plan(&plan.Plan{ResourceChanges: []plan.ResourceChange{{Address: "example_app.a", Change: plan.Change{
+			Actions: []string{"update"}, Before: fields(tc.before), After: fields(tc.after),
+			BeforeSensitive: obj{"value": tc.beforeSens}, AfterSensitive: obj{"value": tc.afterSens},
+		}}}}, Options{})
+		ch := res.Plan.ResourceChanges[0].Change
+		if want := fields(tc.wantBefore); !reflect.DeepEqual(ch.Before, want) {
+			t.Errorf("%s: before is %v, want %v", tc.name, ch.Before, want)
+		}
+		if want := fields(tc.wantAfter); !reflect.DeepEqual(ch.After, want) {
+			t.Errorf("%s: after is %v, want %v", tc.name, ch.After, want)
+		}
+	}
+}

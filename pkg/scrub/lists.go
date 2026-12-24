@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"reflect"
 	"regexp"
+	"slices"
 	"strings"
 )
 
@@ -50,32 +51,107 @@ func scrubSecretValue(resource, path string, val any, opts Options, rep *Report,
 	return out
 }
 
-// scrubSecretValuePair is scrubSecretValue for both sides of a change.
-func scrubSecretValuePair(resource, path string, before, after any, opts Options, rep *Report, depth int) (any, any) {
-	if isSecretScalar(before) && isSecretScalar(after) {
-		return scrubSecretKeyPair(resource, path, "", before, after, rep)
-	}
+// scrubSecretValuePair is scrubSecretValue for both sides of a change. What Terraform marks as sensitive
+// is masked as usual.
+func scrubSecretValuePair(resource, path string, before, after, beforeSens, afterSens any, opts Options, rep *Report, depth int) (any, any) {
 	bList, bIsList := before.([]any)
 	aList, aIsList := after.([]any)
-	if bIsList && aIsList {
+	if bIsList && aIsList || !marksNothing(beforeSens, before) || !marksNothing(afterSens, after) {
+		bMasks, bFits := elementMasks(beforeSens, before)
+		aMasks, aFits := elementMasks(afterSens, after)
+		if !bFits || !aFits {
+			return scrubPairDepth(resource, path, before, after, beforeSens, afterSens, opts, rep, depth)
+		}
 		bOut, aOut := make([]any, len(bList)), make([]any, len(aList))
 		for i := range max(len(bList), len(aList)) {
-			elementPath := fmt.Sprintf("%s[%d]", path, i)
-			switch {
-			case i >= len(aList):
-				bOut[i] = scrubSecretValue(resource, elementPath, bList[i], opts, rep, depth)
-			case i >= len(bList):
-				aOut[i] = scrubSecretValue(resource, elementPath, aList[i], opts, rep, depth)
-			default:
-				bOut[i], aOut[i] = scrubSecretValuePair(resource, elementPath, bList[i], aList[i], opts, rep, depth)
+			b, a := scrubSecretValuePair(resource, fmt.Sprintf("%s[%d]", path, i), at(bList, i), at(aList, i), at(bMasks, i), at(aMasks, i), opts, rep, depth)
+			if i < len(bList) {
+				bOut[i] = b
+			}
+			if i < len(aList) {
+				aOut[i] = a
 			}
 		}
-		return bOut, aOut
+		var bRet, aRet any
+		if bIsList {
+			bRet = bOut
+		}
+		if aIsList {
+			aRet = aOut
+		}
+		return bRet, aRet
+	}
+	if isSecretScalar(before) && isSecretScalar(after) {
+		return scrubSecretKeyPair(resource, path, "", before, after, rep)
 	}
 	if !bIsList && !aIsList && !isSecretScalar(before) && !isSecretScalar(after) {
 		return scrubPairDepth(resource, path, before, after, nil, nil, opts, rep, depth)
 	}
 	return scrubSecretValue(resource, path, before, opts, rep, depth), scrubSecretValue(resource, path, after, opts, rep, depth)
+}
+
+// marksNothing reports whether mask, which is Terraform's before_sensitive or after_sensitive for val, has
+// the shape of val and marks no part of it as sensitive. Terraform writes [false] for a list without
+// sensitive elements.
+func marksNothing(mask, val any) bool {
+	if isNoSens(mask) {
+		return true
+	}
+	switch mask := mask.(type) {
+	case []any:
+		list, ok := val.([]any)
+		if !ok || len(mask) > 0 && len(mask) < len(list) {
+			return false
+		}
+		for i, m := range mask {
+			if !marksNothing(m, at(list, i)) {
+				return false
+			}
+		}
+		return true
+	case map[string]any:
+		fields, ok := val.(map[string]any)
+		if !ok {
+			return false
+		}
+		for k, m := range mask {
+			if !marksNothing(m, fields[k]) {
+				return false
+			}
+		}
+		return true
+	}
+	return false
+}
+
+// elementMasks returns the masks of the elements of val. It returns false if val is no list or mask does
+// not fit it, but a value that does not exist has no elements. If the mask is too short, the other
+// elements get one that fits no value, so that they are redacted.
+func elementMasks(mask, val any) ([]any, bool) {
+	list, ok := val.([]any)
+	if !ok && val != nil {
+		return nil, false
+	}
+	if isNoSens(mask) {
+		return nil, true
+	}
+	masks, ok := mask.([]any)
+	if !ok || len(masks) == 0 {
+		return nil, ok
+	}
+	masks = slices.Clone(masks)
+	for len(masks) < len(list) {
+		masks = append(masks, "missing")
+	}
+	return masks, true
+}
+
+// at returns the element of list at i, or nil if there is none.
+func at(list []any, i int) any {
+	if i < len(list) {
+		return list[i]
+	}
+	return nil
 }
 
 // sameSecret reports whether two values of a field are the same scalar or list.

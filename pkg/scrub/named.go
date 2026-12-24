@@ -103,14 +103,14 @@ func scrubFieldPair[K comparable](resource, path string, k K, bFields, aFields m
 	key, before, after := fmt.Sprint(k), bFields[k], aFields[k]
 	childPath := joinPath(path, key)
 	bSecret, aSecret := false, false
-	if !opts.Paranoid && !opts.DisableSecondaryScanner && isValueField(key) && isNoSens(beforeSens) && isNoSens(afterSens) {
+	if !opts.Paranoid && !opts.DisableSecondaryScanner && isValueField(key) {
 		bSecret, aSecret = namesSecret(bFields, before), namesSecret(aFields, after)
 	}
 	switch {
 	case !bSecret && !aSecret:
 		return scrubPairDepth(resource, childPath, before, after, beforeSens, afterSens, opts, rep, depth)
-	case bSecret && aSecret, sameSecret(before, after):
-		return scrubSecretValuePair(resource, childPath, before, after, opts, rep, depth)
+	case bSecret && aSecret, sameSecret(before, after), !marksNothing(beforeSens, before), !marksNothing(afterSens, after):
+		return scrubSecretValuePair(resource, childPath, before, after, beforeSens, afterSens, opts, rep, depth)
 	}
 	bOut, aOut := scrubField(resource, path, k, bFields, opts, rep, depth), scrubField(resource, path, k, aFields, opts, rep, depth)
 	if b, ok := bOut.(string); ok && aOut == any(b) {
