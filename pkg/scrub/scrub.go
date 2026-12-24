@@ -90,6 +90,8 @@ var (
 		`vault:(?://)?[\w.-]+(?:/[\w.-]+)+/?(?:[?#:][\w.=&-]+)*|` +
 		`vault:v\d+:[a-z0-9+/]{38,}={0,2}|` +
 		`sm://[\w.:-]+(?:/[\w.-]+)*(?:#[\w.-]+)?)$`)
+	// blockIndexRe matches the index of a nested block at the end of a path.
+	blockIndexRe   = regexp.MustCompile(`\[\d+\]$`)
 	markerRe       = regexp.MustCompile(`\[(?:SENSITIVE|REDACTED:[a-z0-9-]+)(?::changed)?\]`)
 	paranoidLeafRe = regexp.MustCompile(`^\[(?:string:\d+|number|bool|value)(?::changed)?\]$`)
 	// redactedConnStringRe matches a connection string that is safe apart from its redacted password.
@@ -102,8 +104,8 @@ var (
 	// containerRe matches the opening of a nested object, list or loop, whose names and values are
 	// scanned on their own.
 	containerRe = regexp.MustCompile(`^(?:\{(?:$|[\s"'\\{%]|for\s|` + bracketPair + `)|\[\s*(?:$|["'\\{\[]|for\s|` + bracketPair + `))`)
-	// nextLinePairRe matches a name and its separator on the line below an empty value.
-	nextLinePairRe = regexp.MustCompile(`^["']?[A-Za-z_][\w.-]{0,127}["']?(?::\s|\s+=\s)`)
+	// nextLinePairRe matches a list element, or a name and its separator, on the line below an empty value.
+	nextLinePairRe = regexp.MustCompile(`^(?:-\s|["']?[A-Za-z_][\w.-]{0,127}["']?(?::\s|\s+=\s))`)
 	// openingPairRe matches a bracket before a name=value or name: value pair.
 	openingPairRe = regexp.MustCompile(`^\{\s*\\?["']?[A-Za-z_][\w.-]*\\?["']?\s*[:=]`)
 	// labelEndRe matches the markup between a label and its value, as in "<b>Password:</b> hunter2" or
@@ -184,6 +186,10 @@ var defaultSecretRules = []secretRule{
 	{
 		id:   "inline-secret-assignment",
 		find: findInlineSecretAssignments,
+	},
+	{
+		id:   "inline-secret-assignment",
+		find: findNamedSecretValues,
 	},
 }
 
@@ -415,26 +421,11 @@ func scrubPairDepth(resource, path string, before, after, beforeSens, afterSens 
 			outA = make(map[string]any, len(am))
 		}
 		for _, k := range keys {
-			var bv, av, bsv, asv any
-			var hasB, hasA bool
-			if bIsMap {
-				bv, hasB = bm[k]
-			}
-			if aIsMap {
-				av, hasA = am[k]
-			}
-			if bSensIsMap {
-				bsv = bsMap[k]
-			}
-			if aSensIsMap {
-				asv = asMap[k]
-			}
-			childPath := joinPath(path, k)
-			sb, sa := scrubPairDepth(resource, childPath, bv, av, bsv, asv, opts, rep, depth)
-			if hasB {
+			sb, sa := scrubFieldPair(resource, path, k, bm, am, bsMap[k], asMap[k], opts, rep, depth)
+			if _, hasB := bm[k]; hasB {
 				outB[k] = sb
 			}
-			if hasA {
+			if _, hasA := am[k]; hasA {
 				outA[k] = sa
 			}
 		}
@@ -453,13 +444,11 @@ func scrubPairDepth(resource, path string, before, after, beforeSens, afterSens 
 	if bm, am, ok := anyKeyMaps(before, after); ok && isNoSens(beforeSens) && isNoSens(afterSens) {
 		outB, outA := make(map[any]any, len(bm)), make(map[any]any, len(am))
 		for _, k := range sortedAnyKeys(bm, am) {
-			bv, hasB := bm[k]
-			av, hasA := am[k]
-			sb, sa := scrubPairDepth(resource, joinPath(path, fmt.Sprint(k)), bv, av, nil, nil, opts, rep, depth)
-			if hasB {
+			sb, sa := scrubFieldPair(resource, path, k, bm, am, nil, nil, opts, rep, depth)
+			if _, hasB := bm[k]; hasB {
 				outB[k] = sb
 			}
-			if hasA {
+			if _, hasA := am[k]; hasA {
 				outA[k] = sa
 			}
 		}
@@ -593,13 +582,13 @@ func scrubLeafDepth(resource, path string, val any, opts Options, rep *Report, d
 		}
 		sort.Strings(keys)
 		for _, k := range keys {
-			out[k] = scrubLeafDepth(resource, joinPath(path, k), v[k], opts, rep, depth)
+			out[k] = scrubField(resource, path, k, v, opts, rep, depth)
 		}
 		return out
 	case map[any]any:
 		out := make(map[any]any, len(v))
 		for _, k := range sortedAnyKeys(v, nil) {
-			out[k] = scrubLeafDepth(resource, joinPath(path, fmt.Sprint(k)), v[k], opts, rep, depth)
+			out[k] = scrubField(resource, path, k, v, opts, rep, depth)
 		}
 		return out
 	case []any:
@@ -1458,6 +1447,8 @@ func separatesMarkup(input string, start, pos int) bool {
 	return htmlTagRe.MatchString(next)
 }
 
+// keyFromContext returns the name of the value at path. For a field such as value it is the name of the
+// object or block around it, if that is a secret, as in DB_PASSWORD = { value = "hunter2" }.
 func keyFromContext(resource, path string) string {
 	if path == "" {
 		if strings.HasPrefix(resource, "output.") {
@@ -1468,10 +1459,17 @@ func keyFromContext(resource, path string) string {
 	if strings.HasSuffix(path, "]") {
 		return ""
 	}
+	parent, key := "", path
 	if idx := strings.LastIndexByte(path, '.'); idx >= 0 {
-		return path[idx+1:]
+		parent, key = path[:idx], path[idx+1:]
 	}
-	return path
+	if isValueField(key) {
+		parent = blockIndexRe.ReplaceAllString(parent, "")
+		if name := keyFromContext(resource, parent); isSecretKey(name) {
+			return name
+		}
+	}
+	return key
 }
 
 func splitKeyTokens(key string) []string {
