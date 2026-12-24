@@ -19,6 +19,7 @@ Any hosted or shared review UI therefore faces an immediate adoption blocker unl
    - `variables`, `configuration`, `prior_state`, and `planned_values` are not retained in memory for bundle generation. Only `resource_changes`, `output_changes`, and `resource_drift` are processed.
 2. **Union sensitivity masking (`before_sensitive ∪ after_sensitive`):**
    - If an attribute or element is marked sensitive on *either* the `before` side or the `after` side, **both** sides are masked. This prevents leaks during provider upgrades or schema migrations where sensitivity flips on or off.
+   - Terraform marks list elements by index. An element that holds the same value as a sensitive one at another index of the same list is masked too, so a secret that moves within a list stays hidden when only one side marks it.
 3. **Fail-closed on container shape mismatches:**
    - Terraform's sensitivity metadata can be a bare boolean, a nested map, or a list. If a sensitivity mask has an unexpected type or a slice mask is shorter than the value slice, the scrubber **fails closed** and redacts the affected node rather than passing it through.
 4. **Pre-redaction rotation detection (no exported hashes):**

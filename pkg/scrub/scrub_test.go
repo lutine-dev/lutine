@@ -1433,3 +1433,74 @@ func TestScrubValueAfterTagOrHeredoc(t *testing.T) {
 		}
 	}
 }
+
+// A sensitivity mask counts for one index, so a value marked on one side only must stay hidden when it
+// is at another index on the other side.
+func TestScrubSensitiveListValueThatMoves(t *testing.T) {
+	const s, c = SensitiveSentinel, SensitiveChangedSentinel
+	type m = map[string]any
+	type l = []any
+	env := func(name, value string) m { return m{"name": name, "value": value} }
+	for _, tc := range []struct {
+		name                  string
+		before, after         any
+		beforeSens, afterSens any
+		wantBefore, wantAfter any
+	}{
+		{"marked before", l{"a", "hunter2"}, l{"hunter2", "a"}, l{false, true}, false, l{s, s}, l{c, c}},
+		{"marked after", l{"hunter2", "a"}, l{"a", "hunter2"}, nil, l{false, true}, l{s, s}, l{c, c}},
+		{"marked on both", l{"a", "hunter2"}, l{"hunter2", "a"}, l{false, true}, l{true, false}, l{s, s}, l{c, c}},
+		{"new first element", l{"hunter2"}, l{"new", "hunter2"}, l{true}, l{}, l{s}, l{c, c}},
+		{"removed first element", l{"old", "hunter2", "b"}, l{"hunter2", "b"}, l{false, true, false}, nil, l{s, s, "b"}, l{c, c}},
+		{"number", l{json.Number("1"), json.Number("4711")}, l{json.Number("4711"), json.Number("1")}, l{false, true}, nil, l{s, s}, l{c, c}},
+		{"number as a string", l{json.Number("1"), json.Number("4711")}, l{"4711"}, l{false, true}, nil, l{s, c}, l{c}},
+		{
+			"nested block", l{env("A", "a"), env("DB", "hunter2"), env("B", "b")}, l{env("DB", "hunter2"), env("A", "a"), env("B", "b")},
+			l{m{}, m{"value": true}, m{}}, l{m{}, m{}, m{}},
+			l{env("A", s), env("DB", s), env("B", "b")}, l{env("DB", c), env("A", c), env("B", "b")},
+		},
+		{
+			"whole block marked", l{env("A", "a"), env("DB", "hunter2")}, l{env("DB", "hunter2")},
+			l{false, true}, nil,
+			l{env(s, s), c}, l{env(c, c)},
+		},
+		{
+			"list in a list", l{m{"env": l{"x"}}, m{"env": l{"y", "hunter2"}}}, l{m{"env": l{"hunter2", "x"}}},
+			l{m{}, m{"env": l{false, true}}}, nil,
+			l{m{"env": l{s}}, m{"env": l{"y", c}}}, l{m{"env": l{c, "x"}}},
+		},
+
+		// What says nothing about the secret stays.
+		{"same index", l{"a", "hunter2"}, l{"b", "hunter2"}, l{false, true}, nil, l{"a", s}, l{"b", s}},
+		{"null, boolean and empty", l{nil, true, "", "a"}, l{"a", nil, true, ""}, l{true, true, true, false}, nil, l{nil, c, s, "a"}, l{c, nil, c, ""}},
+		{"another field", l{m{"name": "app", "value": "app"}}, l{m{"name": "app", "value": "app"}}, l{m{"value": true}}, nil, l{env("app", s)}, l{env("app", s)}},
+	} {
+		for _, output := range []bool{false, true} {
+			ch := plan.Change{Actions: []string{"update"}, Before: tc.before, After: tc.after, BeforeSensitive: tc.beforeSens, AfterSensitive: tc.afterSens}
+			p := &plan.Plan{}
+			if output {
+				p.OutputChanges = map[string]plan.Change{"list": ch}
+			} else {
+				ch.Before, ch.After = m{"env": tc.before}, m{"env": tc.after}
+				ch.BeforeSensitive, ch.AfterSensitive = m{"env": tc.beforeSens}, m{"env": tc.afterSens}
+				p.ResourceChanges = []plan.ResourceChange{{Address: "example_app.a", Change: ch}}
+			}
+			raw, _ := json.Marshal(p)
+			res := Plan(p, Options{})
+			got := res.Plan.OutputChanges["list"]
+			if !output {
+				got = res.Plan.ResourceChanges[0].Change
+				got.Before, got.After = got.Before.(m)["env"], got.After.(m)["env"]
+			}
+			if !reflect.DeepEqual(got.Before, tc.wantBefore) || !reflect.DeepEqual(got.After, tc.wantAfter) {
+				t.Errorf("%s (output: %v):\n got %v -> %v\nwant %v -> %v", tc.name, output, got.Before, got.After, tc.wantBefore, tc.wantAfter)
+			}
+			if again, _ := json.Marshal(p); string(again) != string(raw) {
+				t.Errorf("%s: the input was changed to %s", tc.name, again)
+			}
+			if out, _ := json.Marshal(Plan(p, Options{Paranoid: true, DisableSecondaryScanner: true}).Plan); strings.Contains(string(out), "hunter2") {
+				t.Errorf("%s: paranoid mode leaked %s", tc.name, out)
+			}
+		}
+	}
+}
