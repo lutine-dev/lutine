@@ -20,6 +20,7 @@ Any hosted or shared review UI therefore faces an immediate adoption blocker unl
 2. **Union sensitivity masking (`before_sensitive ∪ after_sensitive`):**
    - If an attribute or element is marked sensitive on *either* the `before` side or the `after` side, **both** sides are masked. This prevents leaks during provider upgrades or schema migrations where sensitivity flips on or off.
    - Terraform marks list elements by index. An element that holds the same value as a sensitive one at another index of the same list is masked too, so a secret that moves within a list stays hidden when only one side marks it.
+   - The same goes for map keys. A value that changed, and that equals a sensitive one on the other side at the same nesting depth, is masked too, so a secret whose key was renamed (`{a = s}` → `{b = s}`) stays hidden when only one side marks it.
 3. **Fail-closed on container shape mismatches:**
    - Terraform's sensitivity metadata can be a bare boolean, a nested map, or a list. If a sensitivity mask has an unexpected type or a slice mask is shorter than the value slice, the scrubber **fails closed** and redacts the affected node rather than passing it through.
 4. **Pre-redaction rotation detection (no exported hashes):**

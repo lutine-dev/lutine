@@ -233,7 +233,7 @@ func Plan(p *plan.Plan, opts Options) *ScrubbedPlan {
 }
 
 func scrubChange(resource string, ch plan.Change, opts Options, rep *Report) plan.Change {
-	beforeSens, afterSens := markMovedListValues(ch)
+	beforeSens, afterSens := markMovedValues(ch)
 	bScrub, aScrub := scrubPair(resource, "", ch.Before, ch.After, beforeSens, afterSens, opts, rep)
 
 	actions := make([]string, len(ch.Actions))
@@ -260,118 +260,6 @@ func scrubChange(resource string, ch plan.Change, opts Options, rep *Report) pla
 		AfterSensitive:  deepCopyAny(ch.AfterSensitive),
 		ReplacePaths:    replacePaths,
 	}
-}
-
-// markMovedListValues returns the sensitivity masks of ch, extended to the list elements that hold the
-// same value as a sensitive one. A mask counts for one index only, so a value that Terraform marks on
-// just one side would be printed on the other side once it has moved to another index.
-func markMovedListValues(ch plan.Change) (beforeSens, afterSens any) {
-	found := make(listValues)
-	found.collect("", ch.Before, ch.BeforeSensitive, false)
-	found.collect("", ch.After, ch.AfterSensitive, false)
-	if len(found) == 0 {
-		return ch.BeforeSensitive, ch.AfterSensitive
-	}
-	beforeSens, _ = found.mark("", ch.Before, ch.BeforeSensitive)
-	afterSens, _ = found.mark("", ch.After, ch.AfterSensitive)
-	return beforeSens, afterSens
-}
-
-// listValues is the set of sensitive scalars inside lists. It is only kept in memory while a change is
-// scrubbed.
-type listValues map[listValue]struct{}
-
-// listValue is a scalar and its path without the list indexes, such as env[].value.
-type listValue struct{ path, text string }
-
-const anyIndex = "[]"
-
-// newListValue returns false for values that say nothing about where they come from: null, booleans
-// and empty strings.
-func newListValue(path string, val any) (listValue, bool) {
-	if !isSecretScalar(val) || !strings.Contains(path, anyIndex) {
-		return listValue{}, false
-	}
-	text := fmt.Sprint(val)
-	return listValue{path, text}, text != ""
-}
-
-func (l listValues) collect(path string, val, sens any, sensitive bool) {
-	sensitive = sensitive || isTrueBool(sens)
-	if !sensitive && isNoSens(sens) {
-		return
-	}
-	switch v := val.(type) {
-	case map[string]any:
-		sensMap, _ := sens.(map[string]any)
-		for k, cv := range v {
-			l.collect(joinPath(path, k), cv, sensMap[k], sensitive)
-		}
-	case []any:
-		sensSlice, _ := sens.([]any)
-		for i, cv := range v {
-			var csv any
-			if i < len(sensSlice) {
-				csv = sensSlice[i]
-			}
-			l.collect(path+anyIndex, cv, csv, sensitive)
-		}
-	default:
-		if lv, ok := newListValue(path, val); ok && sensitive {
-			l[lv] = struct{}{}
-		}
-	}
-}
-
-// mark returns sens with every collected value in val marked as sensitive, and whether that changed
-// anything. A mask that does not fit its value stays as it is, because scrubPairDepth fails closed on
-// it.
-func (l listValues) mark(path string, val, sens any) (any, bool) {
-	if isTrueBool(sens) {
-		return sens, false
-	}
-	changed := false
-	switch v := val.(type) {
-	case map[string]any:
-		sensMap, ok := sens.(map[string]any)
-		if !ok && !isNoSens(sens) {
-			return sens, false
-		}
-		out := make(map[string]any, len(sensMap))
-		for k, csv := range sensMap {
-			out[k] = csv
-		}
-		for k, cv := range v {
-			if csv, marked := l.mark(joinPath(path, k), cv, sensMap[k]); marked {
-				out[k], changed = csv, true
-			}
-		}
-		if changed {
-			return out, true
-		}
-	case []any:
-		sensSlice, ok := sens.([]any)
-		if (!ok && !isNoSens(sens)) || (len(sensSlice) > 0 && len(sensSlice) < len(v)) {
-			return sens, false
-		}
-		out := make([]any, max(len(v), len(sensSlice)))
-		copy(out, sensSlice)
-		for i, cv := range v {
-			if csv, marked := l.mark(path+anyIndex, cv, out[i]); marked {
-				out[i], changed = csv, true
-			}
-		}
-		if changed {
-			return out, true
-		}
-	default:
-		if lv, ok := newListValue(path, val); ok && isNoSens(sens) {
-			if _, found := l[lv]; found {
-				return true, true
-			}
-		}
-	}
-	return sens, false
 }
 
 func scrubPair(resource, path string, before, after, beforeSens, afterSens any, opts Options, rep *Report) (any, any) {
