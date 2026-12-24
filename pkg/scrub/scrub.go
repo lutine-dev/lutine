@@ -83,10 +83,12 @@ var (
 	paranoidLeafRe = regexp.MustCompile(`^\[(?:string:\d+|number|bool|value)(?::changed)?\]$`)
 	// redactedConnStringRe matches a connection string that is safe apart from its redacted password.
 	redactedConnStringRe = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9+.-]{1,20}://[^:@/\s]*:\[REDACTED:connection-string-credential\]@[A-Za-z0-9.:_-]+(?:/[A-Za-z0-9_.-]*)?$`)
-	// markupRe matches what follows "password:" or "password =" without being its value: a closing
-	// tag or a heredoc opener.
-	markupRe  = regexp.MustCompile(`^(?:</[A-Za-z][A-Za-z0-9]*>|<<[-~]?["']?[A-Za-z_][A-Za-z0-9_]*["']?[ \t]*\r?\n)`)
-	htmlTagRe = regexp.MustCompile(`^` + htmlTag)
+	// heredocRe matches the first line of a heredoc and captures its delimiter.
+	heredocRe = regexp.MustCompile(`^<<[-~]?["']?([A-Za-z_][\w-]*)["']?[ \t]*\r?\n`)
+	// labelEndRe matches the markup between a label and its value, as in "<b>Password:</b> hunter2" or
+	// "<td>Password:</td><td>hunter2</td>".
+	labelEndRe = regexp.MustCompile(`^</[A-Za-z][\w:.-]*\s*>(?:\s|&nbsp;|` + htmlTag + `)*`)
+	htmlTagRe  = regexp.MustCompile(`^` + htmlTag)
 	// nextPairRe matches the separator before another name=value pair, as in a URL query or a database
 	// connection string. Only the names listed here may contain a space. An empty value does not count,
 	// because a password can end in "=".
@@ -994,8 +996,11 @@ func parseAssignedValueSpan(input string, pos int) (int, int, bool) {
 		!strings.HasPrefix(rest, "{{") && !strings.HasPrefix(rest, "[REDACTED:") && !strings.HasPrefix(rest, "[SENSITIVE") {
 		return 0, 0, false
 	}
-	if markupRe.MatchString(rest) {
-		return 0, 0, false
+	if start, end, ok := heredocBody(input, pos); ok {
+		return start, end, end > start
+	}
+	if loc := labelEndRe.FindStringIndex(rest); loc != nil {
+		return parseAssignedValueSpan(input, pos+loc[1])
 	}
 
 	// An empty value followed by a comment, as in an .env or INI file.
@@ -1018,6 +1023,28 @@ func parseAssignedValueSpan(input string, pos int) (int, int, bool) {
 		i++
 	}
 	return valStart, i, i > valStart
+}
+
+// heredocBody returns the span of the lines between the heredoc opener at pos and its delimiter. The
+// delimiter may be indented, as in HCL. Without one, the body goes on to the end of the input.
+func heredocBody(input string, pos int) (start, end int, ok bool) {
+	loc := heredocRe.FindStringSubmatchIndex(input[pos:])
+	if loc == nil {
+		return 0, 0, false
+	}
+	delimiter := input[pos+loc[2] : pos+loc[3]]
+	start = pos + loc[1]
+	for line := start; line < len(input); {
+		next := len(input)
+		if i := strings.IndexByte(input[line:], '\n'); i >= 0 {
+			next = line + i + 1
+		}
+		if strings.TrimSpace(input[line:next]) == delimiter {
+			return start, start + len(strings.TrimRight(input[start:line], "\r\n")), true
+		}
+		line = next
+	}
+	return start, len(input), true
 }
 
 // endsValue reports whether an unquoted value ends before pos, whatever follows.

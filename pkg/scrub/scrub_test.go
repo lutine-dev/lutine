@@ -1013,8 +1013,11 @@ func TestScrubKeepsPlaceholdersAndReferences(t *testing.T) {
 		"send it (Authorization: Bearer ${TOKEN}) or `Authorization: Bearer {{ .Token }}`",
 		"Authorization: Bearer ${{ secrets.TOKEN }}, or Authorization: Bearer {token}",
 		"TOKEN=$(curl -s \\\n  https://auth.internal/v1)",
-		"<b>Password:</b> ask the platform team",
-		"password = <<EOT\nsee wiki\nEOT",
+		"<b>Password:</b> <token>, <td>Password:</td>\n<td>{{ .Password }}</td>",
+		"<b>Password:</b> {####}",
+		"<b>Password:</b>",
+		"password = <<EOT\n${var.db_password}\nEOT",
+		"password = <<EOT\nEOT",
 		"password = [\"a\", \"b\"]",
 	} {
 		if got, _, _ := scrubNote(t, "note", in, in); got != in {
@@ -1392,5 +1395,41 @@ func TestScrubAuthorizationHeaderWithAngleBrackets(t *testing.T) {
 	_, after, _ := scrubNote(t, "note", "Authorization: Bearer s3cr3t<tail98", "Authorization: Bearer s3cr3t<tail99")
 	if want := "Authorization: Bearer [REDACTED:http-auth-header:changed]"; after != want {
 		t.Errorf("got %q, want %q", after, want)
+	}
+}
+
+func TestScrubValueAfterTagOrHeredoc(t *testing.T) {
+	const r = "[REDACTED:inline-secret-assignment]"
+	for _, c := range []struct{ in, want string }{
+		{"password = <<EOF\nhunter2\nEOF", "password = <<EOF\n" + r + "\nEOF"},
+		{"password = <<EOF\nhunter2\nEOF\nport = 80\n", "password = <<EOF\n" + r + "\nEOF\nport = 80\n"},
+		{"password = <<-\"EOF\"\r\n  hunter2 a\r\n  b\r\n  EOF\r\nport = 80", "password = <<-\"EOF\"\r\n" + r + "\r\n  EOF\r\nport = 80"},
+		{"password = <<~EOF\nhunter2\nEOF2\nnot EOF\n", "password = <<~EOF\n" + r},
+		{"password = <<EOT\nsee wiki\nEOT", "password = <<EOT\n" + r + "\nEOT"},
+		{
+			"password = <<A\none\nA\ntoken = <<B\ntwo\nB\nnote = <<C\nthree\nC\n",
+			"password = <<A\n" + r + "\nA\ntoken = <<B\n" + r + "\nB\nnote = <<C\nthree\nC\n",
+		},
+
+		{"<b>Password:</b> hunter2", "<b>Password:</b> " + r},
+		{"PASSWORD=</a>hunter2", "PASSWORD=</a>" + r},
+		{"<i><b>Password:</b></i>&nbsp;hunter2<br>next", "<i><b>Password:</b></i>&nbsp;" + r + "<br>next"},
+		{"<b>Password:</b> \"hunter2 a\" next", "<b>Password:</b> \"" + r + "\" next"},
+		{
+			"<tr><td>Password:</td>\n<td class=\"x\">hunter2</td></tr>",
+			"<tr><td>Password:</td>\n<td class=\"x\">" + r + "</td></tr>",
+		},
+		{"<b>Password:</b> ask the platform team", "<b>Password:</b> " + r + " the platform team"},
+	} {
+		if got, _, _ := scrubNote(t, "note", c.in, c.in); got != c.want {
+			t.Errorf("%q scrubbed to\n%q, want\n%q", c.in, got, c.want)
+		}
+	}
+	for _, text := range []string{"password = <<EOF\nhunter%s\nEOF", "<b>Password:</b> hunter%s"} {
+		_, after, _ := scrubNote(t, "note", strings.Replace(text, "%s", "2", 1), strings.Replace(text, "%s", "3", 1))
+		want := strings.Replace(text, "hunter%s", "[REDACTED:inline-secret-assignment:changed]", 1)
+		if after != want {
+			t.Errorf("got %q, want %q", after, want)
+		}
 	}
 }
