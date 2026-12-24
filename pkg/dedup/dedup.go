@@ -1,6 +1,7 @@
 package dedup
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -46,6 +47,8 @@ type groupEntry struct {
 	group      *bundle.DiffGroup
 	repProject string
 	repRegion  string
+	literal    string // fingerprint of the first member without token normalization
+	mixed      bool   // members differ by region or project tokens
 }
 
 // Build merges 1..N scrubbed project plans into a single deduplicated, risk-scored Bundle.
@@ -347,6 +350,7 @@ func addResourceToGroupMap(
 	replacePaths := plan.FormatReplacePaths(rc.Change.ReplacePaths)
 
 	fp := fingerprintChange(rc.Type, act, actionsCopy, replacePaths, attrDiffs, project, reg)
+	literal := fingerprintChange(rc.Type, act, actionsCopy, replacePaths, attrDiffs, "", "")
 	member := bundle.Member{
 		Project:      project,
 		Region:       reg,
@@ -357,6 +361,7 @@ func addResourceToGroupMap(
 	}
 
 	if entry, ok := groupMap[fp]; ok {
+		entry.mixed = entry.mixed || entry.literal != literal
 		entry.group.Members = append(entry.group.Members, member)
 		if risk.Rank(rLevel) > risk.Rank(entry.group.Risk) {
 			entry.group.Risk = rLevel
@@ -388,14 +393,39 @@ func addResourceToGroupMap(
 			},
 			repProject: project,
 			repRegion:  reg,
+			literal:    literal,
 		}
 	}
 	return rLevel
 }
 
+// mergeIdentical joins groups whose changes are identical as written. Normalization can split
+// them: "en-us" holds a region token for prod-us but not for prod-eu.
+func mergeIdentical(groupMap map[string]*groupEntry) []*groupEntry {
+	fps := make([]string, 0, len(groupMap))
+	for fp := range groupMap {
+		fps = append(fps, fp)
+	}
+	sort.Strings(fps)
+	byLiteral := make(map[string]*groupEntry)
+	entries := make([]*groupEntry, 0, len(fps))
+	for _, fp := range fps {
+		entry := groupMap[fp]
+		if !entry.mixed {
+			if first, ok := byLiteral[entry.literal]; ok {
+				first.group.Members = append(first.group.Members, entry.group.Members...)
+				continue
+			}
+			byLiteral[entry.literal] = entry
+		}
+		entries = append(entries, entry)
+	}
+	return entries
+}
+
 func finalizeGroups(groupMap map[string]*groupEntry) []bundle.DiffGroup {
 	groups := make([]bundle.DiffGroup, 0, len(groupMap))
-	for _, entry := range groupMap {
+	for _, entry := range mergeIdentical(groupMap) {
 		g := entry.group
 		sort.Slice(g.Members, func(i, j int) bool {
 			if g.Members[i].Project != g.Members[j].Project {
@@ -423,7 +453,7 @@ func finalizeGroups(groupMap map[string]*groupEntry) []bundle.DiffGroup {
 		if len(distinctProjects) > 1 {
 			normProject = entry.repProject
 		}
-		if normRegion != "" || normProject != "" {
+		if entry.mixed && (normRegion != "" || normProject != "") {
 			if len(g.ReplacePaths) > 0 {
 				var normReplace []string
 				for _, rp := range g.ReplacePaths {
@@ -528,22 +558,26 @@ func formatOutputBlob(v, unknown any) string {
 	if s, ok := v.(string); ok {
 		return s
 	}
-	raw, err := json.MarshalIndent(v, "", "  ")
-	if err != nil {
-		return ""
-	}
-	return string(raw)
+	return marshalForDisplay(v, "  ")
 }
 
 func formatOutputScalar(v any) string {
 	if s, ok := v.(string); ok {
 		return s
 	}
-	raw, err := json.Marshal(v)
-	if err != nil {
+	return marshalForDisplay(v, "")
+}
+
+// marshalForDisplay encodes v without turning <, > and & into \u003c escapes.
+func marshalForDisplay(v any, indent string) string {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	enc.SetIndent("", indent)
+	if err := enc.Encode(v); err != nil {
 		return ""
 	}
-	return string(raw)
+	return strings.TrimSuffix(buf.String(), "\n")
 }
 
 func isTrueBool(v any) bool {
@@ -662,14 +696,44 @@ func normalizeTokens(s, project, region string) string {
 	if s == "" {
 		return ""
 	}
-	out := s
-	if region != "" {
-		out = strings.ReplaceAll(out, region, "<REGION>")
+	return replaceToken(replaceToken(s, region, "<REGION>", true), project, "<PROJECT>", false)
+}
+
+// replaceToken replaces whole occurrences of token, so "us" does not match inside "status".
+// With zones, a region may be followed by an availability zone letter, as in us-east-1a.
+func replaceToken(s, token, replacement string, zones bool) string {
+	if token == "" || !strings.Contains(s, token) {
+		return s
 	}
-	if project != "" {
-		out = strings.ReplaceAll(out, project, "<PROJECT>")
+	zones = zones && token[len(token)-1] >= '0' && token[len(token)-1] <= '9'
+	var b strings.Builder
+	last := 0
+	for i := 0; i < len(s); {
+		j := strings.Index(s[i:], token)
+		if j < 0 {
+			break
+		}
+		start, end := i+j, i+j+len(token)
+		zone := zones && end < len(s) && s[end] >= 'a' && s[end] <= 'z' && !isAlphanumeric(s, end+1)
+		if isAlphanumeric(s, start-1) || (isAlphanumeric(s, end) && !zone) {
+			i = start + 1
+			continue
+		}
+		b.WriteString(s[last:start])
+		b.WriteString(replacement)
+		i, last = end, end
 	}
-	return out
+	b.WriteString(s[last:])
+	return b.String()
+}
+
+// isAlphanumeric reports whether s has an ASCII letter or digit at index i.
+func isAlphanumeric(s string, i int) bool {
+	if i < 0 || i >= len(s) {
+		return false
+	}
+	c := s[i]
+	return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
 }
 
 func actionPriority(act string) int {

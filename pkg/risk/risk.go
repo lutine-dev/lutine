@@ -2,6 +2,7 @@ package risk
 
 import (
 	"fmt"
+	"regexp"
 	"sort"
 	"strings"
 
@@ -17,6 +18,9 @@ const (
 	High     = "high"
 	Critical = "critical"
 )
+
+// knownAfterApply is how pkg/semantic shows a value that is unknown until apply.
+const knownAfterApply = "(known after apply)"
 
 // IsValid reports whether level is a recognized risk level (case-insensitive).
 func IsValid(level string) bool {
@@ -47,21 +51,85 @@ func Max(a, b string) string {
 	return b
 }
 
-var statefulFragments = []string{
+// statefulTypes lists how the names of resource types that hold data end: "s3_bucket" covers
+// aws_s3_bucket but not aws_s3_bucket_policy, and "db_instance" also scaleway_rdb_instance.
+var statefulTypes = []string{
+	// AWS
+	"backup_vault",
 	"db_instance",
-	"rds_cluster",
-	"sql_database",
-	"s3_bucket",
-	"storage_bucket",
-	"vault_mount",
-	"vault_auth_backend",
+	"docdb_cluster",
+	"dynamodb_table",
+	"ebs_volume",
+	"efs_file_system",
+	"elasticsearch_domain",
+	"fsx_lustre_file_system",
+	"fsx_ontap_file_system",
+	"fsx_openzfs_file_system",
+	"fsx_windows_file_system",
+	"kinesis_stream",
+	"kms_external_key",
 	"kms_key",
-	"nomad_volume",
-	"nomad_dynamic_host_volume",
-	"persistent_volume",
-	"stateful_set",
+	"kms_replica_key",
+	"memorydb_cluster",
+	"msk_cluster",
+	"neptune_cluster",
+	"opensearch_domain",
+	"rds_cluster",
+	"rds_cluster_instance",
+	"redshift_cluster",
+	"s3_bucket",
+	"s3_directory_bucket",
+	// Google Cloud
+	"alloydb_cluster",
 	"bigquery_dataset",
+	"bigquery_table",
+	"bigtable_instance",
+	"compute_disk",
+	"compute_region_disk",
+	"filestore_instance",
+	"firestore_database",
+	"kms_crypto_key",
+	"kms_key_ring",
+	"spanner_database",
 	"spanner_instance",
+	"sql_database",
+	"sql_database_instance",
+	"storage_bucket",
+	// Azure
+	"cosmosdb_account",
+	"key_vault",
+	"managed_disk",
+	"mssql_managed_instance",
+	"sql_flexible_server",
+	"sql_server",
+	"storage_account",
+	"storage_container",
+	"storage_share",
+	// Kubernetes, Nomad, Vault
+	"nomad_csi_volume",
+	"nomad_dynamic_host_volume",
+	"nomad_dynamic_host_volume_registration",
+	"nomad_volume",
+	"persistent_volume",
+	"persistent_volume_claim",
+	"stateful_set",
+	"vault_auth_backend",
+	"vault_mount",
+}
+
+// typeVersionRe matches the API version that some providers append, as in kubernetes_stateful_set_v1.
+var typeVersionRe = regexp.MustCompile(`_v\d+$`)
+
+// isStateful reports whether a lower-case resource type holds data. Types added in the config
+// match as substrings, as documented there.
+func isStateful(rt string, cfg *config.Config) bool {
+	base := typeVersionRe.ReplaceAllString(rt, "")
+	for _, t := range statefulTypes {
+		if strings.HasSuffix(base, t) {
+			return true
+		}
+	}
+	return cfg != nil && containsAny(rt, mergeFragments(nil, cfg.Risk.StatefulResources))
 }
 
 var securityBoundaryFragments = []string{
@@ -106,34 +174,38 @@ func EvaluateResourceWithConfig(resourceType, action string, diffs []semantic.At
 // using the original Terraform/OpenTofu action sequence to distinguish forget-based
 // replacements from destroy-based replacements and to flag unsupported sequences.
 func EvaluateResourceActionsWithConfig(resourceType, action string, actions []string, diffs []semantic.AttrDiff, cfg *config.Config) (string, []string) {
-	stateful := statefulFragments
 	security := securityBoundaryFragments
 	workload := workloadFragments
 	if cfg != nil {
-		stateful = mergeFragments(statefulFragments, cfg.Risk.StatefulResources)
 		security = mergeFragments(securityBoundaryFragments, cfg.Risk.SecurityResources)
 		workload = mergeFragments(workloadFragments, cfg.Risk.WorkloadResources)
 	}
 
 	rt := strings.ToLower(resourceType)
+	stateful := isStateful(rt, cfg)
 	level := Low
 	var reasons []string
 
 	// Formatting-only updates stay low risk unless action is destructive or unsupported.
 	allFormattingOnly := len(diffs) > 0
-	hasSensitiveChange := false
+	sensitiveChanged, sensitiveUnknown := false, false
 	for _, d := range diffs {
 		if !d.FormattingOnly {
 			allFormattingOnly = false
 		}
-		if d.Sensitive {
-			hasSensitiveChange = true
+		// On create the value is new, not changed.
+		if d.Sensitive && action != "create" {
+			if d.After == knownAfterApply {
+				sensitiveUnknown = true
+			} else {
+				sensitiveChanged = true
+			}
 		}
 	}
 
 	switch action {
 	case "delete":
-		if containsAny(rt, stateful) {
+		if stateful {
 			level = Max(level, Critical)
 			reasons = append(reasons, fmt.Sprintf("delete of stateful resource %s", resourceType))
 		} else {
@@ -143,7 +215,7 @@ func EvaluateResourceActionsWithConfig(resourceType, action string, actions []st
 	case "replace":
 		if plan.IsForgetReplaceActions(actions) {
 			seq := strings.Join(actions, " -> ")
-			if containsAny(rt, stateful) {
+			if stateful {
 				level = Max(level, Critical)
 				reasons = append(reasons, fmt.Sprintf("replace (forget from state + create, %s) of stateful resource %s", seq, resourceType))
 			} else {
@@ -151,7 +223,7 @@ func EvaluateResourceActionsWithConfig(resourceType, action string, actions []st
 				reasons = append(reasons, fmt.Sprintf("replace (forget from state + create, %s) of %s", seq, resourceType))
 			}
 		} else {
-			if containsAny(rt, stateful) {
+			if stateful {
 				level = Max(level, Critical)
 				reasons = append(reasons, fmt.Sprintf("replace of stateful resource %s", resourceType))
 			} else {
@@ -160,7 +232,7 @@ func EvaluateResourceActionsWithConfig(resourceType, action string, actions []st
 			}
 		}
 	case "forget":
-		if containsAny(rt, stateful) {
+		if stateful {
 			level = Max(level, Critical)
 			reasons = append(reasons, fmt.Sprintf("forget (remove from state) of stateful resource %s", resourceType))
 		} else {
@@ -169,7 +241,7 @@ func EvaluateResourceActionsWithConfig(resourceType, action string, actions []st
 		}
 	case plan.ActionUnsupported:
 		seq := strings.Join(actions, ", ")
-		if containsAny(rt, stateful) {
+		if stateful {
 			level = Max(level, Critical)
 			reasons = append(reasons, fmt.Sprintf("unsupported action sequence [%s] on stateful resource %s", seq, resourceType))
 		} else {
@@ -188,9 +260,13 @@ func EvaluateResourceActionsWithConfig(resourceType, action string, actions []st
 		reasons = append(reasons, fmt.Sprintf("in-place update may restart workload (%s)", resourceType))
 	}
 
-	if hasSensitiveChange {
+	if sensitiveChanged {
 		level = Max(level, Medium)
 		reasons = append(reasons, "sensitive attribute changed")
+	}
+	if sensitiveUnknown {
+		level = Max(level, Medium)
+		reasons = append(reasons, "sensitive attribute may change (known after apply)")
 	}
 
 	if cfg != nil {
@@ -230,11 +306,9 @@ func EvaluatePR(groups []bundle.DiffGroup) []bundle.RiskFinding {
 // EvaluatePRWithConfig computes cross-project / PR-wide risk findings,
 // incorporating custom resource classifications from cfg when provided.
 func EvaluatePRWithConfig(groups []bundle.DiffGroup, cfg *config.Config) []bundle.RiskFinding {
-	stateful := statefulFragments
 	security := securityBoundaryFragments
 	workload := workloadFragments
 	if cfg != nil {
-		stateful = mergeFragments(statefulFragments, cfg.Risk.StatefulResources)
 		security = mergeFragments(securityBoundaryFragments, cfg.Risk.SecurityResources)
 		workload = mergeFragments(workloadFragments, cfg.Risk.WorkloadResources)
 	}
@@ -245,7 +319,7 @@ func EvaluatePRWithConfig(groups []bundle.DiffGroup, cfg *config.Config) []bundl
 	var statefulTargets []string
 	for _, g := range groups {
 		if g.Risk == Critical && (g.Action == "delete" || g.Action == "replace" || g.Action == "forget") &&
-			containsAny(strings.ToLower(g.ResourceType), stateful) {
+			isStateful(strings.ToLower(g.ResourceType), cfg) {
 			for _, m := range g.Members {
 				statefulTargets = append(statefulTargets, fmt.Sprintf("%s:%s", m.Project, m.Address))
 			}
@@ -305,10 +379,11 @@ func EvaluatePRWithConfig(groups []bundle.DiffGroup, cfg *config.Config) []bundl
 		}
 	}
 
-	// 3. Security boundary changes
+	// 3. Security boundary changes. They are always rated high or above, so a lower
+	// rating means the config overrides it.
 	var secTargets []string
 	for _, g := range groups {
-		if g.FormattingOnly {
+		if g.FormattingOnly || Rank(g.Risk) < Rank(High) {
 			continue
 		}
 		if containsAny(strings.ToLower(g.ResourceType), security) {

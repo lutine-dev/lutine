@@ -55,10 +55,9 @@ regions:
 # Deterministic risk rule extensions and per-resource overrides.
 risk:
   # Additional resource type substrings treated as stateful (critical on delete/replace).
+  # Common databases, buckets, disks and encryption keys are built in.
   stateful_resources:
-    - aws_dynamodb_table
     - aws_elasticache_replication_group
-    - google_bigtable_instance
     - cockroach_cluster
 
   # Additional resource type substrings treated as security/access boundaries (high on change).
@@ -75,6 +74,9 @@ risk:
 
   # Explicit per-resource risk overrides evaluated for matching resource types and actions.
   # Omit `actions` (or leave empty) to match all actions (create, update, delete, replace, forget).
+  # They also decide the PR-level findings about single resources: one rated below critical is left
+  # out of `stateful-destructive-change`, and one below high out of `security-boundary-change`.
+  # `multi-region-prod-change` is about how many regions change at once, so overrides don't affect it.
   overrides:
     - resource_type: aws_route53_record
       actions: [delete, replace]
