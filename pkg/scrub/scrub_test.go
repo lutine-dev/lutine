@@ -1020,7 +1020,7 @@ func TestScrubKeepsPlaceholdersAndReferences(t *testing.T) {
 		"<b>Password:</b>",
 		"password = <<EOT\n${var.db_password}\nEOT",
 		"password = <<EOT\nEOT",
-		"password = [\"a\", \"b\"]",
+		"password = [\"${var.a}\", \"$PASSWORD\"]",
 	} {
 		if got, _, _ := scrubNote(t, "note", in, in); got != in {
 			t.Errorf("%q scrubbed to %q", in, got)
@@ -1709,7 +1709,7 @@ func TestScrubValuesInBrackets(t *testing.T) {
 		{"password: {type: string, minLength: 8}", "password: {type: string, minLength: 8}"},
 		{"credentials={user=\"app\"}", "credentials={user=\"app\"}"},
 		{"password = {\n  length = 16\n}", "password = {\n  length = 16\n}"},
-		{"password = [\n  \"a\"\n]", "password = [\n  \"a\"\n]"},
+		{"password = [\n  \"${var.a}\"\n]", "password = [\n  \"${var.a}\"\n]"},
 		{"password = [for s in var.s : s.id]", "password = [for s in var.s : s.id]"},
 		{"password = [{\"a\": 1}]", "password = [{\"a\": 1}]"},
 		{"password: {% if x %}a{% endif %}", "password: {% if x %}a{% endif %}"},

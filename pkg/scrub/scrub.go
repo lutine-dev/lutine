@@ -72,7 +72,7 @@ const (
 	bracketPair = `[A-Za-z_][\w.-]*(?:\s+[:=]|[:=]>?(?:$|[\s"'{\[]))`
 
 	// secretName and secretSep are the name and the separator in inlineSecretKeyRe.
-	secretName = `[A-Za-z0-9_.-]*?(?:password|passwd|passphrase|pwd|pass|secret|token|secret[_-]?key[_-]?base|key|credentials?|creds)(?:[_-]?(?:value|val|string|str|data|text|plain|plaintext|raw|body|content|payload|hash|digest|b64|base64|hex|bytes|binary|pem|pkcs8|openssh))?`
+	secretName = `[A-Za-z0-9_.-]*?(?:passwords?|passwds?|passphrases?|pwds?|pass|secret|tokens?|secret[_-]?key[_-]?base|keys?|credentials?|creds)(?:[_-]?(?:value|val|string|str|data|text|plain|plaintext|raw|body|content|payload|hash|digest|b64|base64|hex|bytes|binary|pem|pkcs8|openssh))?`
 	secretSep  = `\s*[?+!]?[:=]\s*`
 )
 
@@ -90,8 +90,6 @@ var (
 		`vault:(?://)?[\w.-]+(?:/[\w.-]+)+/?(?:[?#:][\w.=&-]+)*|` +
 		`vault:v\d+:[a-z0-9+/]{38,}={0,2}|` +
 		`sm://[\w.:-]+(?:/[\w.-]+)*(?:#[\w.-]+)?)$`)
-	// blockIndexRe matches the index of a nested block at the end of a path.
-	blockIndexRe   = regexp.MustCompile(`\[\d+\]$`)
 	markerRe       = regexp.MustCompile(`\[(?:SENSITIVE|REDACTED:[a-z0-9-]+)(?::changed)?\]`)
 	paranoidLeafRe = regexp.MustCompile(`^\[(?:string:\d+|number|bool|value)(?::changed)?\]$`)
 	// redactedConnStringRe matches a connection string that is safe apart from its redacted password.
@@ -101,8 +99,8 @@ var (
 	// shellHeredocRe is heredocRe for the first line of a command such as "$(cat <<EOF. It captures the
 	// command as well.
 	shellHeredocRe = regexp.MustCompile(`^\\?["']?(\$\([^\n]*?|` + "`[^\\n`]*?" + `)<<[-~]?[ \t]*\\?["']?([A-Za-z_][\w-]*)["']?[^\n]*\r?\n`)
-	// containerRe matches the opening of a nested object, list or loop, whose names and values are
-	// scanned on their own.
+	// containerRe matches the opening of a nested object, a loop or a list with quotes, brackets or line
+	// breaks.
 	containerRe = regexp.MustCompile(`^(?:\{(?:$|[\s"'\\{%]|for\s|` + bracketPair + `)|\[\s*(?:$|["'\\{\[]|for\s|` + bracketPair + `))`)
 	// nextLinePairRe matches a list element, or a name and its separator, on the line below an empty value.
 	nextLinePairRe = regexp.MustCompile(`^(?:-\s|["']?[A-Za-z_][\w.-]{0,127}["']?(?::\s|\s+=\s))`)
@@ -191,6 +189,10 @@ var defaultSecretRules = []secretRule{
 		id:   "inline-secret-assignment",
 		find: findNamedSecretValues,
 	},
+	{
+		id:   "inline-secret-assignment",
+		find: findSecretArguments,
+	},
 }
 
 // Plan returns a deep-scrubbed copy of p along with a scrub report.
@@ -233,7 +235,7 @@ func Plan(p *plan.Plan, opts Options) *ScrubbedPlan {
 }
 
 func scrubChange(resource string, ch plan.Change, opts Options, rep *Report) plan.Change {
-	beforeSens, afterSens := markMovedListValues(ch)
+	beforeSens, afterSens := markMovedValues(ch)
 	bScrub, aScrub := scrubPair(resource, "", ch.Before, ch.After, beforeSens, afterSens, opts, rep)
 
 	actions := make([]string, len(ch.Actions))
@@ -260,118 +262,6 @@ func scrubChange(resource string, ch plan.Change, opts Options, rep *Report) pla
 		AfterSensitive:  deepCopyAny(ch.AfterSensitive),
 		ReplacePaths:    replacePaths,
 	}
-}
-
-// markMovedListValues returns the sensitivity masks of ch, extended to the list elements that hold the
-// same value as a sensitive one. A mask counts for one index only, so a value that Terraform marks on
-// just one side would be printed on the other side once it has moved to another index.
-func markMovedListValues(ch plan.Change) (beforeSens, afterSens any) {
-	found := make(listValues)
-	found.collect("", ch.Before, ch.BeforeSensitive, false)
-	found.collect("", ch.After, ch.AfterSensitive, false)
-	if len(found) == 0 {
-		return ch.BeforeSensitive, ch.AfterSensitive
-	}
-	beforeSens, _ = found.mark("", ch.Before, ch.BeforeSensitive)
-	afterSens, _ = found.mark("", ch.After, ch.AfterSensitive)
-	return beforeSens, afterSens
-}
-
-// listValues is the set of sensitive scalars inside lists. It is only kept in memory while a change is
-// scrubbed.
-type listValues map[listValue]struct{}
-
-// listValue is a scalar and its path without the list indexes, such as env[].value.
-type listValue struct{ path, text string }
-
-const anyIndex = "[]"
-
-// newListValue returns false for values that say nothing about where they come from: null, booleans
-// and empty strings.
-func newListValue(path string, val any) (listValue, bool) {
-	if !isSecretScalar(val) || !strings.Contains(path, anyIndex) {
-		return listValue{}, false
-	}
-	text := fmt.Sprint(val)
-	return listValue{path, text}, text != ""
-}
-
-func (l listValues) collect(path string, val, sens any, sensitive bool) {
-	sensitive = sensitive || isTrueBool(sens)
-	if !sensitive && isNoSens(sens) {
-		return
-	}
-	switch v := val.(type) {
-	case map[string]any:
-		sensMap, _ := sens.(map[string]any)
-		for k, cv := range v {
-			l.collect(joinPath(path, k), cv, sensMap[k], sensitive)
-		}
-	case []any:
-		sensSlice, _ := sens.([]any)
-		for i, cv := range v {
-			var csv any
-			if i < len(sensSlice) {
-				csv = sensSlice[i]
-			}
-			l.collect(path+anyIndex, cv, csv, sensitive)
-		}
-	default:
-		if lv, ok := newListValue(path, val); ok && sensitive {
-			l[lv] = struct{}{}
-		}
-	}
-}
-
-// mark returns sens with every collected value in val marked as sensitive, and whether that changed
-// anything. A mask that does not fit its value stays as it is, because scrubPairDepth fails closed on
-// it.
-func (l listValues) mark(path string, val, sens any) (any, bool) {
-	if isTrueBool(sens) {
-		return sens, false
-	}
-	changed := false
-	switch v := val.(type) {
-	case map[string]any:
-		sensMap, ok := sens.(map[string]any)
-		if !ok && !isNoSens(sens) {
-			return sens, false
-		}
-		out := make(map[string]any, len(sensMap))
-		for k, csv := range sensMap {
-			out[k] = csv
-		}
-		for k, cv := range v {
-			if csv, marked := l.mark(joinPath(path, k), cv, sensMap[k]); marked {
-				out[k], changed = csv, true
-			}
-		}
-		if changed {
-			return out, true
-		}
-	case []any:
-		sensSlice, ok := sens.([]any)
-		if (!ok && !isNoSens(sens)) || (len(sensSlice) > 0 && len(sensSlice) < len(v)) {
-			return sens, false
-		}
-		out := make([]any, max(len(v), len(sensSlice)))
-		copy(out, sensSlice)
-		for i, cv := range v {
-			if csv, marked := l.mark(path+anyIndex, cv, out[i]); marked {
-				out[i], changed = csv, true
-			}
-		}
-		if changed {
-			return out, true
-		}
-	default:
-		if lv, ok := newListValue(path, val); ok && isNoSens(sens) {
-			if _, found := l[lv]; found {
-				return true, true
-			}
-		}
-	}
-	return sens, false
 }
 
 func scrubPair(resource, path string, before, after, beforeSens, afterSens any, opts Options, rep *Report) (any, any) {
@@ -473,6 +363,7 @@ func scrubPairDepth(resource, path string, before, after, beforeSens, afterSens 
 			rep.Findings = append(rep.Findings, Finding{Resource: resource, Path: path, RuleID: "fail-closed-shape-mismatch"})
 			return redactPair(before, after)
 		}
+		bArgs, aArgs := secretArguments(resource, path, bs, opts), secretArguments(resource, path, as, opts)
 		n := max(len(bs), len(as))
 		var outB, outA []any
 		if bIsSlice {
@@ -513,6 +404,8 @@ func scrubPairDepth(resource, path string, before, after, beforeSens, afterSens 
 				rep.FailClosedRedactions++
 				rep.Findings = append(rep.Findings, Finding{Resource: resource, Path: childPath, RuleID: "fail-closed-shape-mismatch"})
 				sb, sa = redactPair(bv, av)
+			} else if (bArgs[i].end > 0 || aArgs[i].end > 0) && isNoSens(bsv) && isNoSens(asv) {
+				sb, sa = scrubArgumentPair(resource, childPath, bv, av, bArgs[i], aArgs[i], opts, rep, depth)
 			} else {
 				sb, sa = scrubPairDepth(resource, childPath, bv, av, bsv, asv, opts, rep, depth)
 			}
@@ -593,8 +486,9 @@ func scrubLeafDepth(resource, path string, val any, opts Options, rep *Report, d
 		return out
 	case []any:
 		out := make([]any, len(v))
+		args := secretArguments(resource, path, v, opts)
 		for i, cv := range v {
-			out[i] = scrubLeafDepth(resource, fmt.Sprintf("%s[%d]", path, i), cv, opts, rep, depth)
+			out[i] = scrubArgument(resource, fmt.Sprintf("%s[%d]", path, i), cv, args[i], opts, rep, depth)
 		}
 		return out
 	}
@@ -1091,10 +985,13 @@ func findInlineSecretAssignments(input string) []rawReplacement {
 		}
 		keyName := input[keyStart:keyEnd]
 		if !isSecretKey(keyName) {
-			continue
+			if keyName = elementKey(keyName); !isSecretKey(keyName) || !beginsList(input, keyEnd, sepEnd) {
+				continue
+			}
 		}
 		// "DB_PASSWORD:" without a value, and "PORT: 80" on the next line.
-		if strings.Contains(input[keyEnd:sepEnd], "\n") && nextLinePairRe.MatchString(input[sepEnd:min(len(input), sepEnd+maxPairLen)]) {
+		if strings.Contains(input[keyEnd:sepEnd], "\n") && nextLinePairRe.MatchString(input[sepEnd:min(len(input), sepEnd+maxPairLen)]) &&
+			!isListDash(input, sepEnd) {
 			continue
 		}
 		valStart, valEnd, ok := assignedValueSpan(input, keyStart, keyEnd, sepEnd)
@@ -1123,6 +1020,10 @@ func assignedValueSpan(input string, keyStart, keyEnd, pos int) (start, end int,
 	}
 	if start, end, ok = bracedConnStringValue(input, keyStart, pos); ok {
 		return start, end, ok
+	}
+	if isListDash(input, pos) && strings.HasSuffix(strings.TrimRight(input[:pos], " \t"), "\n") {
+		start, end, _ = blockList(input, pos)
+		return start, end, true
 	}
 	return parseAssignedValueSpan(input, skipOperator(input, keyEnd, pos))
 }
@@ -1286,15 +1187,17 @@ func parseAssignedValueSpan(input string, pos int) (int, int, bool) {
 }
 
 // bracketContent returns the span of what the bracket at pos holds, as in password=[hunter2]. It is
-// empty for a placeholder and for a nested object or list, whose own names and values are scanned
-// separately. It returns false if the bracket is part of the value, as in password=[hunter2.
+// empty for a placeholder and for a nested object, whose own names and values are scanned separately. It returns false if the bracket is part of the value, as in password=[hunter2.
 func bracketContent(input string, pos int) (start, end int, ok bool) {
 	line := input[pos:min(len(input), pos+maxReferenceLen)]
 	if i := strings.IndexAny(line, "\r\n"); i >= 0 {
 		line = line[:i]
 	}
 	if containerRe.MatchString(line) {
-		return 0, 0, true
+		if line[0] == '[' {
+			start, end = bracketList(input, pos)
+		}
+		return start, end, true
 	}
 	closing := matchingBracket(line)
 	if closing < 0 || !endsValue(input, pos, pos+closing+1) {
@@ -1449,8 +1352,9 @@ func separatesMarkup(input string, start, pos int) bool {
 	return htmlTagRe.MatchString(next)
 }
 
-// keyFromContext returns the name of the value at path. For a field such as value it is the name of the
-// object or block around it, if that is a secret, as in DB_PASSWORD = { value = "hunter2" }.
+// keyFromContext returns the name of the value at path. For an element of a list it is the name of the
+// list. For a field such as value it is the name of the object or block around it, if that is a secret, as
+// in DB_PASSWORD = { value = "hunter2" }.
 func keyFromContext(resource, path string) string {
 	if path == "" {
 		if strings.HasPrefix(resource, "output.") {
@@ -1458,15 +1362,14 @@ func keyFromContext(resource, path string) string {
 		}
 		return ""
 	}
-	if strings.HasSuffix(path, "]") {
-		return ""
+	if list := listIndexRe.ReplaceAllString(path, ""); list != path {
+		return elementKey(keyFromContext(resource, list))
 	}
 	parent, key := "", path
 	if idx := strings.LastIndexByte(path, '.'); idx >= 0 {
 		parent, key = path[:idx], path[idx+1:]
 	}
 	if isValueField(key) {
-		parent = blockIndexRe.ReplaceAllString(parent, "")
 		if name := keyFromContext(resource, parent); isSecretKey(name) {
 			return name
 		}
