@@ -2,6 +2,9 @@ package render
 
 import (
 	"fmt"
+	"html"
+	"regexp"
+	"slices"
 	"strings"
 
 	"github.com/lutine-dev/lutine/pkg/bundle"
@@ -17,6 +20,12 @@ const (
 
 // MarkdownOptions customizes PR comment rendering.
 type MarkdownOptions struct {
+	// MaxBytes is a hard ceiling on the whole output, markers included. Zero or less means
+	// DefaultMaxBytes. As space runs out, the last entries of each section give way to a note
+	// saying how many were left out, then the summary table goes, then the notes. The title
+	// with the risk level goes last: if it and the Atlantis markers do not both fit, the
+	// markers are left out, and if it does not fit alone, the output is just the risk level,
+	// cut to MaxBytes.
 	MaxBytes        int
 	ViewURL         string
 	AtlantisMarkers bool
@@ -24,14 +33,30 @@ type MarkdownOptions struct {
 
 // RenderMarkdown produces a high-signal, single-comment GitHub/GitLab Markdown summary.
 func RenderMarkdown(b *bundle.Bundle, opts MarkdownOptions) string {
-	out := renderMarkdown(b, opts)
-	if !opts.AtlantisMarkers {
-		return neutralizeMarkers(out)
+	maxBytes := opts.MaxBytes
+	if maxBytes <= 0 {
+		maxBytes = DefaultMaxBytes
 	}
+	level := b.Summary.MaxRisk
+	if level == "" {
+		level = risk.Low
+	}
+	title := fmt.Sprintf("### %s Plan Review — `%s` risk\n\n", riskBadge(level), strings.ToUpper(level))
+	if len(title) > maxBytes {
+		return truncateBytesUTF8(strings.ToUpper(level), maxBytes)
+	}
+
+	start, end := "", ""
+	if opts.AtlantisMarkers {
+		start, end = AtlantisStartMarker+"\n", AtlantisEndMarker+"\n"
+		if len(start)+len(title)+len(end) > maxBytes {
+			start, end = "", ""
+		}
+	}
+	body := title + renderBody(b, opts.ViewURL, maxBytes-len(start)-len(title)-len(end))
 	// Only the outer markers are ours. Any other came from a plan value and could make
 	// a consumer that splits on markers cut the review short.
-	body := strings.TrimSuffix(strings.TrimPrefix(out, AtlantisStartMarker+"\n"), AtlantisEndMarker+"\n")
-	return AtlantisStartMarker + "\n" + neutralizeMarkers(body) + AtlantisEndMarker + "\n"
+	return start + neutralizeMarkers(body) + end
 }
 
 // neutralizeMarkers breaks Lutine's HTML comment markers without changing the length of
@@ -40,44 +65,66 @@ func neutralizeMarkers(s string) string {
 	return strings.ReplaceAll(s, "<!-- LUTINE_", "<!-- LUTINE-")
 }
 
-func renderMarkdown(b *bundle.Bundle, opts MarkdownOptions) string {
-	maxBytes := opts.MaxBytes
-	if maxBytes <= 0 {
-		maxBytes = DefaultMaxBytes
+// renderBody renders everything below the title in at most budget bytes.
+func renderBody(b *bundle.Bundle, viewURL string, budget int) string {
+	findings := findingList(b.RiskFindings)
+	changes := changeLists(b)
+	intro := changesIntro(b)
+
+	reserve := func() int {
+		n := len(intro) + findings.noteBytes(viewURL)
+		for _, l := range changes {
+			n += l.noteBytes(viewURL)
+		}
+		return n
 	}
 
-	endMarker := ""
-	if opts.AtlantisMarkers {
-		endMarker = AtlantisEndMarker + "\n"
+	var head strings.Builder
+	if viewURL != "" {
+		if link := fmt.Sprintf("**[Open full interactive diff](%s)**\n\n", viewURL); len(link) <= budget {
+			head.WriteString(link)
+		}
+		// The link is already at the top, so do not let repeats of it crowd out a small comment.
+		if reserve() > budget/4 {
+			viewURL = ""
+		}
 	}
-
-	var sb strings.Builder
-	if opts.AtlantisMarkers {
-		sb.WriteString(AtlantisStartMarker + "\n")
+	for _, part := range []string{renderSummaryTable(b), renderMetadata(b)} {
+		if head.Len()+len(part)+reserve() <= budget {
+			head.WriteString(part)
+		}
 	}
+	budget -= head.Len()
 
-	// Header + Risk badge
-	maxRisk := b.Summary.MaxRisk
-	if maxRisk == "" {
-		maxRisk = risk.Low
-	}
-	sb.WriteString(fmt.Sprintf("### %s Plan Review — `%s` risk\n\n", riskBadge(maxRisk), strings.ToUpper(maxRisk)))
+	// Findings are sure of a third of the space and the changes get the rest. Findings then
+	// also use whatever the changes did not need.
+	share := len(findings.render(max(budget/3, findings.noteBytes(viewURL)), viewURL))
+	rest := renderChanges(intro, changes, budget-share, viewURL)
+	return head.String() + findings.render(budget-len(rest), viewURL) + rest
+}
 
-	driftCount := b.Summary.Drift
-	if driftCount == 0 && len(b.DriftGroups) > 0 {
+func driftCount(b *bundle.Bundle) int {
+	n := b.Summary.Drift
+	if n == 0 {
 		for _, g := range b.DriftGroups {
-			driftCount += len(g.Members)
-		}
-		if driftCount == 0 {
-			driftCount = len(b.DriftGroups)
+			n += len(g.Members)
 		}
 	}
-	outputsCount := b.Summary.OutputsChanged
-	if outputsCount == 0 && len(b.OutputChanges) > 0 {
-		outputsCount = len(b.OutputChanges)
+	if n == 0 {
+		n = len(b.DriftGroups)
 	}
+	return n
+}
 
-	// Summary bar (add Drift / Outputs columns dynamically when non-zero)
+func outputsCount(b *bundle.Bundle) int {
+	if b.Summary.OutputsChanged == 0 {
+		return len(b.OutputChanges)
+	}
+	return b.Summary.OutputsChanged
+}
+
+// renderSummaryTable adds Drift / Outputs / Deferred columns only when non-zero.
+func renderSummaryTable(b *bundle.Bundle) string {
 	headers := []string{"Projects Changed", "Add", "Change", "Replace", "Destroy"}
 	values := []string{
 		fmt.Sprintf("%d / %d", b.Summary.ProjectsChanged, b.Summary.ProjectsTotal),
@@ -86,13 +133,13 @@ func renderMarkdown(b *bundle.Bundle, opts MarkdownOptions) string {
 		fmt.Sprintf("±%d", b.Summary.Replace),
 		fmt.Sprintf("-%d", b.Summary.Destroy),
 	}
-	if driftCount > 0 {
+	if n := driftCount(b); n > 0 {
 		headers = append(headers, "Drift")
-		values = append(values, fmt.Sprintf("%d", driftCount))
+		values = append(values, fmt.Sprintf("%d", n))
 	}
-	if outputsCount > 0 {
+	if n := outputsCount(b); n > 0 {
 		headers = append(headers, "Outputs")
-		values = append(values, fmt.Sprintf("%d", outputsCount))
+		values = append(values, fmt.Sprintf("%d", n))
 	}
 	if b.Summary.DeferredChanges > 0 {
 		headers = append(headers, "Deferred")
@@ -104,185 +151,200 @@ func renderMarkdown(b *bundle.Bundle, opts MarkdownOptions) string {
 		fmt.Sprintf("%d", b.Summary.SecondaryRedactions),
 	)
 
-	aligns := make([]string, len(headers))
-	for i := range aligns {
-		aligns[i] = "---:"
-	}
-	sb.WriteString("| " + strings.Join(headers, " | ") + " |\n")
-	sb.WriteString("|" + strings.Join(aligns, "|") + "|\n")
-	sb.WriteString("| " + strings.Join(values, " | ") + " |\n\n")
+	aligns := slices.Repeat([]string{"---:"}, len(headers))
+	return "| " + strings.Join(headers, " | ") + " |\n" +
+		"|" + strings.Join(aligns, "|") + "|\n" +
+		"| " + strings.Join(values, " | ") + " |\n\n"
+}
 
-	// Metadata bar
-	var metaParts []string
+func renderMetadata(b *bundle.Bundle) string {
+	var parts []string
 	if b.PlanHash != "" {
-		metaParts = append(metaParts, fmt.Sprintf("Plan hash: `%s`", shortHash(b.PlanHash)))
+		parts = append(parts, fmt.Sprintf("Plan hash: `%s`", shortHash(b.PlanHash)))
 	}
 	if b.Summary.RawBytes > 0 {
 		pct := 0.0
 		if b.Summary.RawBytes > b.Summary.CompactBytes {
 			pct = float64(b.Summary.RawBytes-b.Summary.CompactBytes) / float64(b.Summary.RawBytes) * 100
 		}
-		metaParts = append(metaParts, fmt.Sprintf("Compressed %s → %s (%.0f%% smaller)",
+		parts = append(parts, fmt.Sprintf("Compressed %s → %s (%.0f%% smaller)",
 			formatBytes(b.Summary.RawBytes), formatBytes(b.Summary.CompactBytes), pct))
 	}
-	if driftCount > 0 {
-		metaParts = append(metaParts, fmt.Sprintf("Drift: %d", driftCount))
+	if n := driftCount(b); n > 0 {
+		parts = append(parts, fmt.Sprintf("Drift: %d", n))
 	}
-	if outputsCount > 0 {
-		metaParts = append(metaParts, fmt.Sprintf("Outputs: %d", outputsCount))
+	if n := outputsCount(b); n > 0 {
+		parts = append(parts, fmt.Sprintf("Outputs: %d", n))
 	}
 	if b.Summary.Incomplete {
 		if b.Summary.DeferredChanges > 0 {
-			metaParts = append(metaParts, fmt.Sprintf("⚠️ **Incomplete plan** (%d deferred)", b.Summary.DeferredChanges))
+			parts = append(parts, fmt.Sprintf("⚠️ **Incomplete plan** (%d deferred)", b.Summary.DeferredChanges))
 		} else {
-			metaParts = append(metaParts, "⚠️ **Incomplete plan**")
+			parts = append(parts, "⚠️ **Incomplete plan**")
 		}
 	}
-	if opts.ViewURL != "" {
-		metaParts = append(metaParts, fmt.Sprintf("**[Open full interactive diff](%s)**", opts.ViewURL))
+	if len(parts) == 0 {
+		return ""
 	}
-	if len(metaParts) > 0 {
-		sb.WriteString(strings.Join(metaParts, " · ") + "\n\n")
-	}
+	return strings.Join(parts, " · ") + "\n\n"
+}
 
-	// Risk findings callout
-	if len(b.RiskFindings) > 0 {
-		sb.WriteString("#### Risk Findings\n")
-		for _, rf := range b.RiskFindings {
-			sb.WriteString(fmt.Sprintf("- %s **`%s`**: %s\n", riskBadge(rf.Severity), rf.RuleID, rf.Message))
-		}
-		sb.WriteString("\n")
+// changesIntro says so when there are no planned resource changes.
+func changesIntro(b *bundle.Bundle) string {
+	drift, outputs := len(b.DriftGroups) > 0, len(b.OutputChanges) > 0
+	switch {
+	case len(b.DiffGroups) > 0:
+		return ""
+	case drift && outputs:
+		return "_No planned resource changes; resource drift and output changes detected below._\n\n"
+	case drift:
+		return "_No planned resource changes; resource drift detected below._\n\n"
+	case outputs:
+		return "_No planned resource changes; output changes detected below._\n\n"
+	case b.Summary.Incomplete:
+		return "_Plan is incomplete (deferred or partial changes reported); full impact cannot be verified._\n"
+	default:
+		return "_No infrastructure changes detected._\n"
 	}
+}
 
-	if len(b.DiffGroups) == 0 && len(b.DriftGroups) == 0 && len(b.OutputChanges) == 0 {
-		if b.Summary.Incomplete {
-			sb.WriteString("_Plan is incomplete (deferred or partial changes reported); full impact cannot be verified._\n")
-		} else {
-			sb.WriteString("_No infrastructure changes detected._\n")
-		}
-		sb.WriteString(endMarker)
-		return sb.String()
+func renderChanges(intro string, lists []entryList, budget int, viewURL string) string {
+	// Every list keeps room for a note, so a large one cannot silently push out the others.
+	reserve := 0
+	for _, l := range lists {
+		reserve += l.noteBytes(viewURL)
 	}
-
-	// Planned resource changes
-	if len(b.DiffGroups) == 0 {
-		switch {
-		case len(b.DriftGroups) > 0 && len(b.OutputChanges) > 0:
-			sb.WriteString("_No planned resource changes; resource drift and output changes detected below._\n\n")
-		case len(b.DriftGroups) > 0:
-			sb.WriteString("_No planned resource changes; resource drift detected below._\n\n")
-		default:
-			sb.WriteString("_No planned resource changes; output changes detected below._\n\n")
-		}
-	} else {
-		sb.WriteString(fmt.Sprintf("#### Grouped Changes (%d unique diff group(s))\n\n", len(b.DiffGroups)))
-		renderGroupListMarkdown(&sb, b.DiffGroups, "lower-risk diff group(s)", maxBytes, len(endMarker), opts.ViewURL)
+	var sb strings.Builder
+	if len(intro)+reserve <= budget {
+		sb.WriteString(intro)
 	}
-
-	// Detected Drift section
-	if len(b.DriftGroups) > 0 {
-		sectionHeader := fmt.Sprintf("#### Detected Drift (%d group(s))\n\n", len(b.DriftGroups))
-		minReserve := len(endMarker)
-		if sb.Len()+len(sectionHeader)+minReserve < maxBytes {
-			sb.WriteString(sectionHeader)
-			renderGroupListMarkdown(&sb, b.DriftGroups, "drift group(s)", maxBytes, len(endMarker), opts.ViewURL)
-		} else {
-			footer := omittedFooter(len(b.DriftGroups), "drift group(s)", opts.ViewURL)
-			if sb.Len()+len(footer)+len(endMarker) <= maxBytes {
-				sb.WriteString(footer)
-			}
-		}
+	for _, l := range lists {
+		reserve -= l.noteBytes(viewURL)
+		sb.WriteString(l.render(budget-sb.Len()-reserve, viewURL))
 	}
-
-	// Output Changes section
-	if len(b.OutputChanges) > 0 {
-		renderOutputChangesMarkdown(&sb, b.OutputChanges, maxBytes, len(endMarker), opts.ViewURL)
-	}
-
-	sb.WriteString(endMarker)
 	return sb.String()
 }
 
-func renderGroupListMarkdown(sb *strings.Builder, groups []bundle.DiffGroup, omittedKind string, maxBytes, endMarkerBytes int, viewURL string) {
-	maxFooterBytes := max(300, len(omittedFooter(len(groups), omittedKind, viewURL))+endMarkerBytes)
-	omitted := 0
+// entryList is a section whose entries can be left out from the end to fit a byte budget.
+type entryList struct {
+	heading string
+	kind    string
+	end     string // closes the entries, before any note
+	n       int
+	// entry renders entry i in at most budget bytes. It returns false if the entry had to
+	// be cut, and "" if it does not fit at all.
+	entry func(i, budget int) (string, bool)
+}
 
-	for idx, g := range groups {
-		reserve := endMarkerBytes
-		if idx+1 < len(groups) {
-			reserve = maxFooterBytes
-		}
-		remaining := maxBytes - sb.Len() - reserve
-		section := renderGroupMarkdown(idx+1, g)
-		if len(section) <= remaining {
-			sb.WriteString(section)
-			continue
-		}
-
-		// Graceful truncation: never blank out group #1, and truncate later groups when >= 600 bytes remain.
-		if (idx == 0 || remaining >= 600) && remaining > 0 {
-			truncated := renderGroupMarkdownWithBudget(idx+1, g, remaining)
-			if len(truncated) <= remaining {
-				sb.WriteString(truncated)
-				omitted = len(groups) - (idx + 1)
-				break
-			}
-		}
-
-		omitted = len(groups) - idx
-		break
+func (l entryList) note(omitted int, viewURL string) string {
+	if omitted == 0 {
+		return ""
 	}
+	link := ""
+	if viewURL != "" {
+		link = fmt.Sprintf(" [View all](%s).", viewURL)
+	}
+	return fmt.Sprintf("> **%d %s omitted** to stay within GitHub's single-comment limit.%s\n\n", omitted, l.kind, link)
+}
 
-	if omitted > 0 {
-		footer := omittedFooter(omitted, omittedKind, viewURL)
-		if sb.Len()+len(footer)+endMarkerBytes <= maxBytes {
-			sb.WriteString(footer)
+// noteBytes is the most room a note about omitted entries can take.
+func (l entryList) noteBytes(viewURL string) int {
+	return len(l.note(l.n, viewURL))
+}
+
+func (l entryList) render(budget int, viewURL string) string {
+	var sb strings.Builder
+	sb.WriteString(l.heading)
+	shown := 0
+	for shown < l.n {
+		remaining := budget - sb.Len() - len(l.end)
+		if shown+1 < l.n {
+			remaining -= l.noteBytes(viewURL)
 		}
+		text, whole := l.entry(shown, remaining)
+		if text == "" {
+			break
+		}
+		sb.WriteString(text)
+		shown++
+		if !whole {
+			break
+		}
+	}
+	note := l.note(l.n-shown, viewURL)
+	if shown > 0 {
+		return sb.String() + l.end + note
+	}
+	if len(note) > budget {
+		return ""
+	}
+	return note
+}
+
+func findingList(findings []bundle.RiskFinding) entryList {
+	return entryList{
+		heading: "#### Risk Findings\n",
+		kind:    "risk finding(s)",
+		end:     "\n",
+		n:       len(findings),
+		entry: func(i, budget int) (string, bool) {
+			f := findings[i]
+			// The cap keeps one long message from using up the space of the findings after it.
+			line := fmt.Sprintf("- %s **%s**: %s\n", riskBadge(f.Severity), inlineCode(f.RuleID), plainText(truncate(f.Message, 500), wrapCode))
+			if len(line) > budget {
+				return "", false
+			}
+			return line, true
+		},
 	}
 }
 
-func renderOutputChangesMarkdown(sb *strings.Builder, outputs []bundle.OutputChange, maxBytes, endMarkerBytes int, viewURL string) {
-	sectionHeader := fmt.Sprintf("#### Output Changes (%d)\n\n", len(outputs))
-	maxFooterBytes := len(omittedFooter(len(outputs), "output change(s)", viewURL))
-
-	if sb.Len()+len(sectionHeader)+endMarkerBytes >= maxBytes {
-		footer := omittedFooter(len(outputs), "output change(s)", viewURL)
-		if sb.Len()+len(footer)+endMarkerBytes <= maxBytes {
-			sb.WriteString(footer)
-		}
-		return
+func changeLists(b *bundle.Bundle) []entryList {
+	var lists []entryList
+	if n := len(b.DiffGroups); n > 0 {
+		lists = append(lists, groupList(fmt.Sprintf("#### Grouped Changes (%d unique diff group(s))\n\n", n), "diff group(s)", b.DiffGroups))
 	}
+	if n := len(b.DriftGroups); n > 0 {
+		lists = append(lists, groupList(fmt.Sprintf("#### Detected Drift (%d group(s))\n\n", n), "drift group(s)", b.DriftGroups))
+	}
+	if n := len(b.OutputChanges); n > 0 {
+		lists = append(lists, entryList{
+			heading: fmt.Sprintf("#### Output Changes (%d)\n\n", n),
+			kind:    "output change(s)",
+			end:     "\n",
+			n:       n,
+			entry: func(i, budget int) (string, bool) {
+				oc := b.OutputChanges[i]
+				if s := renderOutputChangeItem(oc); len(s) <= budget {
+					return s, true
+				}
+				if oc.Diff.UnifiedDiff == "" || (i > 0 && budget < 400) {
+					return "", false
+				}
+				s, _ := renderOutputChangeItemWithBudget(oc, budget)
+				return s, false
+			},
+		})
+	}
+	return lists
+}
 
-	sb.WriteString(sectionHeader)
-	omitted := 0
-	for idx, oc := range outputs {
-		reserve := endMarkerBytes
-		if idx+1 < len(outputs) {
-			reserve += maxFooterBytes
-		}
-		remaining := maxBytes - sb.Len() - reserve
-		item := renderOutputChangeItem(oc)
-		if len(item) <= remaining {
-			sb.WriteString(item)
-			continue
-		}
-		// Try budget-truncated output diff if it has a UnifiedDiff and is first or plenty of budget remains.
-		if oc.Diff.UnifiedDiff != "" && (idx == 0 || remaining >= 400) && remaining > 0 {
-			if trunc, ok := renderOutputChangeItemWithBudget(oc, remaining); ok && len(trunc) <= remaining {
-				sb.WriteString(trunc)
-				omitted = len(outputs) - (idx + 1)
-				break
+func groupList(heading, kind string, groups []bundle.DiffGroup) entryList {
+	return entryList{
+		heading: heading,
+		kind:    kind,
+		n:       len(groups),
+		entry: func(i, budget int) (string, bool) {
+			if s := renderGroupMarkdown(i+1, groups[i]); len(s) <= budget {
+				return s, true
 			}
-		}
-		omitted = len(outputs) - idx
-		break
-	}
-	sb.WriteString("\n")
-	if omitted > 0 {
-		footer := omittedFooter(omitted, "output change(s)", viewURL)
-		if sb.Len()+len(footer)+endMarkerBytes <= maxBytes {
-			sb.WriteString(footer)
-		}
+			// Always try to cut the first group rather than show none, but cut a later one
+			// only when enough of it would be left to be useful.
+			if i > 0 && budget < 600 {
+				return "", false
+			}
+			return renderGroupMarkdownWithBudget(i+1, groups[i], budget), false
+		},
 	}
 }
 
@@ -330,16 +392,6 @@ func renderOutputChangeItemWithBudget(oc bundle.OutputChange, budget int) (strin
 	return renderFencedDiffWithBudget(heading, oc.Diff.UnifiedDiff, budget)
 }
 
-func omittedFooter(omitted int, kind, viewURL string) string {
-	var sb strings.Builder
-	sb.WriteString(fmt.Sprintf("\n> **%d additional %s omitted** to stay within GitHub's single-comment limit.", omitted, kind))
-	if viewURL != "" {
-		sb.WriteString(fmt.Sprintf(" [View all groups](%s).", viewURL))
-	}
-	sb.WriteString("\n")
-	return sb.String()
-}
-
 const detailsCloseTag = "\n</details>\n\n"
 
 func formatGroupAction(g bundle.DiffGroup) string {
@@ -349,26 +401,30 @@ func formatGroupAction(g bundle.DiffGroup) string {
 	return g.Action
 }
 
-func renderGroupHeaderMarkdown(num int, g bundle.DiffGroup) string {
-	var sb strings.Builder
+// renderGroupOpening opens a group's <details>. Markdown is not parsed inside <summary>, so
+// this line is HTML.
+func renderGroupOpening(num int, g bundle.DiffGroup) string {
 	open := ""
 	if risk.Rank(g.Risk) >= risk.Rank(risk.High) || g.Action == "delete" || g.Action == "replace" || g.Action == "unsupported" {
 		open = " open"
 	}
-
-	title := fmt.Sprintf("%s **%d. %s (%s)** — %d resource(s)",
-		riskBadge(g.Risk), num, wrapInlineCode(g.ResourceType, 0), formatGroupAction(g), len(g.Members))
+	title := fmt.Sprintf("%s <b>%d. %s (%s)</b> — %d resource(s)",
+		riskBadge(g.Risk), num, htmlCode(truncate(g.ResourceType, 120)), plainText(truncate(formatGroupAction(g), 120), htmlCode), len(g.Members))
 	if g.Parameterized {
-		title += " _(parameterized)_"
+		title += " <i>(parameterized)</i>"
 	}
 	if g.FormattingOnly {
-		title += " _(formatting-only)_"
+		title += " <i>(formatting-only)</i>"
 	}
+	return fmt.Sprintf("<details%s>\n<summary>%s</summary>\n\n", open, title)
+}
 
-	sb.WriteString(fmt.Sprintf("<details%s>\n<summary>%s</summary>\n\n", open, title))
+func renderGroupHeaderMarkdown(num int, g bundle.DiffGroup) string {
+	var sb strings.Builder
+	sb.WriteString(renderGroupOpening(num, g))
 
 	if len(g.RiskReasons) > 0 {
-		sb.WriteString("Risk: " + strings.Join(g.RiskReasons, "; ") + "\n\n")
+		sb.WriteString("Risk: " + plainText(strings.Join(g.RiskReasons, "; "), wrapCode) + "\n\n")
 	}
 
 	if len(g.ReplacePaths) > 0 {
@@ -407,23 +463,16 @@ func renderGroupMarkdown(num int, g bundle.DiffGroup) string {
 	return sb.String()
 }
 
+// renderGroupMarkdownWithBudget cuts a group down to budget bytes, or returns "" if not even
+// its title fits.
 func renderGroupMarkdownWithBudget(num int, g bundle.DiffGroup, budget int) string {
 	header := renderGroupHeaderMarkdown(num, g)
 	if len(header)+len(detailsCloseTag) > budget {
-		// Fall back to minimal details/summary wrapper so group #1 is never blanked out.
-		open := ""
-		if risk.Rank(g.Risk) >= risk.Rank(risk.High) || g.Action == "delete" || g.Action == "replace" || g.Action == "unsupported" {
-			open = " open"
+		minimal := renderGroupOpening(num, g) + "... (truncated)\n" + detailsCloseTag
+		if len(minimal) > budget {
+			return ""
 		}
-		title := fmt.Sprintf("%s **%d. %s (%s)** — %d resource(s)",
-			riskBadge(g.Risk), num, wrapInlineCode(g.ResourceType, 0), formatGroupAction(g), len(g.Members))
-		prefix := fmt.Sprintf("<details%s>\n<summary>", open)
-		suffix := "</summary>\n\n... (truncated)\n" + detailsCloseTag
-		avail := budget - len(prefix) - len(suffix)
-		if avail <= 0 {
-			return truncateBytesUTF8(prefix+title+suffix, budget)
-		}
-		return prefix + truncateBytesUTF8(title, avail) + suffix
+		return minimal
 	}
 
 	var sb strings.Builder
@@ -619,14 +668,13 @@ func inlineCode(s string) string {
 }
 
 func wrapInlineCode(s string, maxRunes int) string {
-	s = strings.ReplaceAll(s, "\r\n", " ↵ ")
-	s = strings.ReplaceAll(s, "\n", " ↵ ")
-	s = strings.ReplaceAll(s, "\r", " ↵ ")
+	s = lineBreaks.Replace(s)
 	if maxRunes > 0 {
 		s = truncate(s, maxRunes)
 	}
 	if s == "" {
-		return "``"
+		// Bare backticks would pair up with those of the next value and let it out of its code span.
+		return "_(empty)_"
 	}
 	fence := strings.Repeat("`", longestBacktickRun(s)+1)
 	needsPad := strings.HasPrefix(s, "`") || strings.HasSuffix(s, "`") ||
@@ -635,6 +683,37 @@ func wrapInlineCode(s string, maxRunes int) string {
 		return fence + " " + s + " " + fence
 	}
 	return fence + s + fence
+}
+
+var lineBreaks = strings.NewReplacer("\r\n", " ↵ ", "\n", " ↵ ", "\r", " ↵ ")
+
+func wrapCode(s string) string {
+	return wrapInlineCode(s, 0)
+}
+
+func htmlCode(s string) string {
+	return "<code>" + html.EscapeString(lineBreaks.Replace(s)) + "</code>"
+}
+
+// plainWord matches words that mean nothing to Markdown, HTML or GitHub's autolinker.
+var plainWord = regexp.MustCompile(`^(\pL+([-/'()]+\pL+)*|[0-9]{1,6}|->|→|[-–—+=&/])$`)
+
+// plainText renders prose that may quote plan values. Ordinary words stay as they are, and
+// any other word goes through code, so it cannot become markup, a link or a mention.
+func plainText(s string, code func(string) string) string {
+	words := strings.Fields(s)
+	for i, w := range words {
+		core := strings.TrimLeft(w, `([{"'`)
+		lead := w[:len(w)-len(core)]
+		trail := core
+		core = strings.TrimRight(core, `)]}"'.,;:!?…`)
+		trail = trail[len(core):]
+		if core != "" && !plainWord.MatchString(core) {
+			core = code(core)
+		}
+		words[i] = lead + core + trail
+	}
+	return strings.Join(words, " ")
 }
 
 // truncate slices s by Unicode rune count so multi-byte UTF-8 characters are never split.
