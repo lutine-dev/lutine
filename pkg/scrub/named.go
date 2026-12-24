@@ -3,6 +3,7 @@ package scrub
 import (
 	"fmt"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 )
@@ -43,17 +44,34 @@ func isValueField(key string) bool {
 	return !skip
 }
 
-// namesSecret reports whether a field next to val, such as name or key, says that val is a secret.
+// namesSecret reports whether a field next to val, such as name or key, says that val is a secret or a
+// list of them.
 func namesSecret[K comparable](fields map[K]any, val any) bool {
-	if !isSecretScalar(val) {
+	_, isList := val.([]any)
+	if !isList && !isSecretScalar(val) {
 		return false
 	}
 	for k, v := range fields {
-		if name, ok := v.(string); ok && isNameField(fmt.Sprint(k)) && isSecretKey(name) && isSecretKeyValueCandidate(name, fmt.Sprint(val)) {
+		name, ok := v.(string)
+		if !ok || !isNameField(fmt.Sprint(k)) {
+			continue
+		}
+		if isList {
+			name = elementKey(name)
+		}
+		if isSecretKey(name) && holdsSecret(name, val) {
 			return true
 		}
 	}
 	return false
+}
+
+// holdsSecret reports whether val, or an element if it is a list, can be the secret called name.
+func holdsSecret(name string, val any) bool {
+	if list, ok := val.([]any); ok {
+		return slices.ContainsFunc(list, func(v any) bool { return holdsSecret(name, v) })
+	}
+	return isSecretScalar(val) && isSecretKeyValueCandidate(name, fmt.Sprint(val))
 }
 
 // secretNames returns the names of secrets that the fields such as name and key hold, in a fixed order.
@@ -73,8 +91,7 @@ func scrubField[K comparable](resource, path string, k K, fields map[K]any, opts
 	key := fmt.Sprint(k)
 	path = joinPath(path, key)
 	if !opts.Paranoid && !opts.DisableSecondaryScanner && isValueField(key) && namesSecret(fields, fields[k]) {
-		out, _, _ := redactSecretKeyValue(resource, path, "", fields[k], rep)
-		return out
+		return scrubSecretValue(resource, path, fields[k], opts, rep, depth)
 	}
 	return scrubLeafDepth(resource, path, fields[k], opts, rep, depth)
 }
@@ -89,12 +106,11 @@ func scrubFieldPair[K comparable](resource, path string, k K, bFields, aFields m
 	if !opts.Paranoid && !opts.DisableSecondaryScanner && isValueField(key) && isNoSens(beforeSens) && isNoSens(afterSens) {
 		bSecret, aSecret = namesSecret(bFields, before), namesSecret(aFields, after)
 	}
-	same := isSecretScalar(before) && isSecretScalar(after) && fmt.Sprint(before) == fmt.Sprint(after)
 	switch {
 	case !bSecret && !aSecret:
 		return scrubPairDepth(resource, childPath, before, after, beforeSens, afterSens, opts, rep, depth)
-	case bSecret && aSecret, same:
-		return scrubSecretKeyPair(resource, childPath, "", before, after, rep)
+	case bSecret && aSecret, sameSecret(before, after):
+		return scrubSecretValuePair(resource, childPath, before, after, opts, rep, depth)
 	}
 	bOut, aOut := scrubField(resource, path, k, bFields, opts, rep, depth), scrubField(resource, path, k, aFields, opts, rep, depth)
 	if b, ok := bOut.(string); ok && aOut == any(b) {
@@ -347,6 +363,9 @@ func (s *namedScan) valueSpan(f namedField, pos, next int) (start, end int, ok b
 		// The value may stand on the next line, but that line may also be the next field or element.
 		pos = skipAny(s.input, line, " \t")
 		rest := s.input[pos:min(len(s.input), pos+maxPairLen)]
+		if yamlLike && isListDash(s.input, pos) {
+			return blockList(s.input, pos)
+		}
 		if !yamlLike || nextLinePairRe.MatchString(rest) {
 			return 0, 0, false
 		}

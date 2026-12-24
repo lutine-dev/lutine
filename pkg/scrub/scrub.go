@@ -72,7 +72,7 @@ const (
 	bracketPair = `[A-Za-z_][\w.-]*(?:\s+[:=]|[:=]>?(?:$|[\s"'{\[]))`
 
 	// secretName and secretSep are the name and the separator in inlineSecretKeyRe.
-	secretName = `[A-Za-z0-9_.-]*?(?:password|passwd|passphrase|pwd|pass|secret|token|secret[_-]?key[_-]?base|key|credentials?|creds)(?:[_-]?(?:value|val|string|str|data|text|plain|plaintext|raw|body|content|payload|hash|digest|b64|base64|hex|bytes|binary|pem|pkcs8|openssh))?`
+	secretName = `[A-Za-z0-9_.-]*?(?:passwords?|passwds?|passphrases?|pwds?|pass|secret|tokens?|secret[_-]?key[_-]?base|keys?|credentials?|creds)(?:[_-]?(?:value|val|string|str|data|text|plain|plaintext|raw|body|content|payload|hash|digest|b64|base64|hex|bytes|binary|pem|pkcs8|openssh))?`
 	secretSep  = `\s*[?+!]?[:=]\s*`
 )
 
@@ -90,8 +90,6 @@ var (
 		`vault:(?://)?[\w.-]+(?:/[\w.-]+)+/?(?:[?#:][\w.=&-]+)*|` +
 		`vault:v\d+:[a-z0-9+/]{38,}={0,2}|` +
 		`sm://[\w.:-]+(?:/[\w.-]+)*(?:#[\w.-]+)?)$`)
-	// blockIndexRe matches the index of a nested block at the end of a path.
-	blockIndexRe   = regexp.MustCompile(`\[\d+\]$`)
 	markerRe       = regexp.MustCompile(`\[(?:SENSITIVE|REDACTED:[a-z0-9-]+)(?::changed)?\]`)
 	paranoidLeafRe = regexp.MustCompile(`^\[(?:string:\d+|number|bool|value)(?::changed)?\]$`)
 	// redactedConnStringRe matches a connection string that is safe apart from its redacted password.
@@ -101,8 +99,8 @@ var (
 	// shellHeredocRe is heredocRe for the first line of a command such as "$(cat <<EOF. It captures the
 	// command as well.
 	shellHeredocRe = regexp.MustCompile(`^\\?["']?(\$\([^\n]*?|` + "`[^\\n`]*?" + `)<<[-~]?[ \t]*\\?["']?([A-Za-z_][\w-]*)["']?[^\n]*\r?\n`)
-	// containerRe matches the opening of a nested object, list or loop, whose names and values are
-	// scanned on their own.
+	// containerRe matches the opening of a nested object, a loop or a list with quotes, brackets or line
+	// breaks.
 	containerRe = regexp.MustCompile(`^(?:\{(?:$|[\s"'\\{%]|for\s|` + bracketPair + `)|\[\s*(?:$|["'\\{\[]|for\s|` + bracketPair + `))`)
 	// nextLinePairRe matches a list element, or a name and its separator, on the line below an empty value.
 	nextLinePairRe = regexp.MustCompile(`^(?:-\s|["']?[A-Za-z_][\w.-]{0,127}["']?(?::\s|\s+=\s))`)
@@ -979,10 +977,13 @@ func findInlineSecretAssignments(input string) []rawReplacement {
 		}
 		keyName := input[keyStart:keyEnd]
 		if !isSecretKey(keyName) {
-			continue
+			if keyName = elementKey(keyName); !isSecretKey(keyName) || !beginsList(input, keyEnd, sepEnd) {
+				continue
+			}
 		}
 		// "DB_PASSWORD:" without a value, and "PORT: 80" on the next line.
-		if strings.Contains(input[keyEnd:sepEnd], "\n") && nextLinePairRe.MatchString(input[sepEnd:min(len(input), sepEnd+maxPairLen)]) {
+		if strings.Contains(input[keyEnd:sepEnd], "\n") && nextLinePairRe.MatchString(input[sepEnd:min(len(input), sepEnd+maxPairLen)]) &&
+			!isListDash(input, sepEnd) {
 			continue
 		}
 		valStart, valEnd, ok := assignedValueSpan(input, keyStart, keyEnd, sepEnd)
@@ -1011,6 +1012,10 @@ func assignedValueSpan(input string, keyStart, keyEnd, pos int) (start, end int,
 	}
 	if start, end, ok = bracedConnStringValue(input, keyStart, pos); ok {
 		return start, end, ok
+	}
+	if isListDash(input, pos) && strings.HasSuffix(strings.TrimRight(input[:pos], " \t"), "\n") {
+		start, end, _ = blockList(input, pos)
+		return start, end, true
 	}
 	return parseAssignedValueSpan(input, skipOperator(input, keyEnd, pos))
 }
@@ -1174,15 +1179,17 @@ func parseAssignedValueSpan(input string, pos int) (int, int, bool) {
 }
 
 // bracketContent returns the span of what the bracket at pos holds, as in password=[hunter2]. It is
-// empty for a placeholder and for a nested object or list, whose own names and values are scanned
-// separately. It returns false if the bracket is part of the value, as in password=[hunter2.
+// empty for a placeholder and for a nested object, whose own names and values are scanned separately. It returns false if the bracket is part of the value, as in password=[hunter2.
 func bracketContent(input string, pos int) (start, end int, ok bool) {
 	line := input[pos:min(len(input), pos+maxReferenceLen)]
 	if i := strings.IndexAny(line, "\r\n"); i >= 0 {
 		line = line[:i]
 	}
 	if containerRe.MatchString(line) {
-		return 0, 0, true
+		if line[0] == '[' {
+			start, end = bracketList(input, pos)
+		}
+		return start, end, true
 	}
 	closing := matchingBracket(line)
 	if closing < 0 || !endsValue(input, pos, pos+closing+1) {
@@ -1337,8 +1344,9 @@ func separatesMarkup(input string, start, pos int) bool {
 	return htmlTagRe.MatchString(next)
 }
 
-// keyFromContext returns the name of the value at path. For a field such as value it is the name of the
-// object or block around it, if that is a secret, as in DB_PASSWORD = { value = "hunter2" }.
+// keyFromContext returns the name of the value at path. For an element of a list it is the name of the
+// list. For a field such as value it is the name of the object or block around it, if that is a secret, as
+// in DB_PASSWORD = { value = "hunter2" }.
 func keyFromContext(resource, path string) string {
 	if path == "" {
 		if strings.HasPrefix(resource, "output.") {
@@ -1346,15 +1354,14 @@ func keyFromContext(resource, path string) string {
 		}
 		return ""
 	}
-	if strings.HasSuffix(path, "]") {
-		return ""
+	if list := listIndexRe.ReplaceAllString(path, ""); list != path {
+		return elementKey(keyFromContext(resource, list))
 	}
 	parent, key := "", path
 	if idx := strings.LastIndexByte(path, '.'); idx >= 0 {
 		parent, key = path[:idx], path[idx+1:]
 	}
 	if isValueField(key) {
-		parent = blockIndexRe.ReplaceAllString(parent, "")
 		if name := keyFromContext(resource, parent); isSecretKey(name) {
 			return name
 		}
