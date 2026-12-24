@@ -11,7 +11,7 @@ The name comes from the Lutine bell at Lloyd's of London, rung in the underwriti
 1. **Local Secret Firewall (`pkg/scrub`)**:
    - Fail-closed recursive masking across the union of `before_sensitive` and `after_sensitive`.
    - Detects sensitive value rotation in memory *before* wiping values (no secret bytes or hashes leave the runner).
-   - Secondary regex + entropy scanner for hardcoded credentials inside non-sensitive blobs (`jobspec`, `user_data`, KV).
+   - Scanner for credentials that Terraform does not mark, in attributes and inside blobs (`jobspec`, `user_data`, Helm values, KV): by name, format, look, encoding and repetition. It is a heuristic; see [what it can't find](docs/security-model.md#limits-of-unmarked-secret-detection).
    - Optional `--paranoid` mode replacing all remaining leaf values with type/length placeholders.
 2. **Semantic Embedded-Blob Differ (`pkg/semantic`)**:
    - Auto-detects **JSON** (IAM, Grafana, Tailscale), **HCL** (Nomad jobspecs, with enclosing block path headers), and **YAML** (Helm, Kubernetes, cloud-init).
