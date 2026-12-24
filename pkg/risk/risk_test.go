@@ -455,6 +455,7 @@ func TestStatefulTypes(t *testing.T) {
 		"aws_db_instance", "aws_rds_cluster", "aws_rds_cluster_instance", "aws_s3_bucket", "aws_kms_key",
 		"aws_dynamodb_table", "aws_ebs_volume", "aws_efs_file_system",
 		"google_sql_database", "google_sql_database_instance", "google_storage_bucket", "google_bigquery_dataset",
+		"aws_s3_bucket_object", "google_storage_bucket_object",
 		"google_spanner_instance", "google_kms_key_ring", "google_alloydb_instance",
 		"azurerm_mssql_database", "azurerm_postgresql_flexible_server", "postgresql_database", "scaleway_rdb_instance",
 		"kubernetes_stateful_set", "kubernetes_stateful_set_v1", "kubernetes_persistent_volume_claim_v1",
@@ -466,7 +467,7 @@ func TestStatefulTypes(t *testing.T) {
 		}
 	}
 	// Settings of a stateful resource hold no data themselves.
-	for _, rt := range []string{"aws_s3_bucket_policy", "aws_s3_bucket_versioning", "aws_db_instance_role_association", "aws_kms_key_policy", "google_storage_bucket_iam_member"} {
+	for _, rt := range []string{"aws_s3_bucket_policy", "aws_s3_bucket_versioning", "aws_s3_bucket_object_lock_configuration", "aws_db_instance_role_association", "aws_kms_key_policy", "google_storage_bucket_iam_member"} {
 		if lvl, _ := EvaluateResource(rt, "delete", nil); lvl != High {
 			t.Errorf("delete of %s = %q, want high", rt, lvl)
 		}

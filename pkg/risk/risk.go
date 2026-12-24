@@ -78,6 +78,7 @@ var statefulTypes = []string{
 	"rds_cluster_instance",
 	"redshift_cluster",
 	"s3_bucket",
+	"s3_bucket_object",
 	"s3_directory_bucket",
 	// Google Cloud
 	"alloydb_cluster",
@@ -95,6 +96,7 @@ var statefulTypes = []string{
 	"sql_database",
 	"sql_database_instance",
 	"storage_bucket",
+	"storage_bucket_object",
 	// Azure
 	"cosmosdb_account",
 	"key_vault",

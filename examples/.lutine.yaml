@@ -55,9 +55,12 @@ regions:
 # Deterministic risk rule extensions and per-resource overrides.
 risk:
   # Additional resource type substrings treated as stateful (critical on delete/replace).
-  # Common databases, buckets, disks and encryption keys are built in.
+  # Common databases, buckets, disks and encryption keys are built in. v0.1.2 and older do not have
+  # aws_dynamodb_table and google_bigtable_instance built in, so keep them here for those versions.
   stateful_resources:
+    - aws_dynamodb_table
     - aws_elasticache_replication_group
+    - google_bigtable_instance
     - cockroach_cluster
 
   # Additional resource type substrings treated as security/access boundaries (high on change).
