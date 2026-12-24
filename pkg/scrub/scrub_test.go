@@ -1143,3 +1143,88 @@ func TestScrubKeepsLongNumbersInRedactedYAML(t *testing.T) {
 		t.Errorf("ordinary number changed: %s", after)
 	}
 }
+
+func scrubValues(before, after map[string]any) (map[string]any, map[string]any) {
+	res := Plan(&plan.Plan{ResourceChanges: []plan.ResourceChange{{
+		Address: "example_app.cfg",
+		Change:  plan.Change{Actions: []string{"update"}, Before: before, After: after},
+	}}}, Options{})
+	ch := res.Plan.ResourceChanges[0].Change
+	return ch.Before.(map[string]any), ch.After.(map[string]any)
+}
+
+func TestScrubNumericSecrets(t *testing.T) {
+	const redacted, changed = "[REDACTED:secret-key]", "[REDACTED:secret-key:changed]"
+	one, two := json.Number("12345678"), json.Number("87654321")
+	for _, c := range []struct {
+		name                  string
+		before, after         any
+		wantBefore, wantAfter any
+	}{
+		{"changed", one, two, redacted, changed},
+		{"unchanged", one, one, redacted, redacted},
+		{"number to string", one, "hunter2", redacted, changed},
+		{"string to number", "hunter2", one, redacted, changed},
+		{"number to the same text", one, "12345678", redacted, changed},
+		{"number to placeholder", one, "${var.pin}", redacted, "${var.pin}"},
+		{"placeholder to number", "${var.pin}", one, "${var.pin}", redacted},
+		{"number to boolean", one, true, redacted, true},
+		{"null to number", nil, one, nil, redacted},
+		{"number to null", one, nil, redacted, nil},
+		{"boolean", true, false, true, false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			before, after := scrubValues(
+				map[string]any{"password": c.before, "db": map[string]any{"password": c.before}, "port": one, "max_token": one},
+				map[string]any{"password": c.after, "db": map[string]any{"password": c.after}, "port": two, "max_token": two})
+			want := func(v any, n json.Number) map[string]any {
+				return map[string]any{"password": v, "db": map[string]any{"password": v}, "port": n, "max_token": n}
+			}
+			if !reflect.DeepEqual(before, want(c.wantBefore, one)) || !reflect.DeepEqual(after, want(c.wantAfter, two)) {
+				t.Errorf("got\n%v\n%v", before, after)
+			}
+		})
+	}
+
+	for _, c := range []struct{ name, before, after, wantBefore, wantAfter string }{
+		{
+			"JSON string",
+			`{"password":12345678,"port":80}`, `{"password":87654321,"port":81}`,
+			`{"password":"` + redacted + `","port":80}`, `{"password":"` + changed + `","port":81}`,
+		},
+		{
+			"JSON string, number to string",
+			`{"password":12345678}`, `{"password":"12345678"}`,
+			`{"password":"` + redacted + `"}`, `{"password":"` + changed + `"}`,
+		},
+		{
+			"YAML integers",
+			"password: 12345678\nport: 80\n", "password: 87654321\nport: 81\n",
+			"password: '" + redacted + "'\nport: 80\n", "password: '" + changed + "'\nport: 81\n",
+		},
+		{
+			"YAML decimal and unsigned integer",
+			"password: 1234.5\ntoken: 18446744073709551615\n", "password: 1234.6\ntoken: 18446744073709551615\n",
+			"password: '" + redacted + "'\ntoken: '" + redacted + "'\n", "password: '" + changed + "'\ntoken: '" + redacted + "'\n",
+		},
+		{
+			"YAML date",
+			"password: 1999-12-31\nport: 80\n", "password: 2001-01-01\nport: 80\n",
+			"password: '" + redacted + "'\nport: 80\n", "password: '" + changed + "'\nport: 80\n",
+		},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			before, after, _ := scrubNote(t, "note", c.before, c.after)
+			if before != c.wantBefore || after != c.wantAfter {
+				t.Errorf("got\n%s\n%s\nwant\n%s\n%s", before, after, c.wantBefore, c.wantAfter)
+			}
+		})
+	}
+
+	res := Plan(&plan.Plan{OutputChanges: map[string]plan.Change{
+		"db_password": {Actions: []string{"update"}, Before: one, After: two},
+	}}, Options{})
+	if out := res.Plan.OutputChanges["db_password"]; out.Before != redacted || out.After != changed {
+		t.Errorf("output = (%v -> %v)", out.Before, out.After)
+	}
+}

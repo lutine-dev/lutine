@@ -377,8 +377,11 @@ func scrubPairDepth(resource, path string, before, after, beforeSens, afterSens 
 		return sb, sa
 	}
 
-	// Non-paranoid string pair: preserve inline secret rotation signal without exporting raw values or hashes.
+	// Non-paranoid pair: preserve the secret rotation signal without exporting raw values or hashes.
 	if !opts.DisableSecondaryScanner {
+		if key := keyFromContext(resource, path); isSecretKey(key) && isSecretScalar(before) && isSecretScalar(after) {
+			return scrubSecretKeyPair(resource, path, key, before, after, rep)
+		}
 		if bStr, okB := before.(string); okB {
 			if aStr, okA := after.(string); okA {
 				return scrubStringPairDepth(resource, path, bStr, aStr, opts, rep, depth)
@@ -426,25 +429,33 @@ func scrubLeafDepth(resource, path string, val any, opts Options, rep *Report, d
 		}
 	}
 
-	s, ok := val.(string)
-	if !ok || opts.DisableSecondaryScanner || s == "" {
+	if opts.DisableSecondaryScanner {
 		return val
 	}
-	return scrubSingleStringDepth(resource, path, s, opts, rep, depth)
+	if key := keyFromContext(resource, path); isSecretKey(key) && isSecretScalar(val) {
+		out, _, _ := redactSecretKeyValue(resource, path, key, val, rep)
+		return out
+	}
+	if s, ok := val.(string); ok {
+		return scrubSingleStringDepth(resource, path, s, opts, rep, depth)
+	}
+	return val
+}
+
+// isSecretScalar reports whether val can hold a secret when its key says so: a string, a number or a
+// YAML timestamp, but not a boolean.
+func isSecretScalar(val any) bool {
+	switch val.(type) {
+	case nil, bool, map[string]any, map[any]any, []any:
+		return false
+	}
+	return true
 }
 
 func scrubSingleStringDepth(resource, path, s string, opts Options, rep *Report, depth int) string {
 	if s == "" {
 		return ""
 	}
-	key := keyFromContext(resource, path)
-	if key != "" && isSecretKey(key) {
-		if redacted, ok := redactSecretKeyValue(resource, path, key, s, rep); ok {
-			return redacted
-		}
-		return s
-	}
-
 	if depth < maxBlobDepth {
 		if obj, ok := tryParseJSONBlob(s); ok {
 			beforeCount := rep.SecondaryRedactions
@@ -494,11 +505,6 @@ type rawReplacement struct {
 }
 
 func scrubStringPairDepth(resource, path, before, after string, opts Options, rep *Report, depth int) (string, string) {
-	key := keyFromContext(resource, path)
-	if key != "" && isSecretKey(key) {
-		return scrubSecretKeyPair(resource, path, key, before, after, rep)
-	}
-
 	if depth < maxBlobDepth {
 		bJSON, okBJ := tryParseJSONBlob(before)
 		aJSON, okAJ := tryParseJSONBlob(after)
@@ -551,30 +557,27 @@ func scrubStringPairDepth(resource, path, before, after string, opts Options, re
 	return scrubTextStringPair(resource, path, before, after, rep)
 }
 
-func scrubSecretKeyPair(resource, path, key, before, after string, rep *Report) (string, string) {
-	bOut, bRedacted, bRule := redactSecretKeyValueWithRule(resource, path, key, before, rep)
-	aOut, aRedacted, aRule := redactSecretKeyValueWithRule(resource, path, key, after, rep)
+// scrubSecretKeyPair redacts both values of a secret key. They are compared before that, with their
+// type, so that a password that turns from a number into a string still shows as changed.
+func scrubSecretKeyPair(resource, path, key string, before, after any, rep *Report) (any, any) {
+	bOut, bRedacted, _ := redactSecretKeyValue(resource, path, key, before, rep)
+	aOut, aRedacted, aRule := redactSecretKeyValue(resource, path, key, after, rep)
 
-	if !aRedacted || before == after {
+	if !aRedacted || reflect.DeepEqual(before, after) {
 		return bOut, aOut
 	}
 	if bRedacted || aOut == bOut {
-		_ = bRule
 		aOut = fmt.Sprintf("[REDACTED:%s:changed]", aRule)
 	}
 	return bOut, aOut
 }
 
-func redactSecretKeyValue(resource, path, key, val string, rep *Report) (string, bool) {
-	out, ok, _ := redactSecretKeyValueWithRule(resource, path, key, val, rep)
-	return out, ok
-}
-
-func redactSecretKeyValueWithRule(resource, path, key, val string, rep *Report) (string, bool, string) {
-	if !isSecretKeyValueCandidate(key, val) {
+func redactSecretKeyValue(resource, path, key string, val any, rep *Report) (out any, redacted bool, ruleID string) {
+	text := fmt.Sprint(val)
+	if !isSecretKeyValueCandidate(key, text) {
 		return val, false, ""
 	}
-	ruleID := matchFullTokenRuleID(val)
+	ruleID = matchFullTokenRuleID(text)
 	if ruleID == "" {
 		ruleID = "secret-key"
 	}
