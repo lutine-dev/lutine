@@ -898,6 +898,7 @@ func TestIsSecretKeyClassification(t *testing.T) {
 		"api_key", "apikey", "apiKey", "x-api-key", "private_key", "private_key_pem",
 		"secret_access_key", "signing_key", "encryption_key", "master_key",
 		"credentials", "basic_auth", "authorization", "db.password",
+		"PGPASSWORD", "dbpassword", "SECRET_KEY_BASE", "RABBITMQ_DEFAULT_PASS", "MAIL_PASS", "JWT_KEY", "FERNET_KEY",
 	}
 	for _, k := range shouldMatch {
 		if !isSecretKey(k) {
@@ -914,6 +915,7 @@ func TestIsSecretKeyClassification(t *testing.T) {
 		"token_ttl", "token_type", "token_policies", "http_tokens", "token_url",
 		"api_key_id", "api_key_header", "private_key_algorithm", "credentials_file",
 		"bypass", "compass", "passport", "enable_password", "use_token",
+		"api_key_base", "nopassword",
 	}
 	for _, k := range shouldNotMatch {
 		if isSecretKey(k) {
@@ -1431,5 +1433,324 @@ func TestScrubValueAfterTagOrHeredoc(t *testing.T) {
 		if after != want {
 			t.Errorf("got %q, want %q", after, want)
 		}
+	}
+}
+
+// A sensitivity mask counts for one index, so a value marked on one side only must stay hidden when it
+// is at another index on the other side.
+func TestScrubSensitiveListValueThatMoves(t *testing.T) {
+	const s, c = SensitiveSentinel, SensitiveChangedSentinel
+	type m = map[string]any
+	type l = []any
+	env := func(name, value string) m { return m{"name": name, "value": value} }
+	for _, tc := range []struct {
+		name                  string
+		before, after         any
+		beforeSens, afterSens any
+		wantBefore, wantAfter any
+	}{
+		{"marked before", l{"a", "hunter2"}, l{"hunter2", "a"}, l{false, true}, false, l{s, s}, l{c, c}},
+		{"marked after", l{"hunter2", "a"}, l{"a", "hunter2"}, nil, l{false, true}, l{s, s}, l{c, c}},
+		{"marked on both", l{"a", "hunter2"}, l{"hunter2", "a"}, l{false, true}, l{true, false}, l{s, s}, l{c, c}},
+		{"new first element", l{"hunter2"}, l{"new", "hunter2"}, l{true}, l{}, l{s}, l{c, c}},
+		{"removed first element", l{"old", "hunter2", "b"}, l{"hunter2", "b"}, l{false, true, false}, nil, l{s, s, "b"}, l{c, c}},
+		{"number", l{json.Number("1"), json.Number("4711")}, l{json.Number("4711"), json.Number("1")}, l{false, true}, nil, l{s, s}, l{c, c}},
+		{"number as a string", l{json.Number("1"), json.Number("4711")}, l{"4711"}, l{false, true}, nil, l{s, c}, l{c}},
+		{
+			"nested block", l{env("A", "a"), env("DB", "hunter2"), env("B", "b")}, l{env("DB", "hunter2"), env("A", "a"), env("B", "b")},
+			l{m{}, m{"value": true}, m{}}, l{m{}, m{}, m{}},
+			l{env("A", s), env("DB", s), env("B", "b")}, l{env("DB", c), env("A", c), env("B", "b")},
+		},
+		{
+			"whole block marked", l{env("A", "a"), env("DB", "hunter2")}, l{env("DB", "hunter2")},
+			l{false, true}, nil,
+			l{env(s, s), c}, l{env(c, c)},
+		},
+		{
+			"list in a list", l{m{"env": l{"x"}}, m{"env": l{"y", "hunter2"}}}, l{m{"env": l{"hunter2", "x"}}},
+			l{m{}, m{"env": l{false, true}}}, nil,
+			l{m{"env": l{s}}, m{"env": l{"y", c}}}, l{m{"env": l{c, "x"}}},
+		},
+
+		// What says nothing about the secret stays.
+		{"same index", l{"a", "hunter2"}, l{"b", "hunter2"}, l{false, true}, nil, l{"a", s}, l{"b", s}},
+		{"null, boolean and empty", l{nil, true, "", "a"}, l{"a", nil, true, ""}, l{true, true, true, false}, nil, l{nil, c, s, "a"}, l{c, nil, c, ""}},
+		{"another field", l{m{"name": "app", "value": "app"}}, l{m{"name": "app", "value": "app"}}, l{m{"value": true}}, nil, l{env("app", s)}, l{env("app", s)}},
+	} {
+		for _, output := range []bool{false, true} {
+			ch := plan.Change{Actions: []string{"update"}, Before: tc.before, After: tc.after, BeforeSensitive: tc.beforeSens, AfterSensitive: tc.afterSens}
+			p := &plan.Plan{}
+			if output {
+				p.OutputChanges = map[string]plan.Change{"list": ch}
+			} else {
+				ch.Before, ch.After = m{"env": tc.before}, m{"env": tc.after}
+				ch.BeforeSensitive, ch.AfterSensitive = m{"env": tc.beforeSens}, m{"env": tc.afterSens}
+				p.ResourceChanges = []plan.ResourceChange{{Address: "example_app.a", Change: ch}}
+			}
+			raw, _ := json.Marshal(p)
+			res := Plan(p, Options{})
+			got := res.Plan.OutputChanges["list"]
+			if !output {
+				got = res.Plan.ResourceChanges[0].Change
+				got.Before, got.After = got.Before.(m)["env"], got.After.(m)["env"]
+			}
+			if !reflect.DeepEqual(got.Before, tc.wantBefore) || !reflect.DeepEqual(got.After, tc.wantAfter) {
+				t.Errorf("%s (output: %v):\n got %v -> %v\nwant %v -> %v", tc.name, output, got.Before, got.After, tc.wantBefore, tc.wantAfter)
+			}
+			if again, _ := json.Marshal(p); string(again) != string(raw) {
+				t.Errorf("%s: the input was changed to %s", tc.name, again)
+			}
+			if out, _ := json.Marshal(Plan(p, Options{Paranoid: true, DisableSecondaryScanner: true}).Plan); strings.Contains(string(out), "hunter2") {
+				t.Errorf("%s: paranoid mode leaked %s", tc.name, out)
+			}
+		}
+	}
+}
+
+func TestScrubSeparatorsAndLabels(t *testing.T) {
+	const r = "[REDACTED:inline-secret-assignment]"
+	for _, c := range []struct{ in, want string }{
+		{"password => 'hunter2'", "password => '" + r + "'"},
+		{`"password" => "hunter2 a", "port" => 80`, `"password" => "` + r + `", "port" => 80`},
+		{`{\"password\" => \"hunter2\"}`, `{\"password\" => \"` + r + `\"}`},
+		{"password => hunter2", "password => " + r},
+		{"password=>hunter2", "password=" + r},
+		{"password=>'hunter2'", "password=>'" + r + "'"},
+		{"password =>\n  'hunter2'", "password =>\n  '" + r + "'"},
+		{"PASSWORD := hunter2", "PASSWORD := " + r},
+		{"PASSWORD ?= hunter2", "PASSWORD ?= " + r},
+		{"PASSWORD += hunter2", "PASSWORD += " + r},
+		{`if password == "hunter2" {`, `if password == "` + r + `" {`},
+		{`if password !== "hunter2" {`, `if password !== "` + r + `" {`},
+		{"password: !!str hunter2", "password: !!str " + r},
+		{"password==hunter2", "password=" + r},
+
+		{"<b>Password</b>: hunter2", "<b>Password</b>: " + r},
+		{"<li><b><i>Password</i></b> : hunter2</li>", "<li><b><i>Password</i></b> : " + r + "</li>"},
+		{"<td>Password</td>\n: hunter2", "<td>Password</td>\n: " + r},
+		{"**Password**: hunter2", "**Password**: " + r},
+		{"**DB Password**: hunter2 next", "**DB Password**: " + r + " next"},
+		{"*Password*: hunter2", "*Password*: " + r},
+		{"__Password__: hunter2", "__Password__: " + r},
+		{"`password`: hunter2", "`password`: " + r},
+		{"**Password:** hunter2", "**Password:** " + r},
+		{"- **DB Password:** hunter2", "- **DB Password:** " + r},
+		{"__Password:__ hunter2", "__Password:__ " + r},
+		{"`password:` hunter2", "`password:` " + r},
+		{"password: ** hunter2", "password: " + r + " hunter2"},
+
+		{"{ :password => 'hunter2', :port => 80 }", "{ :password => '" + r + "', :port => 80 }"},
+		{`ENV["DB_PASSWORD"] = "hunter2"`, `ENV["DB_PASSWORD"] = "` + r + `"`},
+		{`sh -c "ENV[\"DB_PASSWORD\"] = hunter2"`, `sh -c "ENV[\"DB_PASSWORD\"] = ` + r + `"`},
+		{"config[password]=hunter2", "config[password]=" + r},
+		{"[REDACTED:vault-token]: hunter2", "[REDACTED:vault-token]: hunter2"},
+		{"config[:password] = 'hunter2'", "config[:password] = '" + r + "'"},
+
+		{"password => $PASSWORD, port => 80", "password => $PASSWORD, port => 80"},
+		{"password => nil", "password => nil"},
+		{"password => { a => 1 }", "password => { a => 1 }"},
+		{"**Password**: <token>", "**Password**: <token>"},
+		{"<b>Password</b>: ${TOKEN}", "<b>Password</b>: ${TOKEN}"},
+		{"PASSWORD := $(shell pass)", "PASSWORD := $(shell pass)"},
+	} {
+		if got, _, _ := scrubNote(t, "note", c.in, c.in); got != c.want {
+			t.Errorf("%q scrubbed to\n%q, want\n%q", c.in, got, c.want)
+		}
+	}
+	for _, text := range []string{
+		"'Authorization' => 'Bearer %s'", "headers[\"Authorization\"] = \"Bearer %s\"", "<b>Authorization</b>: Bearer %s", "**Authorization**: Bearer %s",
+	} {
+		in, want := strings.Replace(text, "%s", "hunter2", 1), strings.Replace(text, "%s", "[REDACTED:http-auth-header]", 1)
+		if got, _, _ := scrubNote(t, "note", in, in); got != want {
+			t.Errorf("%q scrubbed to %q, want %q", in, got, want)
+		}
+	}
+	_, after, _ := scrubNote(t, "note", "password => 'hunter2'", "password => 'hunter3'")
+	if want := "password => '[REDACTED:inline-secret-assignment:changed]'"; after != want {
+		t.Errorf("got %q, want %q", after, want)
+	}
+}
+
+// YAML that cannot be decoded, such as a Helm template, is scanned as text.
+func TestScrubYAMLBlockTextInTemplates(t *testing.T) {
+	const r = "[REDACTED:inline-secret-assignment]"
+	for _, c := range []struct{ in, want string }{
+		{"password: |-\n  hunter2", "password: |-\n  " + r},
+		{"password: >-\n  hunter2\n", "password: >-\n  " + r + "\n"},
+		{"password: >\n  hunter2\n  hunter3\n\n  hunter4\n\nport: 80", "password: >\n  " + r + "\n\nport: 80"},
+		{"password: |2-  # note\r\n    hunter2\r\nport: 80", "password: |2-  # note\r\n    " + r + "\r\nport: 80"},
+		{"password: !!binary |\n  aHVudGVyMg==\nport: 80", "password: !!binary |\n  " + r + "\nport: 80"},
+		{"password: &pw |\n  hunter2\nport: 80", "password: &pw |\n  " + r + "\nport: 80"},
+		{"a:\n  \"password\": |\n    hunter2\n  port: 80", "a:\n  \"password\": |\n    " + r + "\n  port: 80"},
+		{"- password: |\n    hunter2\n  port: 80", "- password: |\n    " + r + "\n  port: 80"},
+		{"- - password: |\n      hunter2\n    port: 80", "- - password: |\n      " + r + "\n    port: 80"},
+		{"password: |\n{{- if .x }}\n  hunter2\n{{- end }}\n  hunter3\nport: 80", "password: |\n{{- if .x }}\n  " + r + "\nport: 80"},
+		{"password: |\n  one\ntoken: |\n  two\n", "password: |\n  " + r + "\ntoken: |\n  " + r + "\n"},
+
+		{"password: |\n  {{ .Values.password }}\nport: 80", "password: |\n  {{ .Values.password }}\nport: 80"},
+		{"password: |-\n{{ .Values.password | indent 2 }}\nport: 80", "password: |-\n{{ .Values.password | indent 2 }}\nport: 80"},
+		{"password: |\nport: 80", "password: |\nport: 80"},
+		{"note: |\n  hunter2\nport: 80", "note: |\n  hunter2\nport: 80"},
+	} {
+		// Neither prefix can be decoded as a YAML map with string keys.
+		for _, prefix := range []string{"{{ if x }}\n", "1:\n  a: b\n"} {
+			in, want := prefix+c.in, prefix+c.want
+			if got, _, _ := scrubNote(t, "note", in, in); got != want {
+				t.Errorf("%q scrubbed to\n%q, want\n%q", in, got, want)
+			}
+		}
+	}
+	_, after, _ := scrubNote(t, "note", "{{ if x }}\npassword: |\n  hunter2\n", "{{ if x }}\npassword: |\n  hunter3\n")
+	if want := "{{ if x }}\npassword: |\n  [REDACTED:inline-secret-assignment:changed]\n"; after != want {
+		t.Errorf("got %q, want %q", after, want)
+	}
+}
+
+func TestScrubPunctuationInUnquotedValues(t *testing.T) {
+	// %s is the value of a password or an Authorization header.
+	for _, sep := range []string{",", ")", "]", "}", "\"", "'", "&", ";", "),", "',", ",\"", "\",", "}{", "];", ",,"} {
+		for _, text := range []string{"db_password=%s", "db_password: %s end", "Authorization: Bearer %s", "Authorization: Bearer %s\nAccept: */*"} {
+			rule := "inline-secret-assignment"
+			if strings.HasPrefix(text, "Auth") {
+				if strings.ContainsAny(sep, "\"'") {
+					continue // a quote always ends a header
+				}
+				rule = "http-auth-header"
+			}
+			before, after := strings.Replace(text, "%s", "s3cr3t"+sep+"tail98", 1), strings.Replace(text, "%s", "s3cr3t"+sep+"tail99", 1)
+			gotBefore, gotAfter, _ := scrubNote(t, "note", before, after)
+			wantBefore, wantAfter := strings.Replace(text, "%s", "[REDACTED:"+rule+"]", 1), strings.Replace(text, "%s", "[REDACTED:"+rule+":changed]", 1)
+			if gotBefore != wantBefore || gotAfter != wantAfter {
+				t.Errorf("%q and %q scrubbed to\n%q and\n%q, want\n%q and\n%q", before, after, gotBefore, gotAfter, wantBefore, wantAfter)
+			}
+		}
+	}
+
+	// A second secret that begins inside the first one.
+	const r = "[REDACTED:inline-secret-assignment]"
+	for _, c := range []struct{ in, want string }{
+		{"password=a'b.token='hunter2 c' next", "password=" + r + "' next"},
+		{"password=a;b: hunter2", "password=" + r + " hunter2"},
+		{"[REDACTED:vault-token]=password: hunter2", "[REDACTED:vault-token]=password: " + r},
+		{"Authorization: Basic abcdefgh,}|password: hunter2", "Authorization: Basic [REDACTED:http-auth-header]password: " + r},
+		{"{{ x }}\nDB_PASSWORD:\nAPI_TOKEN: hunter2", "{{ x }}\nDB_PASSWORD:\nAPI_TOKEN: " + r},
+		{"DB_PASSWORD =\nAPI_TOKEN = hunter2", "DB_PASSWORD =\nAPI_TOKEN = " + r},
+		{"DB_PASSWORD=\nAPI_TOKEN=hunter2", "DB_PASSWORD=\n" + r},
+		{"{{ x }}\npassword:\n  length: 16", "{{ x }}\npassword:\n  length: 16"},
+		{"{{ x }}\npassword:\n  aHVudGVyMg== next", "{{ x }}\npassword:\n  " + r + " next"},
+		{"password: token: hunter2", "password: " + r + " " + r},
+		{"Authorization: Basic abcdefgh/token==", "Authorization: Basic [REDACTED:http-auth-header]"},
+		{"Authorization: Basic abcdefgh{password: hunter2}", "Authorization: Basic [REDACTED:http-auth-header]{password: " + r + "}"},
+	} {
+		if got, _, _ := scrubNote(t, "note", c.in, c.in); got != c.want {
+			t.Errorf("%q scrubbed to\n%q, want\n%q", c.in, got, c.want)
+		}
+	}
+
+	// The text around the value stays.
+	for _, text := range []string{
+		"(password=%s)", "connect(user, password=%s).", "[password=%s] ok", "{password=%s}", "password=%s, then", "password=%s; then",
+		`sh -c "PASSWORD=%s"`, `sh -c 'PASSWORD=%s' x`, `["PASSWORD=%s","USER=app"]`, `["PASSWORD=%s", "x"]`, `[["PASSWORD=%s"],["x"]]`,
+		`{"args":["--password=%s"],"user":"app"}`, `{"cmd":"x --password=%s","n":1}`, `{"cmd":"x --password=%s"}`, `[{"cmd":"--password=%s"},{"cmd":"y"}]`,
+		`sh -c "PASSWORD=%s"\nnext`, "{user=app,password=%s,host=db}", "{password=%s,host='db'}", "{password: %s, host: db}",
+		"mount -o username=app,password=%s,uid=1000", "redis:6379,password=%s,ssl=True,abortConnect=False",
+		`<a href="?token=%s">click</a>`, `<x y="token=%s"/>`, `f('password=%s','x')`, "?token=%s&user=1", "Pwd=%s;Server=db1", "`run --password=%s,`",
+		`{'cmd': 'x --password=%s', 'n': 1}`, "{password:%s,'user':'app'}", "{password:%s,user:'app'}",
+		`curl -H "Authorization: Bearer %s" x`, `["-H","Authorization: Bearer %s","x"]`,
+		`{"Authorization":"Bearer %s","Accept":"x"}`, `{\"Authorization\":\"Bearer %s\",\"Accept\":\"x\"}`, "Authorization: Bearer %s, or not",
+		`{'Authorization': 'Bearer %s'}`, "Authorization: Bearer %s; then", `"Authorization: Bearer %s\r\nAccept: x"`,
+	} {
+		r := "[REDACTED:inline-secret-assignment]"
+		if strings.Contains(text, "Authorization") {
+			r = "[REDACTED:http-auth-header]"
+		}
+		text = "$ " + text // keeps it from being decoded as JSON
+		in, want := strings.Replace(text, "%s", "abcdefgh", 1), strings.Replace(text, "%s", r, 1)
+		if got, _, _ := scrubNote(t, "note", in, in); got != want {
+			t.Errorf("%q scrubbed to\n%q, want\n%q", in, got, want)
+		}
+		in = strings.Replace(text, "%s", "${TOKEN}", 1)
+		if got, _, _ := scrubNote(t, "note", in, in); got != in {
+			t.Errorf("%q scrubbed to\n%q", in, got)
+		}
+	}
+}
+
+func TestScrubValuesInBrackets(t *testing.T) {
+	const r = "[REDACTED:inline-secret-assignment]"
+	for _, c := range []struct{ in, want string }{
+		{"password={hunter2", "password=" + r},
+		{"password=[hunter2", "password=" + r},
+		{"password=[hunter2 next", "password=" + r + " next"},
+		{"password={hunter2;x} next", "password={" + r + "} next"},
+		{"password=[hunter2] next", "password=[" + r + "] next"},
+		{"password={x}hunter2 next", "password=" + r + " next"},
+		{"password=[]hunter2", "password=" + r},
+		{"password=[hunter2]x,y", "password=" + r},
+		{"password={hunter2=x", "password=" + r},
+		{"password: [hunter2, hunter3]", "password: [" + r + "]"},
+		{"password: [ hunter2 ]", "password: [" + r + "]"},
+		{"password: [${A}, hunter2]", "password: [" + r + "]"},
+
+		{"Pwd={hunter2;x};Server=db", "Pwd={" + r + "};Server=db"},
+		{"Pwd={hunter2};Server=db", "Pwd={" + r + "};Server=db"},
+		{"Server=db;Pwd={hunter2}", "Server=db;Pwd={" + r + "}"},
+		{"Server=db; Pwd={a}};b c}", "Server=db; Pwd={" + r + "}"},
+		{"Server=db;Pwd={hunter2;x", "Server=db;Pwd=" + r},
+
+		{"password = {}", "password = {}"},
+		{"password = []", "password = []"},
+		{"password = {token}", "password = {token}"},
+		{"password = {token}, next", "password = {token}, next"},
+		{"Server=db;Pwd={${PASSWORD}};x=1", "Server=db;Pwd={${PASSWORD}};x=1"},
+		{"password = [var.a, ${B}]", "password = [var.a, ${B}]"},
+		{"password = { length = 16 }", "password = { length = 16 }"},
+		{"password: {type: string}", "password: {type: string}"},
+		{"password: {type: string, minLength: 8}", "password: {type: string, minLength: 8}"},
+		{"credentials={user=\"app\"}", "credentials={user=\"app\"}"},
+		{"password = {\n  length = 16\n}", "password = {\n  length = 16\n}"},
+		{"password = [\n  \"a\"\n]", "password = [\n  \"a\"\n]"},
+		{"password = [for s in var.s : s.id]", "password = [for s in var.s : s.id]"},
+		{"password = [{\"a\": 1}]", "password = [{\"a\": 1}]"},
+		{"password: {% if x %}a{% endif %}", "password: {% if x %}a{% endif %}"},
+	} {
+		if got, _, _ := scrubNote(t, "note", c.in, c.in); got != c.want {
+			t.Errorf("%q scrubbed to\n%q, want\n%q", c.in, got, c.want)
+		}
+	}
+	for _, text := range []string{"Pwd={hunter%s;x};Server=db", "password=[hunter%s"} {
+		_, after, _ := scrubNote(t, "note", strings.Replace(text, "%s", "2", 1), strings.Replace(text, "%s", "3", 1))
+		if !strings.Contains(after, ":changed]") {
+			t.Errorf("%q: the change is hidden in %q", text, after)
+		}
+	}
+}
+
+func TestScrubHeredocInCommand(t *testing.T) {
+	const r = "[REDACTED:inline-secret-assignment]"
+	for _, c := range []struct{ in, want string }{
+		{"password=$(cat <<EOF\nhunter2\nEOF\n)", "password=$(cat <<EOF\n" + r + "\nEOF\n)"},
+		{"password=\"$(cat <<'EOF'\nhunter2\nEOF\n)\"\nport=80", "password=\"$(cat <<'EOF'\n" + r + "\nEOF\n)\"\nport=80"},
+		{"password=$(cat <<-EOF | base64\r\n\thunter2\r\n\tEOF\r\n)", "password=$(cat <<-EOF | base64\r\n" + r + "\r\n\tEOF\r\n)"},
+		{"password=$(base64 -d << \\EOF\nhunter2\nEOF)\nport=80", "password=$(base64 -d << \\EOF\n" + r + "\nEOF)\nport=80"},
+		{"password=`cat <<EOF\nhunter2\nEOF\n`", "password=`cat <<EOF\n" + r + "\nEOF\n`"},
+		{"password=$(a $(b) <<EOF\nhunter2\nEOF\n)", "password=$(a $(b) <<EOF\n" + r + "\nEOF\n)"},
+		{"password=$(cat <<EOF\nhunter2", "password=$(cat <<EOF\n" + r},
+		{"password=$(cat <<EOF\na\nEOF\n)hunter2 next", "password=" + r + " next"},
+		{"password=a,token=<<EOF\nhunter2\nEOF\nport=80", "password=" + r + ",token=<<EOF\n" + r + "\nEOF\nport=80"},
+		{"{{ x }}\npassword: |\n  a token=<<EOF\nhunter2\nEOF\nport=80", "{{ x }}\npassword: |\n  " + r + "\n" + r + "\nEOF\nport=80"},
+
+		{"password=$(cat <<EOF\n${PASSWORD}\nEOF\n)", "password=$(cat <<EOF\n${PASSWORD}\nEOF\n)"},
+		{"password=$(get) && cat <<EOF\nport=80\nEOF", "password=$(get) && cat <<EOF\nport=80\nEOF"},
+		{"password=$(cat /run/x)\ncat <<EOF\nport=80\nEOF", "password=$(cat /run/x)\ncat <<EOF\nport=80\nEOF"},
+		{"password=$(tr a b <<< $X)\nport=80", "password=$(tr a b <<< $X)\nport=80"},
+	} {
+		if got, _, _ := scrubNote(t, "note", c.in, c.in); got != c.want {
+			t.Errorf("%q scrubbed to\n%q, want\n%q", c.in, got, c.want)
+		}
+	}
+	_, after, _ := scrubNote(t, "note", "password=$(cat <<EOF\nhunter2\nEOF\n)", "password=$(cat <<EOF\nhunter3\nEOF\n)")
+	if want := "password=$(cat <<EOF\n[REDACTED:inline-secret-assignment:changed]\nEOF\n)"; after != want {
+		t.Errorf("got %q, want %q", after, want)
 	}
 }

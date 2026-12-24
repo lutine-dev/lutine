@@ -19,6 +19,7 @@ Any hosted or shared review UI therefore faces an immediate adoption blocker unl
    - `variables`, `configuration`, `prior_state`, and `planned_values` are not retained in memory for bundle generation. Only `resource_changes`, `output_changes`, and `resource_drift` are processed.
 2. **Union sensitivity masking (`before_sensitive ∪ after_sensitive`):**
    - If an attribute or element is marked sensitive on *either* the `before` side or the `after` side, **both** sides are masked. This prevents leaks during provider upgrades or schema migrations where sensitivity flips on or off.
+   - Terraform marks list elements by index. An element that holds the same value as a sensitive one at another index of the same list is masked too, so a secret that moves within a list stays hidden when only one side marks it.
 3. **Fail-closed on container shape mismatches:**
    - Terraform's sensitivity metadata can be a bare boolean, a nested map, or a list. If a sensitivity mask has an unexpected type or a slice mask is shorter than the value slice, the scrubber **fails closed** and redacts the affected node rather than passing it through.
 4. **Pre-redaction rotation detection (no exported hashes):**
@@ -28,12 +29,14 @@ Any hosted or shared review UI therefore faces an immediate adoption blocker unl
    - A sensitive value that becomes `(known after apply)` cannot be compared and is reported as a sensitive change.
    - We deliberately **never export unsalted hashes** of sensitive values, preventing offline dictionary/rainbow attacks on short passwords or tokens.
 5. **Secondary inline & key-aware secret scanner:**
-   - Applies key-aware redaction to structured attributes (nested maps, root outputs) and decoded JSON/YAML string blobs when keys match common credential names (`password`, `passwd`, `passphrase`, `*_secret`, `*_token`, `api_key`, `private_key`, `credentials`, etc.), whether the value is a string or a number, while avoiding common non-secret metadata suffixes (`*_arn`, `*_id`, `*_name`, `*_ttl`, `*_length`, `*_policy`, `public_key`).
-   - Scans surviving non-sensitive string attributes for common secret formats (PEM private keys, AWS keys, GitHub tokens, Vault tokens, GCP API keys, Slack tokens, JWTs), connection-string credentials (`scheme://user:password@host`), HTTP `Authorization` headers, and quoted/escaped/unquoted inline secret assignments (`API_TOKEN=...`, `"password": "..."`, `Pwd=...;`).
-   - Looks for the value behind closing HTML tags (`<b>Password:</b> ...`) and in the whole body of a heredoc (`password = <<EOF`). Prose in those places is redacted too, as it is after a plain `Password:`.
-   - Treats `&`, `;`, `<`, `>` and `#` inside an unquoted value as part of it, so `password=s3cr3t#tail` is redacted whole. The value ends early only where the text around it clearly continues: `&` or `;` before another `name=value` pair, and `<` before an HTML tag.
+   - Applies key-aware redaction to structured attributes (nested maps, root outputs) and decoded JSON/YAML string blobs when keys match common credential names (`password`, `passwd`, `passphrase`, `*_secret`, `*_token`, `api_key`, `private_key`, `credentials`, etc.), whether the value is a string or a number. The name may also stand in a field next to the value (`{ name = "DB_PASSWORD", value = "..." }`, `ParameterKey`/`ParameterValue`) or belong to the object around it (`"adminPassword": {"value": "..."}`), also in templates, HCL and scripts. The scanner avoids common non-secret metadata suffixes (`*_arn`, `*_id`, `*_name`, `*_ttl`, `*_length`, `*_policy`, `public_key`).
+   - Scans surviving non-sensitive string attributes for common secret formats (PEM private keys, AWS keys, GitHub tokens, Vault tokens, GCP API keys, Slack tokens, JWTs), connection-string credentials (`scheme://user:password@host`), HTTP `Authorization` headers, and quoted/escaped/unquoted inline secret assignments (`API_TOKEN=...`, `"password": "..."`, `password => '...'`, `**Password**: ...`, `Pwd=...;`).
+   - If only the `before` or only the `after` side of such a field is named like a secret, as when a list element moves to another index, the other side is redacted only if it holds the same value.
+   - Redacts the whole body of YAML block text (`password: |`) in files that cannot be decoded as YAML, such as Helm templates.
+   - Looks for the value behind closing HTML tags (`<b>Password:</b> ...`) and in the whole body of a heredoc (`password = <<EOF`, `password=$(cat <<EOF`) and in brackets (`Pwd={...}`). Prose in those places is redacted too, as it is after a plain `Password:`.
+   - Treats punctuation inside an unquoted value or `Authorization` header as part of it, so `password=s3cr3t#tail` and `password=s3cr3t,tail` are redacted whole. The value ends early only where the text around it clearly continues: closing punctuation before a space, `&`, `;` or `,` before another `name=value` pair, the next element of a list, and `<` before an HTML tag.
    - Preserves obvious template references (`${...}`, `{{...}}`, `var.*`, `local.*`, `$ENV_VAR`, `$(...)`), `<token>`-style placeholders and addresses of secrets stored elsewhere (AWS ARNs, `vault:path/to/secret#key`, `sm://project/secret`) to avoid noisy false positives, but only when they make up the whole value: `${var.prefix}hunter2`, `<s3cr3t!` and `vault:hunter2` are redacted.
-   - Replaces matches inline with `[REDACTED:<rule-id>]` (and `[REDACTED:<rule-id>:changed]` on rotation) so surrounding diff context remains reviewable.
+   - Replaces matches inline with `[REDACTED:<rule-id>]` (and `[REDACTED:<rule-id>:changed]` on rotation) so surrounding diff context remains reviewable. In a decoded JSON or YAML string, a secret that moved within a list is compared with the old value under the same name. If that name had several values, it counts as changed.
 6. **Paranoid mode (`--paranoid`):**
    - For ultra-regulated environments, replaces every remaining non-sensitive scalar leaf with `[string:<len>]`, `[number]`, or `[bool]`. Zero raw configuration values leave the runner while structural keys, resource actions, and risk findings remain intact.
 
@@ -41,7 +44,7 @@ Any hosted or shared review UI therefore faces an immediate adoption blocker unl
 
 The secondary scanner is a **defense-in-depth heuristic**, not a complete substitute for Terraform/OpenTofu sensitivity metadata:
 
-- Arbitrary opaque credentials stored under generic non-secret keys (for example `note`, `value`, `description`, or `custom_field`) without a recognizable token prefix or assignment syntax cannot be reliably distinguished from normal configuration text.
+- Arbitrary opaque credentials stored under generic non-secret keys (for example `note`, `description`, or `custom_field`, or `value` if no field next to it names a secret) without a recognizable token prefix or assignment syntax cannot be reliably distinguished from normal configuration text.
 - Custom encodings (such as base64-wrapped secrets, split/concatenated credentials, or proprietary non-URI connection formats) can evade pattern matching when unmarked.
 - **Recommendations:**
   1. Always mark secret variables, outputs, and provider attributes `sensitive = true` in Terraform/OpenTofu so union sensitivity masking applies deterministically.
