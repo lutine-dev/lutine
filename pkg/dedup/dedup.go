@@ -102,6 +102,11 @@ func BuildWithConfig(inputs []ProjectInput, ctx bundle.Context, cfg *config.Conf
 
 	sortedInputs := make([]ProjectInput, len(inputs))
 	copy(sortedInputs, inputs)
+	for i := range sortedInputs {
+		// A name may come from a file name in any encoding. Replace invalid bytes the way JSON does, or
+		// plan_hash would no longer match once the bundle is written and read back.
+		sortedInputs[i].Name = string([]rune(sortedInputs[i].Name))
+	}
 	sort.SliceStable(sortedInputs, func(i, j int) bool {
 		return sortedInputs[i].Name < sortedInputs[j].Name
 	})
@@ -716,7 +721,7 @@ func replaceToken(s, token, replacement string, zones bool) string {
 		}
 		start, end := i+j, i+j+len(token)
 		zone := zones && end < len(s) && s[end] >= 'a' && s[end] <= 'z' && !isAlphanumeric(s, end+1)
-		if isAlphanumeric(s, start-1) || (isAlphanumeric(s, end) && !zone) {
+		if (isAlphanumeric(s, start-1) && !isEscape(s, start-1)) || (isAlphanumeric(s, end) && !zone) {
 			i = start + 1
 			continue
 		}
@@ -735,6 +740,11 @@ func isAlphanumeric(s string, i int) bool {
 	}
 	c := s[i]
 	return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+}
+
+// isEscape reports whether the letter at index i belongs to an escape such as the \n in a JSON string.
+func isEscape(s string, i int) bool {
+	return i > 0 && s[i-1] == '\\' && strings.IndexByte("bfnrt", s[i]) >= 0
 }
 
 func actionPriority(act string) int {

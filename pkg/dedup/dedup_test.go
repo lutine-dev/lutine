@@ -838,6 +838,8 @@ func TestTokensMatchWholeWordsOnly(t *testing.T) {
 			map[string][2]string{"prod-us": {"logs-us-1", "logs-us-2"}, "prod-eu": {"logs-eu-1", "logs-eu-2"}}, 1, "logs-<REGION>-2"},
 		{"availability zone",
 			map[string][2]string{"prod-us-east-1": {"us-east-1a", "us-east-1b"}, "prod-eu-west-1": {"eu-west-1a", "eu-west-1b"}}, 1, "<REGION>b"},
+		{"region after an escaped newline",
+			map[string][2]string{"prod-us-east-1": {`x\nus-east-1 a`, `x\nus-east-1 b`}, "prod-eu-west-1": {`x\neu-west-1 a`, `x\neu-west-1 b`}}, 1, `x\n<REGION> b`},
 		{"longer region with the same prefix",
 			map[string][2]string{"prod-us-east-1": {"us-east-10 a", "us-east-10 b"}, "prod-eu-west-1": {"eu-west-10 a", "eu-west-10 b"}}, 2, ""},
 		{"one project points at another region",
@@ -957,6 +959,22 @@ func TestDifferentReordersAreNotGrouped(t *testing.T) {
 	}
 	if b := Build(inputs, bundle.Context{}); len(b.DiffGroups) != 2 {
 		t.Fatalf("got %d groups, want 2: %+v", len(b.DiffGroups), b.DiffGroups)
+	}
+}
+
+// Project names often come from file names, which need not be valid UTF-8.
+func TestProjectNameWithInvalidUTF8SurvivesRoundTrip(t *testing.T) {
+	b := buildAttr(t, nil, map[string][2]string{"caf\xe9\xe8": {"a", "b"}})
+	raw, err := json.Marshal(b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := bundle.Parse(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := "caf\ufffd\ufffd"; got.Projects[0].Name != want || b.Projects[0].Name != want {
+		t.Errorf("name %q before and %q after, want %q", b.Projects[0].Name, got.Projects[0].Name, want)
 	}
 }
 
