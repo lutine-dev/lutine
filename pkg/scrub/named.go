@@ -168,16 +168,7 @@ func findNamedSecretValues(input string) []rawReplacement {
 			repls = append(repls, g.values...)
 		}
 	}
-	sort.Slice(repls, func(i, j int) bool { return repls[i].start < repls[j].start })
-	merged := repls[:0]
-	for _, r := range repls {
-		if n := len(merged); n > 0 && r.start < merged[n-1].end {
-			merged[n-1].end = max(merged[n-1].end, r.end)
-			continue
-		}
-		merged = append(merged, r)
-	}
-	return merged
+	return mergeReplacements(repls)
 }
 
 func namedFields(input string) (fields []namedField, hasValue bool) {

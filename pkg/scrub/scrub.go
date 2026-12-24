@@ -189,6 +189,10 @@ var defaultSecretRules = []secretRule{
 		id:   "inline-secret-assignment",
 		find: findNamedSecretValues,
 	},
+	{
+		id:   "inline-secret-assignment",
+		find: findSecretArguments,
+	},
 }
 
 // Plan returns a deep-scrubbed copy of p along with a scrub report.
@@ -359,6 +363,7 @@ func scrubPairDepth(resource, path string, before, after, beforeSens, afterSens 
 			rep.Findings = append(rep.Findings, Finding{Resource: resource, Path: path, RuleID: "fail-closed-shape-mismatch"})
 			return redactPair(before, after)
 		}
+		bArgs, aArgs := secretArguments(resource, path, bs, opts), secretArguments(resource, path, as, opts)
 		n := max(len(bs), len(as))
 		var outB, outA []any
 		if bIsSlice {
@@ -399,6 +404,8 @@ func scrubPairDepth(resource, path string, before, after, beforeSens, afterSens 
 				rep.FailClosedRedactions++
 				rep.Findings = append(rep.Findings, Finding{Resource: resource, Path: childPath, RuleID: "fail-closed-shape-mismatch"})
 				sb, sa = redactPair(bv, av)
+			} else if (bArgs[i].end > 0 || aArgs[i].end > 0) && isNoSens(bsv) && isNoSens(asv) {
+				sb, sa = scrubArgumentPair(resource, childPath, bv, av, bArgs[i], aArgs[i], opts, rep, depth)
 			} else {
 				sb, sa = scrubPairDepth(resource, childPath, bv, av, bsv, asv, opts, rep, depth)
 			}
@@ -479,8 +486,9 @@ func scrubLeafDepth(resource, path string, val any, opts Options, rep *Report, d
 		return out
 	case []any:
 		out := make([]any, len(v))
+		args := secretArguments(resource, path, v, opts)
 		for i, cv := range v {
-			out[i] = scrubLeafDepth(resource, fmt.Sprintf("%s[%d]", path, i), cv, opts, rep, depth)
+			out[i] = scrubArgument(resource, fmt.Sprintf("%s[%d]", path, i), cv, args[i], opts, rep, depth)
 		}
 		return out
 	}
