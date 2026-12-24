@@ -59,6 +59,14 @@ func commandBefore[K comparable](fields map[K]any, key string) commandLine {
 		}
 		return before[i].key < before[j].key
 	})
+	if len(before) == 0 {
+		// The image alone says which command runs: { image = "curlimages/curl:8", args = ["-u", "app:x"] }
+		for k, v := range fields {
+			if name, ok := v.(string); ok && isImageField(fmt.Sprint(k)) {
+				line.nextImage(name)
+			}
+		}
+	}
 	for _, f := range before {
 		switch val := f.val.(type) {
 		case string:
@@ -72,6 +80,22 @@ func commandBefore[K comparable](fields map[K]any, key string) commandLine {
 		}
 	}
 	return line
+}
+
+// isImageField reports whether key is a field such as image or container_image.
+func isImageField(key string) bool {
+	tokens := splitKeyTokens(key)
+	return len(tokens) > 0 && tokens[len(tokens)-1] == "image"
+}
+
+// nextImage goes through the name of an image, which mostly is the one of its command.
+func (c *commandLine) nextImage(image string) {
+	image = image[strings.LastIndexByte(image, '/')+1:]
+	if i := strings.IndexAny(image, ":@"); i >= 0 {
+		image = image[:i]
+	}
+	c.next(image)
+	c.expects = expectsNothing
 }
 
 // nextWords goes through a command that is a text, or a list in JSON.
@@ -133,18 +157,21 @@ func scanArguments(resource, path, input string, command commandLine, rep *Repor
 }
 
 // commandFieldRe matches a field with a part of a command, and the separator after it.
-var commandFieldRe = regexp.MustCompile(`(?i)[^a-z0-9_-]([a-z0-9_-]*?(?:entry[_-]?point|command|cmd|executable|program|args|arguments|argv))\\*["'` + "`" + `]?\s*[?+!]?[:=]>?`)
+var commandFieldRe = regexp.MustCompile(`(?i)[^a-z0-9_-]([a-z0-9_-]*?(?:entry[_-]?point|command|cmd|executable|program|args|arguments|argv|image))\\*["'` + "`" + `]?\s*[?+!]?[:=]>?`)
 
 // findSplitCommands finds the secrets in commands whose parts stand in several fields.
 func (s *argumentScan) findSplitCommands() {
 	var fields []namedField
+	hasCommand := false
 	for _, loc := range commandFieldRe.FindAllStringSubmatchIndex("\n"+s.input, -1) {
 		f := namedField{start: loc[2] - 1, end: loc[3] - 1, sep: loc[1] - 1}
-		if commandPart(s.input[f.start:f.end]) > 0 {
+		if key := s.input[f.start:f.end]; commandPart(key) > 0 {
+			fields, hasCommand = append(fields, f), true
+		} else if isImageField(key) {
 			fields = append(fields, f)
 		}
 	}
-	if len(fields) == 0 {
+	if !hasCommand {
 		return
 	}
 	s.budget = 4*len(s.input) + 1<<16
@@ -162,7 +189,17 @@ func (s *argumentScan) findSplitCommands() {
 		partOf := func(f namedField) int { return commandPart(s.input[f.start:f.end]) }
 		sort.SliceStable(fields, func(i, j int) bool { return partOf(fields[i]) < partOf(fields[j]) })
 		var before commandLine // the parts before the one of the current field
-		for from := 0; from < len(fields); {
+		from := 0
+		for ; from < len(fields) && partOf(fields[from]) == 0; from++ {
+			if pos := skipAny(s.input, fields[from].sep, " \t"); pos < len(s.input) {
+				start, end, _ := argumentAt(s.input, pos)
+				before.nextImage(s.input[start:end])
+			}
+		}
+		if from < len(fields) && partOf(fields[from]) < commandParts["args"] {
+			before = commandLine{}
+		}
+		for from < len(fields) {
 			to := from
 			after := before
 			for ; to < len(fields) && partOf(fields[to]) == partOf(fields[from]); to++ {

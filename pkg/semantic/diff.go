@@ -322,6 +322,25 @@ func marshalJSON(v any, indent string) (string, error) {
 	return strings.TrimSuffix(buf.String(), "\n"), nil
 }
 
+// maxHCLNesting is how many brackets may stand inside each other in a text that is parsed as HCL. The
+// parser calls itself for each of them, and Go ends the whole program when the stack is full.
+const maxHCLNesting = 500
+
+func nestsTooDeep(s string) bool {
+	depth := 0
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case '{', '[', '(':
+			if depth++; depth > maxHCLNesting {
+				return true
+			}
+		case '}', ']', ')':
+			depth = max(depth-1, 0)
+		}
+	}
+	return false
+}
+
 func canonicalHCL(s string) (string, bool) {
 	trimmed := strings.TrimSpace(s)
 	if trimmed == "" {
@@ -329,6 +348,9 @@ func canonicalHCL(s string) (string, bool) {
 	}
 	// Quick heuristic: HCL blobs have blocks `{` or `=` assignments.
 	if !strings.Contains(trimmed, "{") && !strings.Contains(trimmed, "=") {
+		return "", false
+	}
+	if nestsTooDeep(trimmed) {
 		return "", false
 	}
 	file, diags := hclsyntax.ParseConfig([]byte(trimmed), "blob.hcl", hcl.Pos{Line: 1, Column: 1})
@@ -461,7 +483,7 @@ func annotateHCLHunks(diffText, normAfter, normBefore string) string {
 }
 
 func buildHCLScopeMap(src string) map[int]string {
-	if strings.TrimSpace(src) == "" {
+	if strings.TrimSpace(src) == "" || nestsTooDeep(src) {
 		return nil
 	}
 	file, diags := hclsyntax.ParseConfig([]byte(src), "blob.hcl", hcl.Pos{Line: 1, Column: 1})

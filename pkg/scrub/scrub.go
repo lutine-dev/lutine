@@ -5,13 +5,12 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"math"
 	"reflect"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"unicode"
-	"unicode/utf8"
 
 	"github.com/lutine-dev/lutine/pkg/plan"
 	"gopkg.in/yaml.v3"
@@ -21,7 +20,11 @@ const (
 	SensitiveSentinel        = "[SENSITIVE]"
 	SensitiveChangedSentinel = "[SENSITIVE:changed]"
 
-	maxBlobDepth = 4
+	maxBlobDepth = 12
+
+	// maxYAMLNesting is how deep the maps and lists of a YAML text may be nested. Written one per line, the
+	// indentation of a deeper one takes hundreds of megabytes.
+	maxYAMLNesting = 500
 )
 
 // Options controls local secret scrubbing behavior.
@@ -50,6 +53,9 @@ type Report struct {
 	SecondaryRedactions   int       `json:"secondary_redactions"`
 	FailClosedRedactions  int       `json:"fail_closed_redactions"`
 	Findings              []Finding `json:"findings,omitempty"`
+
+	known   *knownSecrets // the secrets found so far, while a plan is scrubbed
+	encoded int           // how often the text that is scanned was decoded
 }
 
 // ScrubbedPlan is a deep-scrubbed copy of a Plan safe for rendering or egress.
@@ -59,11 +65,11 @@ type ScrubbedPlan struct {
 }
 
 type secretRule struct {
-	id         string
-	re         *regexp.Regexp
-	valueGroup int // 0 means replace full match; >0 means replace only that capture group
-	find       func(string) []rawReplacement
-	fullToken  bool // true for self-identifying secret token formats (AWS, GitHub, Vault, PEM, etc.)
+	id        string
+	re        *regexp.Regexp
+	find      func(string) []rawReplacement
+	hints     []string // a text without any of these has no match for re
+	fullToken bool     // the secret needs no name or context (AWS, GitHub, Vault, PEM, addresses with a password)
 }
 
 // htmlTag matches any closing tag, but only the opening tags that are common in text: "<x>" may be
@@ -72,15 +78,19 @@ const htmlTag = `(?:</[A-Za-z][\w:.-]*\s*>|<(?i:a|b|blockquote|br|code|dd|div|dl
 
 // bracketPair matches the first name in a nested object, as in { type = string } or {type: string}.
 const (
+	// qualifierPattern matches the words of nameQualifiers in a text.
+	qualifierPattern = `production|prod|development|dev|staging|stage|stg|testing|test|qa|uat|live|sandbox|old|new|previous|prev|current|next|primary|secondary|backup|default|readonly|ro|rw|blue|green`
+
 	bracketPair = `[A-Za-z_][\w.-]*(?:\s+[:=]|[:=]>?(?:$|[\s"'{\[]))`
 
 	// secretName and secretSep are the name and the separator in inlineSecretKeyRe.
-	secretName = `[A-Za-z0-9_.-]*?(?:passwords?|passwds?|passphrases?|pwds?|pass|secrets?|tokens?|secret[_-]?key[_-]?base|keys?|credentials?|creds|pat|(?:basic|rediscli)[_-]?auth)(?:[_-]?(?:value|val|string|str|data|text|plain|plaintext|raw|body|content|payload|hash|digest|b64|base64|hex|bytes|binary|pem|pkcs8|openssh))?`
-	secretSep  = `\s*[?+!]?[:=]\s*`
+	secretName = `[A-Za-z0-9_.-]*?(?:passwords?|passwds?|pass[_-]?phrases?|passcodes?|pwds?|pass|pw|psk|secrets?|tokens?|secret[_-]?key[_-]?base|keys?|credentials?|creds|pat|auth|authtok|salt|cookie|mnemonic|encrypt|(?:secret|root[_-]?token)[_-]?id)` +
+		`(?:[_-]?(?:value|val|string|str|data|text|plain|plaintext|raw|body|content|payload|hash|digest|b64|base64|hex|bytes|binary|pem|pkcs8|openssh))?(?:[_.-]?(?:v?\d{1,2}|` + qualifierPattern + `))*`
+	secretSep = `\s*[?+!]?[:=]\s*`
 )
 
 var (
-	envVarPlaceholderRe = regexp.MustCompile(`^\$[A-Z][A-Z0-9_]{1,}$`)
+	envVarPlaceholderRe = regexp.MustCompile(`^\$(?:[A-Z][A-Z0-9_]+|[0-9@*#])$|^\[[A-Z][A-Z0-9_ ]+\]$`)
 	// refPlaceholderRe allows an unclosed index because an unquoted value ends at a quote or "]".
 	refPlaceholderRe   = regexp.MustCompile(`^(?:var|local|env|data|module)\.[A-Za-z0-9_.\[\]*"'-]+$`)
 	anglePlaceholderRe = regexp.MustCompile(`^<[A-Za-z0-9_.-]+>$`)
@@ -89,10 +99,25 @@ var (
 	// secretRefRe matches the address of a secret that is stored elsewhere (an AWS ARN, a Vault path or
 	// a Google Secret Manager name), and Vault transit ciphertext, which is at least 28 bytes long.
 	secretRefRe = regexp.MustCompile(`(?i)^(?:` +
-		`arn:aws:[a-z0-9-]+:[a-z0-9*-]*:(?:\d{12}|aws|\*)?:[a-z0-9_+=,.@:/*!-]+|` +
+		`arn:aws(?:-[a-z-]+)?:[a-z0-9-]+:[a-z0-9*-]*:(?:\d{12}|aws|\*)?:[a-z0-9_+=,.@:/*!-]+|` +
 		`vault:(?://)?[\w.-]+(?:/[\w.-]+)+/?(?:[?#:][\w.=&-]+)*|` +
 		`vault:v\d+:[a-z0-9+/]{38,}={0,2}|` +
-		`sm://[\w.:-]+(?:/[\w.-]+)*(?:#[\w.-]+)?)$`)
+		`(?:sm|op|awssm|awsssm|azurekeyvault|gcpsecretmanager)://[\w.: -]+(?:/[\w. -]+)*(?:#[\w.-]+)?|` +
+		`ref\+[a-z0-9]+://[\w./:#?=&-]+|(?:aws)?ssm:/[\w./-]+|` +
+		`(?:/run/secrets|/var/run/secrets|/etc/secrets|/mnt/secrets-store)/[\w./-]+|` +
+		`projects/[\w-]+/(?:locations/[\w-]+/)?(?:secrets|keyRings)/[\w./-]+|` +
+		`@Microsoft\.KeyVault\([^()\s]+\)|https://[\w-]+\.vault\.azure\.net/(?:secrets|keys)/[\w-]+(?:/[0-9a-f]{32})?/?)$|` +
+		// The path of a parameter, which is no password if it has several parts in lower case.
+		`^/(?-i:[a-z][a-z0-9_.-]*/)+(?-i:[a-z][a-z_.-]*)$`)
+	// codeRefRe matches an expression in code that reads a secret from somewhere else.
+	yamlRefRe      = regexp.MustCompile(`^!(?:Ref|GetAtt|ImportValue|secret|env|env_var)(?:\s|$)`)
+	fileNameRe     = regexp.MustCompile(`^[\w-]+\.(?:key|crt|pem|cer|p12|pfx|jks|json|ya?ml|txt|env|conf|ini|creds?|secret|token|password)$`)
+	kebabRe        = regexp.MustCompile(`^[a-z]+(?:-[a-z]+)+$`)
+	constantRe     = regexp.MustCompile(`^[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+$`)
+	fieldRefRe     = regexp.MustCompile(`^[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)+$`)
+	annotationRe   = regexp.MustCompile(`^(?:[a-z0-9-]+\.)*[a-z]{2,}/[\w.-]+$`)
+	objectPathRe   = regexp.MustCompile(`^[a-z][a-z.-]*(?:/[a-z][a-z.-]*)+$`)
+	codeRefRe      = regexp.MustCompile(`^(?:await(?:\s|$)|process\.env(?:\.\w+|\[)|(?:random|aws|azurerm|azuread|google|kubernetes|vault|tls|null|terraform|helm|github|cloudflare)_\w+\.\w+(?:\[[^\]]*\]?)?\.\w|[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)+[(\[])`)
 	markerRe       = regexp.MustCompile(`\[(?:SENSITIVE|REDACTED:[a-z0-9-]+)(?::changed)?\]`)
 	paranoidLeafRe = regexp.MustCompile(`^\[(?:string:\d+|number|bool|value)(?::changed)?\]$`)
 	// redactedConnStringRe matches a connection string that is safe apart from its redacted password.
@@ -117,7 +142,7 @@ var (
 	operatorEndRe = regexp.MustCompile(`^[=>]{1,2}(?:\s+|(\\?["']))`)
 	// blockScalarRe matches the first line of YAML block text (| or >), with an optional tag or anchor.
 	blockScalarRe = regexp.MustCompile(`^(?:[!&]\S*[ \t]+){0,2}[|>][+-]?[1-9]?[+-]?[ \t]*(?:#[^\n]*)?\r?\n`)
-	yamlTagRe     = regexp.MustCompile(`^!!(?:str|binary|int|float)[ \t]+`)
+	yamlTagRe     = regexp.MustCompile(`^!(?:!(?:str|binary|int|float)|unsafe)[ \t]+`)
 	// emphasisEndRe matches the end of bold text or code between a label and its value, as in
 	// "**Password:** hunter2".
 	emphasisEndRe = regexp.MustCompile("^(\\*{1,3}|_{2}|`)[ \\t]+")
@@ -131,8 +156,8 @@ var (
 	// nextElementRe matches the end of a list element or argument before the next one, as in
 	// ["PASSWORD=abc","USER=app"], and the end of an HTML attribute.
 	nextElementRe    = regexp.MustCompile(`^(?:["'][)\]}]{0,8},\\*["'{\[(]|[)\]}]{1,8},\\*["'{\[(]|["'][ \t]*/?>)`)
-	connStringCredRe = regexp.MustCompile(`([A-Za-z][A-Za-z0-9+.-]{1,20}://)([^:@/\s"'<>\\]*):([^@/\s"'\\]+)@`)
-	httpAuthHeaderRe = regexp.MustCompile(`(?i)\b(?:authorization|proxy-authorization)(?:\\["']\]?|["'` + "`" + `]\]?|\]|\*{1,3}|_{2}|(?:</[a-z][\w:.-]*\s*>\s*)+)?\s*(?:=>|[:=])\s*(?:\\["']|["'])?(?:bearer|basic|token)\s+`)
+	connStringCredRe = regexp.MustCompile(`([A-Za-z][A-Za-z0-9+.-]{1,20}://)([^:@/\s"'<>\\]*):([^@\s"'\\]+(?:@[^@/\s"'\\?#]+)*)@`)
+	httpAuthHeaderRe = regexp.MustCompile(`(?i)\b(?:authorization|proxy-authorization)(?:\\["']\]?|["'` + "`" + `]\]?|\]|\*{1,3}|_{2}|(?:</[a-z][\w:.-]*\s*>\s*)+)?\s*(?:=>|[:=])\s*(?:\\["']|["'])?(?:bearer|basic|token|splunk|apikey|api-key|geniekey|key|ssws|bot|sso-key|klaviyo-api-key|digest|negotiate)\s+`)
 	// inlineSecretKeyRe matches a secret name and the separator after it. The name may be quoted, bold or
 	// inside an HTML tag, as in **Password**: or <b>Password</b>:, and be an index, as in env["PASSWORD"] =.
 	// It needs a character before the name.
@@ -143,42 +168,67 @@ var (
 var defaultSecretRules = []secretRule{
 	{
 		id:        "pem-private-key",
-		re:        regexp.MustCompile(`(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----`),
+		hints:     []string{"-----BEGIN "},
+		re:        regexp.MustCompile(`(?s)-----BEGIN (?:[A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?|OpenVPN Static key V1)-----.*?(?:-----END (?:[A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?|OpenVPN Static key V1)-----|\z)`),
 		fullToken: true,
 	},
 	{
 		id:        "aws-access-key",
+		hints:     []string{"AKIA", "ASIA"},
 		re:        regexp.MustCompile(`\b(AKIA|ASIA)[0-9A-Z]{16}\b`),
 		fullToken: true,
 	},
 	{
 		id:        "github-token",
+		hints:     []string{"ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_"},
 		re:        regexp.MustCompile(`\b(gh[pousr]_[A-Za-z0-9_]{36,}|github_pat_[A-Za-z0-9_]{22,})\b`),
 		fullToken: true,
 	},
 	{
 		id:        "vault-token",
+		hints:     []string{"s."},
 		re:        regexp.MustCompile(`\b(hvs\.[A-Za-z0-9_-]{24,}|s\.[A-Za-z0-9]{24,})\b`),
 		fullToken: true,
 	},
 	{
 		id:        "gcp-api-key",
+		hints:     []string{"AIza"},
 		re:        regexp.MustCompile(`\bAIza[0-9A-Za-z_-]{35}\b`),
 		fullToken: true,
 	},
 	{
 		id:        "slack-token",
+		hints:     []string{"xox"},
 		re:        regexp.MustCompile(`\bxox[baprs]-[0-9A-Za-z-]{10,}\b`),
 		fullToken: true,
 	},
 	{
 		id:        "jwt-token",
+		hints:     []string{"eyJ"},
 		re:        regexp.MustCompile(`\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b`),
 		fullToken: true,
 	},
 	{
-		id:   "connection-string-credential",
-		find: findConnectionStringCredentials,
+		id:        "vendor-token",
+		find:      findVendorTokens,
+		fullToken: true,
+	},
+	{
+		id: "password-hash",
+		find: func(input string) []rawReplacement {
+			return mergeReplacements(findPrefixed(input, passwordHashes, false))
+		},
+		fullToken: true,
+	},
+	{
+		id:        "secret-url",
+		find:      findSecretURLParts,
+		fullToken: true,
+	},
+	{
+		id:        "connection-string-credential",
+		find:      findConnectionStringCredentials,
+		fullToken: true,
 	},
 	{
 		id:   "http-auth-header",
@@ -200,6 +250,14 @@ var defaultSecretRules = []secretRule{
 		id:   "inline-secret-assignment",
 		find: findSecretArguments,
 	},
+	{
+		id:   "inline-secret-assignment",
+		find: findFormattedSecrets,
+	},
+	{
+		id:   "likely-secret",
+		find: findNearbyPasswords,
+	},
 }
 
 // Plan returns a deep-scrubbed copy of p along with a scrub report.
@@ -215,7 +273,7 @@ func Plan(p *plan.Plan, opts Options) *ScrubbedPlan {
 		OutputChanges:    make(map[string]plan.Change, len(p.OutputChanges)),
 		ResourceDrift:    make([]plan.ResourceChange, 0, len(p.ResourceDrift)),
 	}
-	rep := Report{}
+	rep := Report{known: &knownSecrets{values: make(map[string]struct{})}}
 
 	for _, rc := range p.ResourceChanges {
 		sc := rc
@@ -238,6 +296,10 @@ func Plan(p *plan.Plan, opts Options) *ScrubbedPlan {
 		out.ResourceDrift = append(out.ResourceDrift, sc)
 	}
 
+	if !opts.DisableSecondaryScanner {
+		hideKnownSecrets(out, &rep)
+	}
+	rep.known = nil
 	return &ScrubbedPlan{Plan: out, Report: rep}
 }
 
@@ -279,6 +341,8 @@ func scrubPairDepth(resource, path string, before, after, beforeSens, afterSens 
 	// Union masking invariant: if sensitive on EITHER before or after, mask BOTH sides.
 	if isTrueBool(beforeSens) || isTrueBool(afterSens) {
 		rep.SensitiveFieldsMasked++
+		rep.known.addMarked(resource, path, before, opts)
+		rep.known.addMarked(resource, path, after, opts)
 		changed := !reflect.DeepEqual(before, after)
 		if changed {
 			rep.SensitiveChanges++
@@ -371,7 +435,7 @@ func scrubPairDepth(resource, path string, before, after, beforeSens, afterSens 
 			return redactPair(before, after)
 		}
 		bArgs, aArgs := secretArguments(resource, path, bs, opts.around.before, opts), secretArguments(resource, path, as, opts.around.after, opts)
-		opts.around = surroundings{}
+		bNamed, aNamed := namedInList(bs), namedInList(as)
 		n := max(len(bs), len(as))
 		var outB, outA []any
 		if bIsSlice {
@@ -407,6 +471,7 @@ func scrubPairDepth(resource, path string, before, after, beforeSens, afterSens 
 				}
 			}
 			childPath := fmt.Sprintf("%s[%d]", path, i)
+			opts.around = surroundings{namedSecret: bNamed[i] || aNamed[i]}
 			var sb, sa any
 			if failClosed {
 				rep.FailClosedRedactions++
@@ -457,7 +522,9 @@ func scrubPairDepth(resource, path string, before, after, beforeSens, afterSens 
 
 	// Non-paranoid pair: preserve the secret rotation signal without exporting raw values or hashes.
 	if !opts.DisableSecondaryScanner {
-		if key := keyFromContext(resource, path); isSecretKey(key) && isSecretScalar(before) && isSecretScalar(after) {
+		if key := keyFromContext(resource, path); isSecretScalar(before) && isSecretScalar(after) && !isReferenceField(resource, path) &&
+			(isSecretKeyValueCandidate(key, fmt.Sprint(before)) || isSecretKeyValueCandidate(key, fmt.Sprint(after))) &&
+			(isSecretKey(key) || isWeakSecret(key, fmt.Sprint(before)) && isWeakSecret(key, fmt.Sprint(after))) {
 			return scrubSecretKeyPair(resource, path, key, before, after, rep)
 		}
 		if bStr, okB := before.(string); okB {
@@ -495,8 +562,9 @@ func scrubLeafDepth(resource, path string, val any, opts Options, rep *Report, d
 	case []any:
 		out := make([]any, len(v))
 		args := secretArguments(resource, path, v, opts.around.before, opts)
-		opts.around = surroundings{}
+		named := namedInList(v)
 		for i, cv := range v {
+			opts.around = surroundings{namedSecret: named[i]}
 			out[i] = scrubArgument(resource, fmt.Sprintf("%s[%d]", path, i), cv, args[i], opts, rep, depth)
 		}
 		return out
@@ -518,9 +586,11 @@ func scrubLeafDepth(resource, path string, val any, opts Options, rep *Report, d
 	if opts.DisableSecondaryScanner {
 		return val
 	}
-	if key := keyFromContext(resource, path); isSecretKey(key) && isSecretScalar(val) {
-		out, _, _ := redactSecretKeyValue(resource, path, key, val, rep)
-		return out
+	if key := keyFromContext(resource, path); isSecretScalar(val) && !isReferenceField(resource, path) && (isSecretKey(key) || isWeakSecret(key, fmt.Sprint(val))) {
+		// A reference to a secret can still have one in it, such as a default.
+		if out, redacted, _ := redactSecretKeyValue(resource, path, key, val, rep); redacted {
+			return out
+		}
 	}
 	if s, ok := val.(string); ok {
 		return scrubSingleStringDepth(resource, path, s, opts, rep, depth)
@@ -567,7 +637,7 @@ func scrubSingleStringDepth(resource, path, s string, opts Options, rep *Report,
 				}
 			}
 			if rep.SecondaryRedactions > beforeCount || rep.FailClosedRedactions > beforeFailClosed {
-				if encoded, err := marshalYAMLDocs(scrubbedDocs); err == nil {
+				if encoded, err := encodeScrubbedYAML(resource, path, s, scrubbedDocs, rep); err == nil {
 					return encoded
 				}
 			}
@@ -583,6 +653,7 @@ type redactedSlot struct {
 	end      int
 	ruleID   string
 	rawValue string // kept strictly in ephemeral local memory during pair comparison
+	isKey    bool   // the marker has a number of its own
 }
 
 type rawReplacement struct {
@@ -630,8 +701,8 @@ func scrubStringPairDepth(resource, path, before, after string, opts Options, re
 			}
 			if rep.SecondaryRedactions > beforeCount || rep.FailClosedRedactions > beforeFailClosed {
 				markMovedSecrets(bYAML, sbDocs, aYAML, saDocs)
-				sbStr, errB := marshalYAMLDocs(sbDocs)
-				saStr, errA := marshalYAMLDocs(saDocs)
+				sbStr, errB := encodeScrubbedYAML(resource, path, before, sbDocs, rep)
+				saStr, errA := encodeScrubbedYAML(resource, path, after, saDocs, rep)
 				if errB == nil && errA == nil {
 					return sbStr, saStr
 				}
@@ -648,10 +719,16 @@ func scrubStringPairDepth(resource, path, before, after string, opts Options, re
 // scrubSecretKeyPair redacts both values of a secret key. They are compared before that, with their
 // type, so that a password that turns from a number into a string still shows as changed.
 func scrubSecretKeyPair(resource, path, key string, before, after any, rep *Report) (any, any) {
-	bOut, bRedacted, _ := redactSecretKeyValue(resource, path, key, before, rep)
+	bOut, bRedacted, bRule := redactSecretKeyValue(resource, path, key, before, rep)
 	aOut, aRedacted, aRule := redactSecretKeyValue(resource, path, key, after, rep)
 
-	if !aRedacted || reflect.DeepEqual(before, after) {
+	if reflect.DeepEqual(before, after) {
+		return bOut, aOut
+	}
+	if !aRedacted {
+		if bRedacted && aOut == bOut { // someone copied the marker into the configuration
+			aOut = fmt.Sprintf("[REDACTED:%s:changed]", bRule)
+		}
 		return bOut, aOut
 	}
 	if bRedacted || aOut == bOut {
@@ -662,13 +739,15 @@ func scrubSecretKeyPair(resource, path, key string, before, after any, rep *Repo
 
 func redactSecretKeyValue(resource, path, key string, val any, rep *Report) (out any, redacted bool, ruleID string) {
 	text := fmt.Sprint(val)
-	if !isSecretKeyValueCandidate(key, text) {
+	_, field := splitPath(resource, path)
+	if !isSecretKeyValueCandidate(key, text) || namesOther(field, text) {
 		return val, false, ""
 	}
 	ruleID = matchFullTokenRuleID(text)
 	if ruleID == "" {
 		ruleID = "secret-key"
 	}
+	rep.known.add(text)
 	rep.SecondaryRedactions++
 	rep.Findings = append(rep.Findings, Finding{Resource: resource, Path: path, RuleID: ruleID})
 	return fmt.Sprintf("[REDACTED:%s]", ruleID), true, ruleID
@@ -677,11 +756,10 @@ func redactSecretKeyValue(resource, path, key string, val any, rep *Report) (out
 func matchFullTokenRuleID(val string) string {
 	trimmed := strings.TrimSpace(val)
 	for _, rule := range defaultSecretRules {
-		if !rule.fullToken || rule.re == nil {
+		if !rule.fullToken {
 			continue
 		}
-		loc := rule.re.FindStringIndex(trimmed)
-		if loc != nil && loc[0] == 0 && loc[1] == len(trimmed) {
+		if found := rule.matches(trimmed); len(found) == 1 && found[0].start == 0 && found[0].end == len(trimmed) {
 			return rule.id
 		}
 	}
@@ -691,15 +769,50 @@ func matchFullTokenRuleID(val string) string {
 func scrubTextStringPair(resource, path, before, after string, around surroundings, rep *Report) (string, string) {
 	bRedacted, bSpans := scanArguments(resource, path, before, around.before, rep)
 	aRedacted, aSpans := scanArguments(resource, path, after, around.after, rep)
+	return bRedacted, markChangedSlots(before, after, bRedacted, aRedacted, bSpans, aSpans)
+}
 
-	if len(aSpans) == 0 || before == after {
-		return bRedacted, aRedacted
+// slotNameRe matches the name in front of a slot, as in "b_token=".
+var slotNameRe = regexp.MustCompile(`[\w.-]+[^\w\r\n]{0,8}$`)
+
+// markChangedSlots returns the redacted text after a change with markers that say which secrets changed.
+// A secret is compared with the one that has the same name before it, or else with the one at the same
+// position among those of its rule.
+func markChangedSlots(before, after, bRedacted, aRedacted string, bSpans, aSpans []redactedSlot) string {
+	if before == after {
+		return aRedacted
 	}
-
-	// Group before raw secret values by rule ID in left-to-right order.
-	bByRule := make(map[string][]string)
-	for _, sp := range bSpans {
-		bByRule[sp.ruleID] = append(bByRule[sp.ruleID], sp.rawValue)
+	if len(aSpans) == 0 {
+		if aRedacted == bRedacted { // someone copied the markers into the configuration
+			return markerRe.ReplaceAllStringFunc(aRedacted, func(marker string) string {
+				return strings.TrimSuffix(strings.TrimSuffix(marker, "]"), ":changed") + ":changed]"
+			})
+		}
+		return aRedacted
+	}
+	type slotName struct {
+		ruleID, name string
+		n            int
+	}
+	named := func(text string, spans []redactedSlot) []slotName {
+		names, seen := make([]slotName, len(spans)), make(map[slotName]int)
+		for i, sp := range spans {
+			name := slotName{ruleID: sp.ruleID, name: slotNameRe.FindString(text[max(0, sp.start-64):sp.start])}
+			if name.name != "" {
+				seen[name]++
+				name.n = seen[name]
+				names[i] = name
+			}
+		}
+		return names
+	}
+	bNames, aNames := named(bRedacted, bSpans), named(aRedacted, aSpans)
+	byName, byRule := make(map[slotName]string), make(map[string][]string)
+	for i, sp := range bSpans {
+		if bNames[i].name != "" {
+			byName[bNames[i]] = sp.rawValue
+		}
+		byRule[sp.ruleID] = append(byRule[sp.ruleID], sp.rawValue)
 	}
 
 	changed := make([]bool, len(aSpans))
@@ -709,12 +822,14 @@ func scrubTextStringPair(resource, path, before, after string, around surroundin
 	for i, sp := range aSpans {
 		idx := seenRule[sp.ruleID]
 		seenRule[sp.ruleID]++
-		if idx < len(bByRule[sp.ruleID]) {
+		old, ok := byName[aNames[i]]
+		if !ok && idx < len(byRule[sp.ruleID]) {
+			old, ok = byRule[sp.ruleID][idx], true
+		}
+		if ok {
 			matched[i] = true
-			if bByRule[sp.ruleID][idx] != sp.rawValue {
-				changed[i] = true
-				anyChanged = true
-			}
+			changed[i] = old != sp.rawValue && !sp.isKey
+			anyChanged = anyChanged || changed[i]
 		}
 	}
 
@@ -725,7 +840,7 @@ func scrubTextStringPair(resource, path, before, after string, around surroundin
 
 	// If raw strings differed ONLY inside redacted tokens (e.g. a literal placeholder on before
 	// matched a redacted token on after), mark unmatched slots (or all slots) as changed.
-	if aOut == bRedacted && before != after {
+	if aOut == bRedacted {
 		markedUnmatched := false
 		for i := range aSpans {
 			if !matched[i] {
@@ -740,8 +855,7 @@ func scrubTextStringPair(resource, path, before, after string, around surroundin
 		}
 		aOut = applyChangedMarkers(aRedacted, aSpans, changed)
 	}
-
-	return bRedacted, aOut
+	return aOut
 }
 
 func applyChangedMarkers(redacted string, spans []redactedSlot, changed []bool) string {
@@ -765,98 +879,98 @@ func scanAndRedactStringSlots(resource, path, input string, rep *Report) (string
 	}
 	out := input
 	var spans []redactedSlot
-
-	for _, rule := range defaultSecretRules {
-		var repls []rawReplacement
-		switch {
-		case rule.find != nil:
-			repls = rule.find(out)
-		case rule.valueGroup == 0:
-			matches := rule.re.FindAllStringIndex(out, -1)
-			for _, loc := range matches {
-				repls = append(repls, rawReplacement{start: loc[0], end: loc[1]})
-			}
-		default:
-			indices := rule.re.FindAllStringSubmatchIndex(out, -1)
-			for _, loc := range indices {
-				gStart, gEnd := loc[rule.valueGroup*2], loc[rule.valueGroup*2+1]
-				if gStart < 0 || gEnd < 0 {
-					continue
-				}
-				candidate := out[gStart:gEnd]
-				if isPlaceholder(candidate) {
-					continue
-				}
-				// Require either high entropy or a non-trivial length to cut false positives on docs/labels.
-				if len(candidate) < 12 && shannonEntropy(candidate) < 3.0 {
-					continue
-				}
-				repls = append(repls, rawReplacement{start: gStart, end: gEnd})
-			}
-		}
-
+	apply := func(ruleID string, repls []rawReplacement) {
 		if len(repls) == 0 {
-			continue
+			return
 		}
-
-		placeholder := fmt.Sprintf("[REDACTED:%s]", rule.id)
-		var b strings.Builder
-		newSpans := make([]redactedSlot, 0, len(spans)+len(repls))
-		delta := 0
-		si := 0
-		last := 0
-
-		for _, r := range repls {
-			for si < len(spans) && spans[si].end <= r.start {
-				sp := spans[si]
-				sp.start += delta
-				sp.end += delta
-				newSpans = append(newSpans, sp)
-				si++
-			}
-			// A match may cover values an earlier rule already redacted. Restore them in the raw
-			// value, or a secret that changed only in that part would compare as unchanged.
-			var raw strings.Builder
-			rawFrom := r.start
-			for si < len(spans) && spans[si].start < r.end {
-				raw.WriteString(out[rawFrom:spans[si].start])
-				raw.WriteString(spans[si].rawValue)
-				rawFrom = spans[si].end
-				si++
-			}
-			raw.WriteString(out[rawFrom:r.end])
-			b.WriteString(out[last:r.start])
-			newStart := b.Len()
-			b.WriteString(placeholder)
-			newEnd := b.Len()
-			newSpans = append(newSpans, redactedSlot{
-				start:    newStart,
-				end:      newEnd,
-				ruleID:   rule.id,
-				rawValue: raw.String(),
-			})
-			delta += len(placeholder) - (r.end - r.start)
-			last = r.end
-		}
-		b.WriteString(out[last:])
-		for si < len(spans) {
-			sp := spans[si]
-			sp.start += delta
-			sp.end += delta
-			newSpans = append(newSpans, sp)
-			si++
-		}
-
-		out = b.String()
-		spans = newSpans
+		out, spans = replaceSlots(out, spans, repls, ruleID, nil)
 		rep.SecondaryRedactions += len(repls)
-		rep.Findings = append(rep.Findings, Finding{Resource: resource, Path: path, RuleID: rule.id})
+		rep.Findings = append(rep.Findings, Finding{Resource: resource, Path: path, RuleID: ruleID})
 	}
 
+	key := keyFromContext(resource, path)
+	apply("encoded-secret", findEncodedSecrets(out, key, rep))
+	for _, rule := range defaultSecretRules {
+		apply(rule.id, rule.matches(out))
+	}
+	apply("random-token", findRandomTokens(out, key))
+
+	for _, sp := range spans {
+		rep.known.addText(sp.rawValue)
+	}
 	return out, spans
 }
 
+// matches returns the spans of the secrets that a rule finds.
+func (rule *secretRule) matches(input string) []rawReplacement {
+	if rule.find != nil {
+		return rule.find(input)
+	}
+	var repls []rawReplacement
+	if !containsAny(input, rule.hints) {
+		return nil
+	}
+	for _, loc := range rule.re.FindAllStringIndex(input, -1) {
+		repls = append(repls, rawReplacement{start: loc[0], end: loc[1]})
+	}
+	return repls
+}
+
+// replaceSlots replaces repls in a text whose spans were replaced before, and returns the new text and
+// all of its spans. label returns what the marker says for a secret whose span ends at end, if that is
+// not the ID of the rule.
+func replaceSlots(out string, spans []redactedSlot, repls []rawReplacement, ruleID string, label func(raw string, end int) string) (string, []redactedSlot) {
+	if len(repls) == 0 {
+		return out, spans
+	}
+	var b strings.Builder
+	newSpans := make([]redactedSlot, 0, len(spans)+len(repls))
+	si, last := 0, 0
+	keep := func(to int) { // copies the text up to to, and the spans in it
+		for ; si < len(spans) && spans[si].end <= to; si++ {
+			sp := spans[si]
+			delta := b.Len() - last
+			sp.start += delta
+			sp.end += delta
+			newSpans = append(newSpans, sp)
+		}
+		b.WriteString(out[last:to])
+		last = to
+	}
+	for _, r := range repls {
+		keep(r.start)
+		// A match may cover values an earlier rule already redacted. Restore them in the raw
+		// value, or a secret that changed only in that part would compare as unchanged.
+		var raw strings.Builder
+		rawFrom := r.start
+		for si < len(spans) && spans[si].start < r.end {
+			raw.WriteString(out[rawFrom:max(rawFrom, spans[si].start)])
+			raw.WriteString(spans[si].rawValue)
+			rawFrom = spans[si].end
+			si++
+		}
+		raw.WriteString(out[rawFrom:r.end])
+		slot := redactedSlot{start: b.Len(), ruleID: ruleID, rawValue: raw.String()}
+		name := ruleID
+		if label != nil {
+			name = label(slot.rawValue, r.end)
+			slot.isKey = name != ruleID
+		}
+		b.WriteString("[REDACTED:" + name + "]")
+		slot.end = b.Len()
+		newSpans = append(newSpans, slot)
+		last = r.end
+	}
+	keep(len(out))
+	return b.String(), newSpans
+}
+
+var portAndPathRe = regexp.MustCompile(`^\d{1,5}[/?#,]`)
+
 func findConnectionStringCredentials(input string) []rawReplacement {
+	if !strings.Contains(input, "@") {
+		return nil
+	}
 	indices := connStringCredRe.FindAllStringSubmatchIndex(input, -1)
 	var markers [][]int
 	if len(indices) > 0 {
@@ -880,7 +994,8 @@ func findConnectionStringCredentials(input string) []rawReplacement {
 			continue
 		}
 		candidate := input[pStart:pEnd]
-		if isPlaceholder(candidate) {
+		// http://host:8080/path@v1 has a port, and http://host:8080 a@b no user either.
+		if isPlaceholder(candidate) || portAndPathRe.MatchString(candidate) {
 			continue
 		}
 		repls = append(repls, rawReplacement{start: pStart, end: pEnd})
@@ -992,9 +1107,20 @@ func findInlineSecretAssignments(input string) []rawReplacement {
 		if minStart-sepEnd > maxReferenceLen {
 			continue
 		}
+		// "$DB_PW: x" refers to a secret, but "$pw = x" sets it.
+		if keyStart > 0 && input[keyStart-1] == '$' && strings.HasPrefix(strings.TrimLeft(input[keyEnd:sepEnd], " "), ":") {
+			continue
+		}
+		// ${API_KEY:?message} and gcloud ... --secret=name hold no secret.
+		if strings.HasSuffix(input[:keyStart], "${") && strings.HasPrefix(input[keyEnd:], ":?") || isGcloudSecretName(input, keyStart, keyEnd) {
+			continue
+		}
 		keyName := input[keyStart:keyEnd]
+		weak := false
 		if !isSecretKey(keyName) {
-			if keyName = elementKey(keyName); !isSecretKey(keyName) || !beginsList(input, keyEnd, sepEnd) {
+			if element := elementKey(keyName); isSecretKey(element) && beginsList(input, keyEnd, sepEnd) {
+				keyName = element
+			} else if weak = isWeakName(keyName); !weak {
 				continue
 			}
 		}
@@ -1008,7 +1134,12 @@ func findInlineSecretAssignments(input string) []rawReplacement {
 			continue
 		}
 		candidate := input[valStart:valEnd]
-		if !isSecretKeyValueCandidate(keyName, candidate) {
+		if !isSecretKeyValueCandidate(keyName, candidate) || weak && !isWeakSecret(keyName, candidate) {
+			continue
+		}
+		// connect(password=password) passes a variable, and docker build --secret id=x the name of a file.
+		if candidate == keyName && valEnd < len(input) && strings.IndexByte("),", input[valEnd]) >= 0 ||
+			strings.HasPrefix(candidate, "id=") && strings.HasSuffix(input[:keyEnd], "--secret") {
 			continue
 		}
 		if valStart < minStart {
@@ -1019,6 +1150,17 @@ func findInlineSecretAssignments(input string) []rawReplacement {
 		minStart = valEnd
 	}
 	return repls
+}
+
+// isExistingSecret reports whether a key names a secret in the cluster, as existingSecretPasswordKey does.
+func isExistingSecret(tokens []string) bool {
+	i := slices.Index(tokens, "existing")
+	return i >= 0 && i+1 < len(tokens) && (tokens[i+1] == "secret" || tokens[i+1] == "secrets")
+}
+
+func isGcloudSecretName(input string, start, end int) bool {
+	name := strings.TrimLeft(input[start:end], "-")
+	return name == "secret" && strings.HasSuffix(input[:end], "--secret") && strings.Contains(input[strings.LastIndexByte(input[:start], '\n')+1:start], "gcloud ")
 }
 
 // assignedValueSpan returns the span of the value behind the separator that ends at pos. The name of the
@@ -1373,12 +1515,24 @@ func keyFromContext(resource, path string) string {
 	if list := listIndexRe.ReplaceAllString(path, ""); list != path {
 		return elementKey(keyFromContext(resource, list))
 	}
-	if isValueField(key) {
+	if isValueField(key) || isContentField(key) {
 		if name := keyFromContext(resource, parent); isSecretKey(name) {
 			return name
 		}
 	}
-	if inSecretMap(resource, parent, key) {
+	if parent == "" && isResourceValue(key) {
+		if name := resourceName(resource); name != "" {
+			return name
+		}
+	}
+	// { encryption = { key = "hunter2" } }. In { secret = { key = "password" } } it is a reference.
+	if strings.EqualFold(key, "key") && parent != "" {
+		_, owner := splitPath(resource, listIndexRe.ReplaceAllString(parent, ""))
+		if tokens := splitKeyTokens(owner); len(tokens) > 0 && !isSecretKey(owner) && tokens[len(tokens)-1] != "ref" {
+			return owner + "_key"
+		}
+	}
+	if inNamedMap(resource, parent, key) {
 		return "secret"
 	}
 	return key
@@ -1436,6 +1590,7 @@ var (
 		"sharedsecret": {}, "signingkey": {}, "encryptionkey": {}, "masterkey": {},
 		"passkey": {}, "credential": {}, "credentials": {}, "creds": {},
 		"authorization": {},
+		"passcode":      {}, "psk": {}, "pw": {}, "mnemonic": {}, "bindpw": {},
 		// A personal access token, as in GH_PAT.
 		"pat": {},
 	}
@@ -1444,14 +1599,8 @@ var (
 		"encryption": {}, "decryption": {}, "master": {}, "auth": {}, "client": {},
 		"hmac": {}, "aes": {}, "license": {}, "webhook": {}, "session": {},
 		"account": {}, "pass": {}, "jwt": {}, "fernet": {}, "app": {}, "application": {},
-	}
-	secretPassCompoundPrefixes = map[string]struct{}{
-		"db": {}, "database": {}, "user": {}, "admin": {}, "root": {},
-		"master": {}, "redis": {}, "smtp": {}, "proxy": {}, "auth": {},
-		"ldap": {}, "bind": {}, "mysql": {}, "postgres": {}, "pg": {},
-		"sql": {}, "mongo": {}, "ftp": {}, "ssh": {}, "http": {},
-		"basic": {}, "app": {}, "service": {}, "client": {}, "vault": {},
-		"default": {}, "mail": {}, "email": {},
+		"preshared": {}, "shared": {}, "psk": {}, "sdk": {}, "subscription": {}, "function": {}, "functions": {}, "gossip": {},
+		"write": {}, "ingest": {}, "ingestion": {}, "consumer": {}, "security": {}, "unseal": {}, "recovery": {}, "cookie": {},
 	}
 )
 
@@ -1460,7 +1609,7 @@ func isSecretKey(key string) bool {
 	if len(tokens) == 0 {
 		return false
 	}
-	if _, skip := nonSecretKeyPrefixes[tokens[0]]; skip {
+	if _, skip := nonSecretKeyPrefixes[tokens[0]]; skip || isExistingSecret(tokens) {
 		return false
 	}
 	if len(tokens) >= 2 {
@@ -1468,23 +1617,43 @@ func isSecretKey(key string) bool {
 			tokens = tokens[:len(tokens)-1]
 		}
 	}
+	tokens = withoutQualifiers(tokens)
 	n := len(tokens)
 	last := tokens[n-1]
 	if _, ok := directSecretTailTokens[last]; ok {
 		return true
 	}
+	for _, word := range gluedSecretTails {
+		if strings.HasSuffix(last, word) && !strings.HasPrefix(last, "no") {
+			return true
+		}
+	}
+	if last == "pass" {
+		// proxy_pass and fastcgi_pass are the upstreams of nginx, and the others count something.
+		if n == 1 {
+			return true
+		}
+		switch tokens[n-2] {
+		case "fastcgi", "uwsgi", "scgi", "grpc", "memcached", "by", "first", "second", "single", "multi", "boarding", "band":
+			return false
+		}
+		return true
+	}
 	if n >= 2 {
 		prev := tokens[n-2]
+		if prev == "pass" && last == "phrase" || prev == "erlang" && last == "cookie" {
+			return true
+		}
+		// The ID of the root token is the token.
+		if last == "id" && prev == "token" && n >= 3 && tokens[n-3] == "root" {
+			return true
+		}
 		if last == "key" {
 			// A storage_key is often the path of an object, but AZURE_STORAGE_KEY opens the account.
 			if prev == "storage" && n >= 3 && tokens[n-3] == "azure" {
 				return true
 			}
 			_, ok := secretKeyCompoundPrefixes[prev]
-			return ok
-		}
-		if last == "pass" {
-			_, ok := secretPassCompoundPrefixes[prev]
 			return ok
 		}
 		if last == "auth" && (prev == "basic" || prev == "rediscli") {
@@ -1498,20 +1667,148 @@ func isSecretKey(key string) bool {
 	return false
 }
 
+// gluedSecretTails are the ends of names that are written as one word, such as masteruserpassword.
+var gluedSecretTails = []string{
+	"password", "passwd", "passphrase", "passcode", "pwd", "apikey", "secretkey", "privatekey", "accesskey", "authtoken", "accesstoken", "apitoken",
+	"clientsecret", "storepass", "keypass", "requirepass", "sshpass", "bindpw", "authtok", "presharedkey",
+}
+
+// nameQualifiers are words behind the name of a secret that say which one it is, as in DB_PASSWORD_PROD.
+var nameQualifiers = func() map[string]struct{} {
+	words := make(map[string]struct{})
+	for _, word := range strings.Split(qualifierPattern, "|") {
+		words[word] = struct{}{}
+	}
+	return words
+}()
+
+// withoutQualifiers removes the numbers and qualifiers at the end of a name: password2, db_password_old.
+func withoutQualifiers(tokens []string) []string {
+	for n := len(tokens); n > 0; n = len(tokens) {
+		last := tokens[n-1]
+		_, qualifies := nameQualifiers[last]
+		if stem := strings.TrimRight(last, "0123456789"); n > 1 && (qualifies || (stem == "" || stem == "v") && len(last) <= len(stem)+2) {
+			tokens = tokens[:n-1]
+			continue
+		} else if _, ok := directSecretTailTokens[stem]; ok && stem != last {
+			return append(tokens[:n-1:n-1], stem)
+		}
+		break
+	}
+	return tokens
+}
+
+// isWeakName reports whether a name may belong to a secret, if its value looks like one.
+func isWeakName(key string) bool {
+	if isDescribingField(key) && !isSecretID(key) {
+		return false
+	}
+	return hintOf(key) == saysMaybe || isSecretID(key) || strings.HasSuffix(strings.ToLower(key), "auth_users")
+}
+
+// isSecretID reports whether key is the secret_id of a Vault AppRole, which is a password.
+func isSecretID(key string) bool {
+	tokens := splitKeyTokens(key)
+	n := len(tokens)
+	return n >= 2 && tokens[n-1] == "id" && tokens[n-2] == "secret"
+}
+
+// isWeakSecret reports whether val is a secret although its name only says that it may be one, such as
+// service_key, auth or cookie.
+func isWeakSecret(key, val string) bool {
+	if len(val) < 6 || len(val) > maxKnownLen || !isWeakName(key) || !isSecretKeyValueCandidate(key, val) || secretWordRe.MatchString(val) {
+		return false
+	}
+	isRandom := uuidRe.MatchString(val) || looksRandom(strings.TrimRight(val, "="), true)
+	if isSecretID(key) {
+		return isRandom
+	}
+	tokens := splitKeyTokens(key)
+	last := tokens[len(tokens)-1]
+	if last == "users" || last == "auth" || last == "login" || last == "credential" {
+		if m := userAndPasswordRe.FindStringSubmatch(val); m != nil {
+			return true
+		}
+	}
+	if strings.ContainsAny(val, " \t\r\n") || strings.Contains(val, "://") || strings.HasPrefix(val, "/") || hostNameRe.MatchString(val) {
+		return false
+	}
+	switch last {
+	case "auth", "cookie", "salt", "encrypt", "pepper", "seed":
+		return isRandom || looksLikePassword(val) || isDistinctive(val)
+	case "key", "keys":
+		return isRandom || len(tokens) >= 2 && !strings.ContainsAny(val, "/.:") && looksLikePassword(val)
+	}
+	return isRandom
+}
+
+var (
+	// userAndPasswordRe matches neo4j/password and user:password, but not a port or a path.
+	userAndPasswordRe = regexp.MustCompile(`^[A-Za-z][\w.@-]*[:/]([^\s/:]*[^\s/:a-z][^\s/:]{4,})$`)
+	// secretWordRe matches values that only name something: a file or an environment variable.
+	secretWordRe = regexp.MustCompile(`^(?:[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+|[\w./-]+\.(?:pem|key|crt|cer|json|ya?ml|txt|conf|env|p12|pfx|jks|cookie))$`)
+)
+
 func isSecretKeyValueCandidate(key, val string) bool {
 	trimmed := strings.TrimSpace(val)
 	if trimmed == "" || isPlaceholder(trimmed) || secretRefRe.MatchString(trimmed) || redactedConnStringRe.MatchString(trimmed) {
 		return false
 	}
 	switch strings.ToLower(trimmed) {
-	case "true", "false", "null", "nil", "none":
+	case "true", "false", "null", "nil", "none", "convertto-securestring",
+		// The permission of a workflow (id-token: write) and the unit of a lifetime.
+		"read", "write", "seconds", "minutes", "hours", "days", "required", "optional", "enabled", "disabled":
 		return false
 	}
-	if strings.EqualFold(strings.TrimSpace(key), "pwd") && strings.HasPrefix(trimmed, "/") {
+	if codeRefRe.MatchString(trimmed) || yamlRefRe.MatchString(trimmed) {
+		return false
+	}
+	// Another name of the secret: DB_PASSWORD, or users.session_token.
+	if constantRe.MatchString(trimmed) && isSecretKey(trimmed) || fieldRefRe.MatchString(trimmed) && isSecretKey(trimmed[strings.LastIndexByte(trimmed, '.')+1:]) {
+		return false
+	}
+	key = strings.TrimSpace(key)
+	if namesOther(key, trimmed) {
+		return false
+	}
+	// An annotation such as nginx.ingress.kubernetes.io/auth-secret: namespace/name.
+	if annotationRe.MatchString(key) && objectPathRe.MatchString(trimmed) {
+		return false
+	}
+	// The working directory of a shell, and the upstream of nginx (proxy_pass http://app).
+	if strings.EqualFold(key, "pwd") && workingDirRe.MatchString(trimmed) || isUpstream(key, trimmed) {
+		return false
+	}
+	if strings.EqualFold(key, "authorization") && isAuthorizationType(trimmed) {
 		return false
 	}
 	return true
 }
+
+// namesOther reports whether the value of a key is the name of a file, of an entry in a secret or of a
+// variable: { secretKey = "tls.key" }, { userPasswordKey = "app-password" }, { "x-api-key": apiKey }.
+func namesOther(key, val string) bool {
+	if fileNameRe.MatchString(val) {
+		return true
+	}
+	tokens := splitKeyTokens(key)
+	if n := len(tokens); n >= 2 && tokens[n-1] == "key" && tokens[n-2] != "api" && kebabRe.MatchString(val) && isSecretKey(val) {
+		return true
+	}
+	words := splitKeyTokens(val)
+	n := len(tokens) - len(words)
+	return len(words) >= 2 && n >= 0 && slices.Equal(tokens[n:], words)
+}
+
+// isUpstream reports whether a value is the address behind proxy_pass or proxyPass.
+func isUpstream(key, val string) bool {
+	tokens := splitKeyTokens(key)
+	n := len(tokens)
+	return n >= 2 && tokens[n-1] == "pass" && tokens[n-2] == "proxy" && strings.Contains(val, "://")
+}
+
+// workingDirRe matches a path such as /srv/app, but not a password that begins with "/".
+var workingDirRe = regexp.MustCompile(`^/(?:[a-z0-9_.-]+(?:/|$))*$`)
 
 func tryParseJSONBlob(s string) (any, bool) {
 	trimmed := strings.TrimSpace(s)
@@ -1554,12 +1851,40 @@ func tryParseYAMLBlob(s string) ([]any, bool) {
 	if !strings.Contains(s, "\n") || !strings.Contains(s, ":") {
 		return nil, false
 	}
-	return ParseYAMLDocs(s)
+	docs, ok := parseYAMLDocs(s, true)
+	if ok && slices.ContainsFunc(docs, hasCommandKeys) {
+		return nil, false
+	}
+	return docs, ok
 }
+
+// hasCommandKeys reports whether a document is a shell script that YAML can read as well, because of a
+// line such as curl -H "Accept: text/plain". The keys of real documents are no commands.
+func hasCommandKeys(doc any) bool {
+	switch doc := doc.(type) {
+	case map[string]any:
+		for k, v := range doc {
+			if commandKeyRe.MatchString(k) || hasCommandKeys(v) {
+				return true
+			}
+		}
+	case []any:
+		return slices.ContainsFunc(doc, hasCommandKeys)
+	}
+	return false
+}
+
+var commandKeyRe = regexp.MustCompile(`^[^\s]+\s.*(?:["'|;&$` + "`" + `]|\s--?[A-Za-z])`)
 
 // ParseYAMLDocs decodes the non-empty documents of a YAML stream. It returns false unless there is
 // at least one and all of them are maps or lists.
 func ParseYAMLDocs(s string) ([]any, bool) {
+	return parseYAMLDocs(s, false)
+}
+
+// parseYAMLDocs is ParseYAMLDocs. With markRefs, !Ref x becomes ${x}, so that it is taken for the
+// reference it is.
+func parseYAMLDocs(s string, markRefs bool) ([]any, bool) {
 	dec := yaml.NewDecoder(strings.NewReader(s))
 	var docs []any
 	for {
@@ -1571,7 +1896,14 @@ func ParseYAMLDocs(s string) ([]any, bool) {
 		if err != nil {
 			return nil, false
 		}
+		// yaml.v3 describes every pair of equal keys in its error, which takes gigabytes if there are many.
+		if hasDuplicateKeys(&node) || nestsTooDeep(&node, 0) {
+			return nil, false
+		}
 		keepInexactNumbers(&node)
+		if markRefs {
+			markReferences(&node)
+		}
 		var doc any
 		if err := node.Decode(&doc); err != nil {
 			return nil, false
@@ -1595,6 +1927,36 @@ func keepInexactNumbers(n *yaml.Node) {
 	for _, c := range n.Content {
 		keepInexactNumbers(c)
 	}
+}
+
+// nestsTooDeep reports whether a node has more than maxYAMLNesting levels.
+func nestsTooDeep(n *yaml.Node, depth int) bool {
+	return depth > maxYAMLNesting || slices.ContainsFunc(n.Content, func(c *yaml.Node) bool { return nestsTooDeep(c, depth+1) })
+}
+
+// hasDuplicateKeys reports whether a map in a node has a key twice.
+func hasDuplicateKeys(n *yaml.Node) bool {
+	if n.Kind == yaml.MappingNode {
+		type key struct{ tag, value string }
+		seen := make(map[key]struct{}, len(n.Content)/2)
+		for i := 0; i+1 < len(n.Content); i += 2 {
+			k := n.Content[i]
+			if k.Kind != yaml.ScalarNode || k.ShortTag() == "!!merge" {
+				continue
+			}
+			id := key{k.ShortTag(), k.Value}
+			if _, dup := seen[id]; dup {
+				return true
+			}
+			seen[id] = struct{}{}
+		}
+	}
+	for _, c := range n.Content {
+		if hasDuplicateKeys(c) {
+			return true
+		}
+	}
+	return false
 }
 
 func marshalYAMLDocs(docs []any) (string, error) {
@@ -1691,24 +2053,6 @@ func HasMarker(s string) bool {
 // every value.
 func HasRedaction(s string) bool {
 	return strings.Contains(s, "[REDACTED:") || strings.Contains(s, "[SENSITIVE")
-}
-
-func shannonEntropy(s string) float64 {
-	nRunes := utf8.RuneCountInString(s)
-	if nRunes == 0 {
-		return 0
-	}
-	freq := make(map[rune]int)
-	for _, r := range s {
-		freq[r]++
-	}
-	var ent float64
-	n := float64(nRunes)
-	for _, c := range freq {
-		p := float64(c) / n
-		ent -= p * math.Log2(p)
-	}
-	return ent
 }
 
 func redactPair(before, after any) (any, any) {

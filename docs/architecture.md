@@ -18,7 +18,7 @@ The core architectural split is a **Zero-Secret-Egress trust boundary**:
 [Local CLI — Apache-2.0]
    ├── 1. pkg/plan     Load JSON plan (drops variables, configuration, prior_state, planned_values)
    ├── 2. pkg/scrub    Fail-closed union masking (before_sensitive ∪ after_sensitive)
-   │                   + secondary regex/entropy secret scanner
+   │                   + scanner for unmarked secrets
    │                   + optional --paranoid structure-only leaf redaction
    ├── 3. pkg/semantic Canonicalize & diff embedded string blobs (JSON, HCL, YAML, text)
    │                   + HCL enclosing block path headers

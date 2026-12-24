@@ -18,6 +18,12 @@ import (
 // secretOptions are the last words of long options with a secret, besides the names isSecretKey knows.
 var secretOptions = map[string]struct{}{
 	"pass": {}, "passin": {}, "passout": {}, "storepass": {}, "keypass": {}, "requirepass": {}, "masterauth": {},
+	"bearer": {}, "pw": {}, "psk": {}, "authkey": {}, "bindpw": {}, "srcstorepass": {}, "deststorepass": {}, "destkeypass": {},
+}
+
+// secretOptionNames are whole names of options with a secret, whose last word says nothing on its own.
+var secretOptionNames = map[string]struct{}{
+	"auth": {}, "certificate-key": {}, "unseal-key": {}, "admin-secret": {}, "from-token": {}, "join-token": {},
 }
 
 // A shortOption is an option that means a secret for some commands only.
@@ -38,6 +44,13 @@ var shortOptions = [...]shortOption{
 	{commands: []string{"mysql*", "mariadb*"}, option: regexp.MustCompile(`^-p`), attached: true},
 	{commands: []string{"docker", "podman", "nerdctl", "buildah", "skopeo", "helm", "oras", "crane", "az", "oc"}, option: regexp.MustCompile(`^-p=?`), afterLogin: true},
 	{commands: []string{"redis-cli"}, option: regexp.MustCompile(`^-a`)},
+	{commands: []string{"zip", "unzip", "zipcloak", "sqlcmd", "bcp", "isql", "osql"}, option: regexp.MustCompile(`^-P`)},
+	{commands: []string{"7z", "7za", "7zz", "unrar", "rar"}, option: regexp.MustCompile(`^-(?:p|hp)`), attached: true},
+	{commands: []string{"cqlsh"}, option: regexp.MustCompile(`^-p`)},
+	{commands: []string{"plink", "pscp", "psftp"}, option: regexp.MustCompile(`^-pw`)},
+	{commands: []string{"mosquitto_pub", "mosquitto_sub", "mosquitto_rr"}, option: regexp.MustCompile(`^-P`)},
+	{commands: []string{"ssh-keygen"}, option: regexp.MustCompile(`^-[NP]`)},
+	{commands: []string{"openssl"}, option: regexp.MustCompile(`^-(?:k|K)$`)},
 	{commands: []string{"mongo*"}, option: regexp.MustCompile(`^-p`)},
 	{commands: []string{"ldap*"}, option: regexp.MustCompile(`^-x?w`)},
 }
@@ -84,7 +97,8 @@ func isSecretOption(name string) bool {
 		return false
 	}
 	_, ok := secretOptions[tokens[len(tokens)-1]]
-	return ok
+	_, whole := secretOptionNames[strings.Join(tokens, "-")]
+	return ok || whole
 }
 
 // isMissingValue reports whether arg can't be the value of the option before it, because it is an option
@@ -124,14 +138,16 @@ func withoutQuotes(s string, start, end int) (int, int) {
 type commandLine struct {
 	seen      [len(shortOptions)]bool // whose commands stand in the arguments so far
 	login     bool
-	isCommand bool // whether the last argument was one of these commands
-	expects   int  // what the next argument is
+	isCommand bool   // whether the last argument was one of these commands
+	expects   int    // what the next argument is
+	name      string // the last option, if it may hold a secret
 }
 
 const (
 	expectsNothing = iota
 	expectsSecret
 	expectsUser
+	expectsMaybe
 )
 
 // next returns the span of the secret in the next argument, which is empty if there is none.
@@ -148,12 +164,21 @@ func (c *commandLine) next(arg string) (start, end int) {
 		}
 		c.login = c.login || arg == "login"
 	}
+	if hasValue && (expects == expectsMaybe && !isWeakSecret(c.name, arg) || expects == expectsSecret && strings.HasPrefix(arg, "id=")) {
+		return 0, 0
+	}
 	if hasValue {
 		return secretSpan(arg, 0, expects == expectsUser)
 	}
-	if m := longOptionRe.FindStringSubmatch(arg); m != nil && isSecretOption(m[1]) {
-		c.expects = expectsSecret
-		return 0, 0
+	if m := longOptionRe.FindStringSubmatch(arg); m != nil {
+		if isSecretOption(m[1]) {
+			c.expects = expectsSecret
+			return 0, 0
+		}
+		if len(m[1]) > 1 && isWeakName(m[1]) {
+			c.expects, c.name = expectsMaybe, m[1]
+			return 0, 0
+		}
 	}
 	for i, o := range shortOptions {
 		if !c.seen[i] || o.afterLogin && !c.login {
@@ -197,6 +222,19 @@ func secretArguments(resource, path string, args []any, line commandLine, opts O
 		return nil
 	}
 	var secrets map[int]rawReplacement
+	if len(args) > 1 {
+		words := make([]string, len(args))
+		for i, arg := range args {
+			if isSecretScalar(arg) {
+				words[i] = fmt.Sprint(arg)
+			}
+		}
+		secrets = argumentFormats(words)
+		// ["DB_PASSWORD", "hunter2"]
+		if len(words) == 2 && isSecretKey(words[0]) && !strings.HasPrefix(words[0], "-") && isArgumentValue("", words[1]) && isSecretKeyValueCandidate(words[0], words[1]) {
+			return map[int]rawReplacement{1: {end: len(words[1])}}
+		}
+	}
 	for i, arg := range args {
 		if !isSecretScalar(arg) {
 			line.expects = expectsNothing
@@ -251,7 +289,9 @@ func scrubArgumentPair(resource, path string, before, after any, bSecret, aSecre
 func findSecretArguments(input string) []rawReplacement {
 	s := argumentScan{input: input, done: make(map[int]bool), budget: 4*len(input) + 1<<16}
 	for _, loc := range optionRe.FindAllStringSubmatchIndex(input, -1) {
-		if !isSecretOption(input[loc[4]:loc[5]]) {
+		name := input[loc[4]:loc[5]]
+		isStrong := isSecretOption(name)
+		if !isStrong && !isWeakName(name) || isGcloudSecretName(input, loc[4], loc[5]) {
 			continue
 		}
 		start, end := loc[2], loc[3]
@@ -266,7 +306,7 @@ func findSecretArguments(input string) []rawReplacement {
 			continue
 		}
 		start, end, _ = argumentAt(input, pos)
-		if arg := input[start:end]; !isMissingValue(arg) {
+		if arg := input[start:end]; !isMissingValue(arg) && !strings.HasPrefix(arg, "id=") && (isStrong || isWeakSecret(name, arg)) {
 			if from, to := secretSpan(arg, 0, false); to > from {
 				s.repls = append(s.repls, rawReplacement{start: start + from, end: start + to})
 			}

@@ -684,3 +684,18 @@ func TestDiffChangeDoesNotEscapeHTML(t *testing.T) {
 		t.Errorf("rules[0]: %s", d.UnifiedDiff)
 	}
 }
+
+// TestDiffChangeDeepNesting checks that deeply nested text does not exhaust the stack or the memory.
+func TestDiffChangeDeepNesting(t *testing.T) {
+	for name, text := range map[string]string{
+		"lists in HCL":  "a = " + strings.Repeat("[", 200_000),
+		"blocks in HCL": strings.Repeat("a {\n", 20_000) + strings.Repeat("}\n", 20_000),
+		"maps in YAML":  "a: " + strings.Repeat("{a: ", 9000) + "1" + strings.Repeat("}", 9000) + "\n",
+	} {
+		before, after := map[string]any{"text": text}, map[string]any{"text": text + "\n# changed"}
+		diffs := DiffChange(plan.Change{Actions: []string{"update"}, Before: before, After: after})
+		if d := findDiffByPath(t, diffs, "text"); d.Format != "text" {
+			t.Errorf("%s: compared as %s", name, d.Format)
+		}
+	}
+}
