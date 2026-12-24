@@ -23,14 +23,19 @@ var (
 )
 
 // elementKey returns the name that the elements of the list key have: api_key for api_keys. A list with
-// a name such as pull_secrets mostly holds the names of secrets, so that name stays as it is.
+// a name such as secrets or pull_secrets mostly holds the names of secrets, so that name stays as it is.
 func elementKey(key string) string {
 	singular := strings.TrimRight(key, "sS")
 	if len(singular) != len(key)-1 || isSecretKey(key) || !isSecretKey(singular) {
 		return key
 	}
 	if tokens := splitKeyTokens(singular); tokens[len(tokens)-1] == "secret" {
-		return key
+		if len(tokens) == 1 {
+			return key
+		}
+		if _, elsewhere := secretsElsewhere[tokens[len(tokens)-2]]; elsewhere {
+			return key
+		}
 	}
 	return singular
 }

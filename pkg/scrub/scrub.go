@@ -31,6 +31,9 @@ type Options struct {
 	Paranoid bool
 	// DisableSecondaryScanner skips regex/entropy secret detection on non-sensitive fields.
 	DisableSecondaryScanner bool
+
+	// around belongs to the value that is scrubbed, not to the ones inside it.
+	around surroundings
 }
 
 // Finding records where scrubbing occurred (never the secret value itself).
@@ -72,7 +75,7 @@ const (
 	bracketPair = `[A-Za-z_][\w.-]*(?:\s+[:=]|[:=]>?(?:$|[\s"'{\[]))`
 
 	// secretName and secretSep are the name and the separator in inlineSecretKeyRe.
-	secretName = `[A-Za-z0-9_.-]*?(?:passwords?|passwds?|passphrases?|pwds?|pass|secret|tokens?|secret[_-]?key[_-]?base|keys?|credentials?|creds|pat|(?:basic|rediscli)[_-]?auth)(?:[_-]?(?:value|val|string|str|data|text|plain|plaintext|raw|body|content|payload|hash|digest|b64|base64|hex|bytes|binary|pem|pkcs8|openssh))?`
+	secretName = `[A-Za-z0-9_.-]*?(?:passwords?|passwds?|passphrases?|pwds?|pass|secrets?|tokens?|secret[_-]?key[_-]?base|keys?|credentials?|creds|pat|(?:basic|rediscli)[_-]?auth)(?:[_-]?(?:value|val|string|str|data|text|plain|plaintext|raw|body|content|payload|hash|digest|b64|base64|hex|bytes|binary|pem|pkcs8|openssh))?`
 	secretSep  = `\s*[?+!]?[:=]\s*`
 )
 
@@ -188,6 +191,10 @@ var defaultSecretRules = []secretRule{
 	{
 		id:   "inline-secret-assignment",
 		find: findNamedSecretValues,
+	},
+	{
+		id:   "inline-secret-assignment",
+		find: findSecretMapValues,
 	},
 	{
 		id:   "inline-secret-assignment",
@@ -364,6 +371,7 @@ func scrubPairDepth(resource, path string, before, after, beforeSens, afterSens 
 			return redactPair(before, after)
 		}
 		bArgs, aArgs := secretArguments(resource, path, bs, opts), secretArguments(resource, path, as, opts)
+		opts.around = surroundings{}
 		n := max(len(bs), len(as))
 		var outB, outA []any
 		if bIsSlice {
@@ -487,6 +495,7 @@ func scrubLeafDepth(resource, path string, val any, opts Options, rep *Report, d
 	case []any:
 		out := make([]any, len(v))
 		args := secretArguments(resource, path, v, opts)
+		opts.around = surroundings{}
 		for i, cv := range v {
 			out[i] = scrubArgument(resource, fmt.Sprintf("%s[%d]", path, i), cv, args[i], opts, rep, depth)
 		}
@@ -1354,25 +1363,22 @@ func separatesMarkup(input string, start, pos int) bool {
 
 // keyFromContext returns the name of the value at path. For an element of a list it is the name of the
 // list. For a field such as value it is the name of the object or block around it, if that is a secret, as
-// in DB_PASSWORD = { value = "hunter2" }.
+// in DB_PASSWORD = { value = "hunter2" }. In a map such as passwords all names are names of secrets.
 func keyFromContext(resource, path string) string {
+	parent, key := splitPath(resource, path)
 	if path == "" {
-		if strings.HasPrefix(resource, "output.") {
-			return strings.TrimPrefix(resource, "output.")
-		}
-		return ""
+		return key
 	}
 	if list := listIndexRe.ReplaceAllString(path, ""); list != path {
 		return elementKey(keyFromContext(resource, list))
-	}
-	parent, key := "", path
-	if idx := strings.LastIndexByte(path, '.'); idx >= 0 {
-		parent, key = path[:idx], path[idx+1:]
 	}
 	if isValueField(key) {
 		if name := keyFromContext(resource, parent); isSecretKey(name) {
 			return name
 		}
+	}
+	if inSecretMap(resource, parent, key) {
+		return "secret"
 	}
 	return key
 }
