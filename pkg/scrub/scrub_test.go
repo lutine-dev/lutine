@@ -1228,3 +1228,74 @@ func TestScrubNumericSecrets(t *testing.T) {
 		t.Errorf("output = (%v -> %v)", out.Before, out.After)
 	}
 }
+
+func TestScrubYAMLMapsWithNonStringKeys(t *testing.T) {
+	const redacted, changed = "'[REDACTED:secret-key]'", "'[REDACTED:secret-key:changed]'"
+	for _, c := range []struct{ name, before, after, wantBefore, wantAfter string }{
+		{
+			"integer key",
+			"db:\n  password: first0\nusers:\n  1:\n    password: hunter2\n",
+			"db:\n  password: first0\nusers:\n  1:\n    password: hunter3\n",
+			"db:\n  password: " + redacted + "\nusers:\n  1:\n    password: " + redacted + "\n",
+			"db:\n  password: " + redacted + "\nusers:\n  1:\n    password: " + changed + "\n",
+		},
+		{
+			"boolean key",
+			"db:\n  password: first0\nusers:\n  true:\n    password: hunter2\n",
+			"db:\n  password: first0\nusers:\n  true:\n    password: hunter2\n",
+			"db:\n  password: " + redacted + "\nusers:\n  true:\n    password: " + redacted + "\n",
+			"db:\n  password: " + redacted + "\nusers:\n  true:\n    password: " + redacted + "\n",
+		},
+		{
+			"1 and \"1\" stay two keys", // yaml.v3 rejects them as duplicates unless they are spelled differently
+			"users:\n  0x1:\n    password: a\n  \"1\":\n    password: b\n",
+			"users:\n  0x1:\n    password: a\n  \"1\":\n    password: c\n",
+			"users:\n  1:\n    password: " + redacted + "\n  \"1\":\n    password: " + redacted + "\n",
+			"users:\n  1:\n    password: " + redacted + "\n  \"1\":\n    password: " + changed + "\n",
+		},
+		{
+			"key added next to string keys",
+			"users:\n  a:\n    password: hunter2\n",
+			"users:\n  a:\n    password: hunter3\n  1:\n    password: new\n",
+			"users:\n  a:\n    password: " + redacted + "\n",
+			"users:\n  1:\n    password: " + redacted + "\n  a:\n    password: " + changed + "\n",
+		},
+		{
+			"map replaced by a string",
+			"token: x\nusers:\n  1:\n    password: hunter2\n",
+			"token: x\nusers: none\n",
+			"token: " + redacted + "\nusers:\n  1:\n    password: " + redacted + "\n",
+			"token: " + redacted + "\nusers: none\n",
+		},
+		{
+			"map added",
+			"token: x\nusers: null\n",
+			"token: x\nusers:\n  1:\n    password: hunter2\n",
+			"token: " + redacted + "\nusers: null\n",
+			"token: " + redacted + "\nusers:\n  1:\n    password: " + redacted + "\n",
+		},
+		{
+			"map in a list",
+			"- 1:\n    password: hunter2\n  2: [80]\n",
+			"- 1:\n    password: hunter3\n  2: [81]\n",
+			"- 1:\n    password: " + redacted + "\n  2:\n    - 80\n",
+			"- 1:\n    password: " + changed + "\n  2:\n    - 81\n",
+		},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			before, after, _ := scrubNote(t, "values", c.before, c.after)
+			if before != c.wantBefore || after != c.wantAfter {
+				t.Errorf("got\n%s\n%s\nwant\n%s\n%s", before, after, c.wantBefore, c.wantAfter)
+			}
+		})
+	}
+
+	_, _, rep := scrubNote(t, "values", "a:\n  2: {token: x}\n  1: {token: y}\n  b: {token: z}\n", "")
+	var paths []string
+	for _, f := range rep.Findings {
+		paths = append(paths, f.Path)
+	}
+	if want := []string{"values.a.1.token", "values.a.2.token", "values.a.b.token"}; !reflect.DeepEqual(paths, want) {
+		t.Errorf("finding paths = %q, want %q", paths, want)
+	}
+}

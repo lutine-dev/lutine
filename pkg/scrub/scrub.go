@@ -285,6 +285,31 @@ func scrubPairDepth(resource, path string, before, after, beforeSens, afterSens 
 		return retB, retA
 	}
 
+	// YAML maps with a key that is not a string. They come from a decoded string, which has no
+	// sensitivity mask of its own.
+	if bm, am, ok := anyKeyMaps(before, after); ok && isNoSens(beforeSens) && isNoSens(afterSens) {
+		outB, outA := make(map[any]any, len(bm)), make(map[any]any, len(am))
+		for _, k := range sortedAnyKeys(bm, am) {
+			bv, hasB := bm[k]
+			av, hasA := am[k]
+			sb, sa := scrubPairDepth(resource, joinPath(path, fmt.Sprint(k)), bv, av, nil, nil, opts, rep, depth)
+			if hasB {
+				outB[k] = sb
+			}
+			if hasA {
+				outA[k] = sa
+			}
+		}
+		var retB, retA any
+		if before != nil {
+			retB = outB
+		}
+		if after != nil {
+			retA = outA
+		}
+		return retB, retA
+	}
+
 	// Slice recursion
 	bs, bIsSlice := before.([]any)
 	as, aIsSlice := after.([]any)
@@ -406,6 +431,12 @@ func scrubLeafDepth(resource, path string, val any, opts Options, rep *Report, d
 		sort.Strings(keys)
 		for _, k := range keys {
 			out[k] = scrubLeafDepth(resource, joinPath(path, k), v[k], opts, rep, depth)
+		}
+		return out
+	case map[any]any:
+		out := make(map[any]any, len(v))
+		for _, k := range sortedAnyKeys(v, nil) {
+			out[k] = scrubLeafDepth(resource, joinPath(path, fmt.Sprint(k)), v[k], opts, rep, depth)
 		}
 		return out
 	case []any:
@@ -1371,6 +1402,59 @@ func unionKeys(a, b map[string]any) []string {
 		keys = append(keys, k)
 	}
 	sort.Strings(keys)
+	return keys
+}
+
+// anyKeyMaps returns before and after as maps with keys of any type. It returns false unless at least
+// one of them is such a map and the other is a map or nil.
+func anyKeyMaps(before, after any) (bm, am map[any]any, ok bool) {
+	bm, bIsAny := before.(map[any]any)
+	am, aIsAny := after.(map[any]any)
+	if !bIsAny && !aIsAny {
+		return nil, nil, false
+	}
+	if !bIsAny && before != nil {
+		if bm, ok = withAnyKeys(before); !ok {
+			return nil, nil, false
+		}
+	}
+	if !aIsAny && after != nil {
+		if am, ok = withAnyKeys(after); !ok {
+			return nil, nil, false
+		}
+	}
+	return bm, am, true
+}
+
+func withAnyKeys(v any) (map[any]any, bool) {
+	m, ok := v.(map[string]any)
+	if !ok {
+		return nil, false
+	}
+	out := make(map[any]any, len(m))
+	for k, cv := range m {
+		out[k] = cv
+	}
+	return out, true
+}
+
+// sortedAnyKeys returns the keys of both maps in a fixed order. 1 and "1" are different keys.
+func sortedAnyKeys(a, b map[any]any) []any {
+	keys := make([]any, 0, len(a)+len(b))
+	for k := range a {
+		keys = append(keys, k)
+	}
+	for k := range b {
+		if _, dup := a[k]; !dup {
+			keys = append(keys, k)
+		}
+	}
+	sort.Slice(keys, func(i, j int) bool {
+		if ki, kj := fmt.Sprint(keys[i]), fmt.Sprint(keys[j]); ki != kj {
+			return ki < kj
+		}
+		return fmt.Sprintf("%T", keys[i]) < fmt.Sprintf("%T", keys[j])
+	})
 	return keys
 }
 
