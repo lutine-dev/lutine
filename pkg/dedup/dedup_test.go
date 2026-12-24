@@ -910,6 +910,37 @@ func TestOutputDiffIsNotHTMLEscaped(t *testing.T) {
 	}
 }
 
+// An output entry must say which part of the output it covers, or removing one element reads as if the
+// whole output changed.
+func TestOutputDiffNamesTheChangedPart(t *testing.T) {
+	cases := []struct {
+		name          string
+		before, after any
+		wantPath      string
+		wantLine      string
+	}{
+		{"whole value", "a", "b", "o", "- `p:o` (update): `a` → `b`"},
+		{"list element removed", []any{"a", "b", "c"}, []any{"b", "c"}, "o[0]", "- `p:o[0]` (update): `a` → `null`"},
+		{"object removed", []any{map[string]any{"id": "a"}, map[string]any{"id": "b"}}, []any{map[string]any{"id": "b"}}, "o[0]", "- `p:o[0]` (update) _("},
+		{"map key", map[string]any{"api": "v1", "web": "v1"}, map[string]any{"api": "v2", "web": "v1"}, "o.api", "- `p:o.api` (update): `v1` → `v2`"},
+		{"several keys", map[string]any{"api": "v1", "web": "v1"}, map[string]any{"api": "v2", "web": "v2"}, "o", "- `p:o` (update) _("},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			p := &plan.Plan{FormatVersion: "1.2", OutputChanges: map[string]plan.Change{
+				"o": {Actions: []string{"update"}, Before: tc.before, After: tc.after},
+			}}
+			b := Build([]ProjectInput{{Name: "p", Scrubbed: scrub.Plan(p, scrub.Options{})}}, bundle.Context{})
+			if got := b.OutputChanges[0].Diff.Path; got != tc.wantPath {
+				t.Errorf("path %q, want %q", got, tc.wantPath)
+			}
+			if md := render.RenderMarkdown(b, render.MarkdownOptions{}); !strings.Contains(md, tc.wantLine) {
+				t.Errorf("no %q in:\n%s", tc.wantLine, md)
+			}
+		})
+	}
+}
+
 // Two projects that reorder different lists must not share a group, which would show only one of them.
 func TestDifferentReordersAreNotGrouped(t *testing.T) {
 	var inputs []ProjectInput

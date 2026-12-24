@@ -502,9 +502,10 @@ func buildOutputDiff(name, act string, ch plan.Change) semantic.AttrDiff {
 	diffs := semantic.DiffChange(ch)
 	if len(diffs) == 1 {
 		d := diffs[0]
-		if d.Path == "" {
-			d.Path = name
+		if d.Path != "" && d.Path[0] != '[' {
+			d.Path = "." + d.Path
 		}
+		d.Path = name + d.Path
 		return d
 	}
 	if len(diffs) > 1 {

@@ -220,8 +220,10 @@ function groupItem(g) {
 }
 
 function outputItem(oc) {
-  const name = oc.project ? oc.project + ':' + oc.name : oc.name;
   const d = oc.diff || {};
+  // The path is longer than the name if only a part of the output changed.
+  const path = (d.path || '').startsWith(oc.name) ? d.path : oc.name;
+  const name = oc.project ? oc.project + ':' + path : path;
   const el = make('div', 'output-item',
     make('div', 'output-head',
       make('div', '', make('code', '', name), ' (' + oc.action + ') ', oc.sensitive || d.sensitive ? badge('sensitive', 'medium') : null),

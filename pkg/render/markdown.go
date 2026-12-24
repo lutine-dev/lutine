@@ -348,11 +348,20 @@ func groupList(heading, kind string, groups []bundle.DiffGroup) entryList {
 	}
 }
 
-func renderOutputChangeItem(oc bundle.OutputChange) string {
+// outputTarget names the output, or the part of it that changed if the diff covers only that part.
+func outputTarget(oc bundle.OutputChange) string {
 	target := oc.Name
-	if oc.Project != "" {
-		target = oc.Project + ":" + oc.Name
+	if strings.HasPrefix(oc.Diff.Path, oc.Name) {
+		target = oc.Diff.Path
 	}
+	if oc.Project != "" {
+		target = oc.Project + ":" + target
+	}
+	return target
+}
+
+func renderOutputChangeItem(oc bundle.OutputChange) string {
+	target := outputTarget(oc)
 	sensTag := ""
 	if oc.Sensitive || oc.Diff.Sensitive {
 		sensTag = " _(sensitive)_"
@@ -377,10 +386,7 @@ func renderOutputChangeItem(oc bundle.OutputChange) string {
 }
 
 func renderOutputChangeItemWithBudget(oc bundle.OutputChange, budget int) (string, bool) {
-	target := oc.Name
-	if oc.Project != "" {
-		target = oc.Project + ":" + oc.Name
-	}
+	target := outputTarget(oc)
 	sensTag := ""
 	if oc.Sensitive || oc.Diff.Sensitive {
 		sensTag = " _(sensitive)_"
