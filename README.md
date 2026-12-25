@@ -170,7 +170,15 @@ Plan: 0 to add, 3 to change, 0 to destroy.
 terraform show -json plan.tfplan | docker run --rm -i --network=none ghcr.io/lutine-dev/lutine render --format html > review.html
 ```
 
-Then open `review.html` in a browser. `--network=none` cuts the container off from the network, so nothing in your plan can leave your machine. With OpenTofu, use `tofu show`. Without Docker, download a binary from [Releases](https://github.com/lutine-dev/lutine/releases).
+Then open `review.html` in a browser. `--network=none` cuts the container off from the network, so nothing in your plan can leave your machine. With OpenTofu, use `tofu show`.
+
+To install the CLI locally on macOS or Linux via Homebrew:
+
+```bash
+brew install lutine-dev/tap/lutine
+```
+
+You can also download a binary from [Releases](https://github.com/lutine-dev/lutine/releases).
 
 ## What It Does
 
