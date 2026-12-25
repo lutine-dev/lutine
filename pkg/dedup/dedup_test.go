@@ -1238,3 +1238,190 @@ func TestInferRegionGCPAndCloudRegions(t *testing.T) {
 		t.Fatalf("expected multi-region-prod-change for GCP regions, got %+v", b.RiskFindings)
 	}
 }
+
+func TestDeletesGroupAcrossRegionsWhenOnlyGeneratedValuesDiffer(t *testing.T) {
+	t.Run("ECS task definition, IAM policy, security group, and Kubernetes deployment deletes group across regions", func(t *testing.T) {
+		mkChanges := func(region, account, sgID, vpcID, policyID, revision, uid, image string) string {
+			return strings.NewReplacer(
+				"REGION", region, "ACCOUNT", account, "SGID", sgID, "VPCID", vpcID,
+				"POLID", policyID, "REV", revision, "UID", uid, "IMAGE", image,
+			).Replace(`
+				{"address":"aws_ecs_task_definition.api","type":"aws_ecs_task_definition","name":"api","change":{"actions":["delete"],
+					"before":{"arn":"arn:aws:ecs:REGION:ACCOUNT:task-definition/api:REV","arn_without_revision":"arn:aws:ecs:REGION:ACCOUNT:task-definition/api","container_definitions":"[{\"image\":\"api:IMAGE\"}]","id":"api","revision":REV},
+					"after":null}},
+				{"address":"aws_iam_policy.reader","type":"aws_iam_policy","name":"reader","change":{"actions":["delete"],
+					"before":{"arn":"arn:aws:iam::ACCOUNT:policy/REGION-reader","id":"arn:aws:iam::ACCOUNT:policy/REGION-reader","name":"REGION-reader","policy":"{\"Version\":\"2012-10-17\",\"Statement\":[{\"Effect\":\"Allow\",\"Action\":[\"s3:GetObject\"],\"Resource\":\"*\"}]}","policy_id":"POLID"},
+					"after":null}},
+				{"address":"aws_security_group.api","type":"aws_security_group","name":"api","change":{"actions":["delete"],
+					"before":{"arn":"arn:aws:ec2:REGION:ACCOUNT:security-group/SGID","description":"API SG","id":"SGID","ingress":[{"cidr_blocks":["10.0.0.0/8"],"from_port":443,"protocol":"tcp","to_port":443}],"name":"REGION-api","owner_id":"ACCOUNT","vpc_id":"VPCID"},
+					"after":null}},
+				{"address":"kubernetes_deployment.api","type":"kubernetes_deployment","name":"api","change":{"actions":["delete"],
+					"before":{"id":"default/api","metadata":[{"generation":REV,"name":"api","namespace":"default","resource_version":"100REV","uid":"UID"}],"spec":[{"replicas":2}]},
+					"after":null}}`)
+		}
+
+		inEU := planInput(t, "prod-eu-west-1", mkChanges("eu-west-1", "111111111111", "sg-01111111111111111", "vpc-01111111111111111", "ANPA1111111111111", "1", "1111-aaaa", "v2"), "")
+		inUS := planInput(t, "prod-us-east-1", mkChanges("us-east-1", "222222222222", "sg-02222222222222222", "vpc-02222222222222222", "ANPA2222222222222", "3", "2222-bbbb", "v2"), "")
+		// us-west-2 has a different container image and must stay in its own group.
+		inWest := planInput(t, "prod-us-west-2", mkChanges("us-west-2", "333333333333", "sg-03333333333333333", "vpc-03333333333333333", "ANPA3333333333333", "5", "3333-cccc", "v3"), "")
+
+		b := Build([]ProjectInput{inEU, inUS, inWest}, bundle.Context{})
+		if err := b.Validate(); err != nil {
+			t.Fatal(err)
+		}
+		// Order independence check.
+		bRev := Build([]ProjectInput{inWest, inUS, inEU}, bundle.Context{})
+		if b.PlanHash != bRev.PlanHash {
+			t.Fatalf("plan_hash depended on input order: %s vs %s", b.PlanHash, bRev.PlanHash)
+		}
+
+		// 4 resource types, with aws_ecs_task_definition split into 2 groups (v2 vs v3) => 5 groups total.
+		if len(b.DiffGroups) != 5 {
+			t.Fatalf("got %d groups, want 5: %+v", len(b.DiffGroups), b.DiffGroups)
+		}
+
+		for _, g := range b.DiffGroups {
+			switch g.ResourceType {
+			case "aws_ecs_task_definition":
+				if len(g.Members) == 1 {
+					if g.Members[0].Project != "prod-us-west-2" {
+						t.Fatalf("unexpected single ECS member: %+v", g.Members)
+					}
+					if got := attrDiff(t, g, "revision").Before; got != "5" {
+						t.Errorf("single-target revision = %q, want literal 5", got)
+					}
+				} else {
+					if len(g.Members) != 2 {
+						t.Fatalf("ECS grouped members = %d, want 2", len(g.Members))
+					}
+					if got := attrDiff(t, g, "id").Before; got != "api" {
+						t.Errorf("identical id = %q, want api", got)
+					}
+					if got := attrDiff(t, g, "arn").Before; got != differsByTarget {
+						t.Errorf("arn = %q, want %q", got, differsByTarget)
+					}
+					if got := attrDiff(t, g, "revision").Before; got != differsByTarget {
+						t.Errorf("revision = %q, want %q", got, differsByTarget)
+					}
+				}
+			case "aws_iam_policy":
+				if len(g.Members) != 3 {
+					t.Fatalf("IAM policy members = %d, want 3", len(g.Members))
+				}
+				if got := attrDiff(t, g, "policy_id").Before; got != differsByTarget {
+					t.Errorf("policy_id = %q, want %q", got, differsByTarget)
+				}
+				if got := attrDiff(t, g, "name").Before; got != "<REGION>-reader" {
+					t.Errorf("name = %q, want <REGION>-reader", got)
+				}
+			case "aws_security_group":
+				if len(g.Members) != 3 {
+					t.Fatalf("security group members = %d, want 3", len(g.Members))
+				}
+				for _, path := range []string{"id", "arn", "owner_id", "vpc_id"} {
+					if got := attrDiff(t, g, path).Before; got != differsByTarget {
+						t.Errorf("sg %s = %q, want %q", path, got, differsByTarget)
+					}
+				}
+			case "kubernetes_deployment":
+				if len(g.Members) != 3 {
+					t.Fatalf("k8s deployment members = %d, want 3", len(g.Members))
+				}
+				if got := attrDiff(t, g, "id").Before; got != "default/api" {
+					t.Errorf("k8s identical id = %q, want default/api", got)
+				}
+				for _, path := range []string{"metadata[0].uid", "metadata[0].resource_version", "metadata[0].generation"} {
+					if got := attrDiff(t, g, path).Before; got != differsByTarget {
+						t.Errorf("k8s %s = %q, want %q", path, got, differsByTarget)
+					}
+				}
+			}
+		}
+	})
+
+	t.Run("region-only ARN difference parameterizes instead of differs by target", func(t *testing.T) {
+		mkPolicy := func(region, polID string) string {
+			return fmt.Sprintf(`{"address":"aws_iam_policy.r","type":"aws_iam_policy","name":"r","change":{"actions":["delete"],
+				"before":{"arn":"arn:aws:iam::123456789012:policy/%s-r","id":"arn:aws:iam::123456789012:policy/%s-r","policy_id":%q,"name":"%s-r"},
+				"after":null}}`, region, region, polID, region)
+		}
+		b := Build([]ProjectInput{
+			planInput(t, "prod-eu-west-1", mkPolicy("eu-west-1", "ANPA111"), ""),
+			planInput(t, "prod-us-east-1", mkPolicy("us-east-1", "ANPA222"), ""),
+		}, bundle.Context{})
+		if len(b.DiffGroups) != 1 || !b.DiffGroups[0].Parameterized {
+			t.Fatalf("expected 1 parameterized group, got %+v", b.DiffGroups)
+		}
+		if got := attrDiff(t, b.DiffGroups[0], "arn").Before; got != "arn:aws:iam::123456789012:policy/<REGION>-r" {
+			t.Errorf("arn = %q, want region-parameterized ARN", got)
+		}
+		if got := attrDiff(t, b.DiffGroups[0], "policy_id").Before; got != differsByTarget {
+			t.Errorf("policy_id = %q, want %q", got, differsByTarget)
+		}
+	})
+
+	t.Run("forget actions also group across regions", func(t *testing.T) {
+		mkForget := func(region, id string) string {
+			return fmt.Sprintf(`{"address":"aws_s3_bucket.logs","type":"aws_s3_bucket","name":"logs","change":{"actions":["forget"],
+				"before":{"arn":"arn:aws:s3:::%s-logs","bucket":"%s-logs","hosted_zone_id":%q,"id":"%s-logs"},
+				"after":null}}`, region, region, id, region)
+		}
+		b := Build([]ProjectInput{
+			planInput(t, "prod-eu-west-1", mkForget("eu-west-1", "Z111111"), ""),
+			planInput(t, "prod-us-east-1", mkForget("us-east-1", "Z222222"), ""),
+		}, bundle.Context{})
+		if len(b.DiffGroups) != 1 || b.DiffGroups[0].Action != "forget" {
+			t.Fatalf("expected 1 forget group, got %+v", b.DiffGroups)
+		}
+		if got := attrDiff(t, b.DiffGroups[0], "hosted_zone_id").Before; got != differsByTarget {
+			t.Errorf("hosted_zone_id = %q, want %q", got, differsByTarget)
+		}
+	})
+
+	t.Run("genuinely different deleted resources stay separate", func(t *testing.T) {
+		cases := []struct {
+			name string
+			a, b string
+		}{
+			{
+				name: "different IAM policy attachment ARNs",
+				a:    `{"address":"aws_iam_role_policy_attachment.a","type":"aws_iam_role_policy_attachment","name":"a","change":{"actions":["delete"],"before":{"id":"app-1","policy_arn":"arn:aws:iam::aws:policy/ReadOnlyAccess","role":"app"},"after":null}}`,
+				b:    `{"address":"aws_iam_role_policy_attachment.b","type":"aws_iam_role_policy_attachment","name":"b","change":{"actions":["delete"],"before":{"id":"app-2","policy_arn":"arn:aws:iam::aws:policy/AdministratorAccess","role":"app"},"after":null}}`,
+			},
+			{
+				name: "different security group ingress ports",
+				a:    `{"address":"aws_security_group.api","type":"aws_security_group","name":"api","change":{"actions":["delete"],"before":{"id":"sg-01111111111111111","ingress":[{"from_port":443,"to_port":443}],"vpc_id":"vpc-01111111111111111"},"after":null}}`,
+				b:    `{"address":"aws_security_group.api","type":"aws_security_group","name":"api","change":{"actions":["delete"],"before":{"id":"sg-02222222222222222","ingress":[{"from_port":22,"to_port":22}],"vpc_id":"vpc-02222222222222222"},"after":null}}`,
+			},
+			{
+				name: "different user map key named id (tags.id)",
+				a:    `{"address":"aws_instance.a","type":"aws_instance","name":"a","change":{"actions":["delete"],"before":{"id":"i-01111111111111111","instance_type":"t3.medium","tags":{"id":"blue"}},"after":null}}`,
+				b:    `{"address":"aws_instance.a","type":"aws_instance","name":"a","change":{"actions":["delete"],"before":{"id":"i-02222222222222222","instance_type":"t3.medium","tags":{"id":"green"}},"after":null}}`,
+			},
+			{
+				name: "different helm release versions",
+				a:    `{"address":"helm_release.app","type":"helm_release","name":"app","change":{"actions":["delete"],"before":{"id":"app","revision":1,"version":"1.2.0"},"after":null}}`,
+				b:    `{"address":"helm_release.app","type":"helm_release","name":"app","change":{"actions":["delete"],"before":{"id":"app","revision":2,"version":"2.0.0"},"after":null}}`,
+			},
+			{
+				name: "non-AWS-ID vpc_id vs empty vpc_id does not collide or panic",
+				a:    `{"address":"aws_security_group.a","type":"aws_security_group","name":"a","change":{"actions":["delete"],"before":{"id":"sg-1","vpc_id":"vpc-01111111111111111"},"after":null}}`,
+				b:    `{"address":"aws_security_group.b","type":"aws_security_group","name":"b","change":{"actions":["delete"],"before":{"id":"sg-2","vpc_id":""},"after":null}}`,
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				b := Build([]ProjectInput{
+					planInput(t, "prod-eu-west-1", tc.a, ""),
+					planInput(t, "prod-us-east-1", tc.b, ""),
+				}, bundle.Context{})
+				if err := b.Validate(); err != nil {
+					t.Fatal(err)
+				}
+				if len(b.DiffGroups) != 2 {
+					t.Fatalf("got %d groups, want 2 (must not group genuinely different deletes): %+v", len(b.DiffGroups), b.DiffGroups)
+				}
+			})
+		}
+	})
+}
