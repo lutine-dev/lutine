@@ -57,9 +57,10 @@ type groupEntry struct {
 // differsByTarget is shown for an old value that is not the same in every member of a group.
 const differsByTarget = "(differs by target)"
 
-// replacedValue is what the members of a group had in one attribute that is only known after apply.
-// It is not part of the fingerprint: it is often a version or an ID that Terraform computes for each
-// target, which would keep changes apart that are the same otherwise.
+// replacedValue is what the members of a group had in one attribute whose old value may differ
+// across targets without keeping changes apart. On updates/replacements this is any attribute that
+// is only known after apply; on deletes/forgets it is a known provider-generated identifier,
+// metadata or regional ID attribute.
 type replacedValue struct {
 	index             int // in AttrDiffs
 	literal           string
@@ -68,10 +69,118 @@ type replacedValue struct {
 	normalizedDiffers bool
 }
 
-func replacedValues(diffs []semantic.AttrDiff, project, region string) []replacedValue {
+var awsRegionalIDRe = regexp.MustCompile(`^(?:vpc|subnet|sg|ami|eni|vol|rtb|igw|nat|acl|i|lt|tgw|vpce|eipalloc)-[0-9a-f]{8,17}$`)
+
+var deleteVariableAttrs = map[string]bool{
+	// Self-identifiers
+	"id":                           true,
+	"uid":                          true,
+	"uuid":                         true,
+	"unique_id":                    true,
+	"numeric_id":                   true,
+	"resource_id":                  true,
+	"self_link":                    true,
+	"arn":                          true,
+	"arn_without_revision":         true,
+	"qualified_arn":                true,
+	"invoke_arn":                   true,
+	"qualified_invoke_arn":         true,
+	"policy_id":                    true,
+	"instance_id":                  true,
+	"volume_id":                    true,
+	"allocation_id":                true,
+	"allocation_ids":               true,
+	"attachment_id":                true,
+	"association_id":               true,
+	"lease_id":                     true,
+	"network_interface_id":         true,
+	"primary_network_interface_id": true,
+	"main_route_table_id":          true,
+	"default_route_table_id":       true,
+	"default_security_group_id":    true,
+	"default_network_acl_id":       true,
+	"owner_id":                     true,
+	"hosted_zone_id":               true,
+	// Computed revisions, versions, indices and fingerprints
+	"etag":                    true,
+	"fingerprint":             true,
+	"revision":                true,
+	"version_id":              true,
+	"generation":              true,
+	"metageneration":          true,
+	"resource_version":        true,
+	"modify_index":            true,
+	"create_index":            true,
+	"job_modify_index":        true,
+	"latest_ready_revision":   true,
+	"latest_created_revision": true,
+	// Computed timestamps
+	"create_date":        true,
+	"create_time":        true,
+	"created_at":         true,
+	"creation_date":      true,
+	"creation_timestamp": true,
+	"date_created":       true,
+	"time_created":       true,
+	"last_modified":      true,
+	"update_time":        true,
+	"updated_at":         true,
+	"last_updated":       true,
+	"last_updated_at":    true,
+	"modified_at":        true,
+	// Dynamic instance network outputs
+	"private_ip":  true,
+	"public_ip":   true,
+	"private_dns": true,
+	"public_dns":  true,
+	"network_ip":  true,
+	"nat_ip":      true,
+}
+
+var deleteRegionalIDAttrs = map[string]bool{
+	"vpc_id":                 true,
+	"subnet_id":              true,
+	"subnet_ids":             true,
+	"vpc_security_group_ids": true,
+	"security_group_ids":     true,
+	"ami":                    true,
+}
+
+// isDeleteVariableAttr reports whether path names a provider-generated attribute whose old value
+// routinely differs per target on delete/forget. It matches top-level attributes and attributes
+// inside list-indexed schema blocks (such as metadata[0].uid or vpc_config[0].vpc_id), not keys
+// of user maps (such as tags.id or labels.uid).
+func isDeleteVariableAttr(path, value string) bool {
+	leaf := path
+	if dot := strings.LastIndexByte(path, '.'); dot >= 0 {
+		if dot == 0 || path[dot-1] != ']' {
+			return false
+		}
+		leaf = path[dot+1:]
+	}
+	if bracket := strings.IndexByte(leaf, '['); bracket >= 0 {
+		leaf = leaf[:bracket]
+	}
+	if deleteVariableAttrs[leaf] {
+		return true
+	}
+	return deleteRegionalIDAttrs[leaf] && awsRegionalIDRe.MatchString(value)
+}
+
+func isVariableOldValue(action string, d semantic.AttrDiff) bool {
+	if d.After == semantic.KnownAfterApply {
+		return true
+	}
+	if (action != "delete" && action != "forget") || d.Action != "remove" || d.Format != "scalar" || d.Sensitive {
+		return false
+	}
+	return isDeleteVariableAttr(d.Path, d.Before)
+}
+
+func replacedValues(action string, diffs []semantic.AttrDiff, project, region string) []replacedValue {
 	var out []replacedValue
 	for i, d := range diffs {
-		if d.After == semantic.KnownAfterApply {
+		if isVariableOldValue(action, d) {
 			out = append(out, replacedValue{index: i, literal: d.Before, normalized: normalizeTokens(d.Before, project, region)})
 		}
 	}
@@ -408,7 +517,7 @@ func addResourceToGroupMap(
 		ActionReason: rc.ActionReason,
 	}
 
-	replaced := replacedValues(attrDiffs, project, reg)
+	replaced := replacedValues(act, attrDiffs, project, reg)
 
 	if entry, ok := groupMap[fp]; ok {
 		entry.mergeReplaced(replaced)
@@ -520,7 +629,7 @@ func finalizeGroups(groupMap map[string]*groupEntry) []bundle.DiffGroup {
 			}
 			for i := range g.AttrDiffs {
 				d := &g.AttrDiffs[i]
-				if d.After == semantic.KnownAfterApply {
+				if isVariableOldValue(g.Action, *d) {
 					continue
 				}
 				nb := normalizeTokens(d.Before, normProject, normRegion)
@@ -705,12 +814,17 @@ func fingerprintChange(resourceType, action string, actions, replacePaths []stri
 		Diff              string
 		Sensitive         bool `json:",omitempty"`
 		ForcesReplacement bool `json:",omitempty"`
+		Variable          bool `json:",omitempty"`
 	}
 	norm := make([]normAttr, 0, len(diffs))
 	for _, d := range diffs {
 		before, after := normalizeTokens(d.Before, project, region), normalizeTokens(d.After, project, region)
-		if d.After == semantic.KnownAfterApply {
-			before, after = "", d.After // see replacedValue
+		variable := isVariableOldValue(action, d)
+		if variable {
+			before = "" // see replacedValue
+			if d.After == semantic.KnownAfterApply {
+				after = d.After
+			}
 		}
 		norm = append(norm, normAttr{
 			Path:              d.Path,
@@ -721,6 +835,7 @@ func fingerprintChange(resourceType, action string, actions, replacePaths []stri
 			Diff:              normalizeTokens(d.UnifiedDiff, project, region),
 			Sensitive:         d.Sensitive,
 			ForcesReplacement: d.ForcesReplacement,
+			Variable:          variable,
 		})
 	}
 	var normReplace []string
