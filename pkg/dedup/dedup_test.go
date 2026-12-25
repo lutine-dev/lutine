@@ -1132,3 +1132,55 @@ func TestOldValueDisplay(t *testing.T) {
 		})
 	}
 }
+
+// After the first refresh, providers often store {} or [] where the state had null. Terraform reports that
+// as drift. The first two are cut down from real plans of the AWS and Nomad providers.
+func TestDriftFromNullToEmptyIsLeftOut(t *testing.T) {
+	const update = `{"address":"x.y","type":"aws_iam_policy","name":"y","change":{"actions":["update"],"before":%s,"after":%s}}`
+	for name, tc := range map[string]struct {
+		before, after string
+		want          int
+		paths         []string
+	}{
+		"empty map":            {`{"name":"a","tags":null}`, `{"name":"a","tags":{}}`, 0, nil},
+		"empty list in a list": {`{"g":[{"count":4,"name":"a","volumes":null}]}`, `{"g":[{"count":4,"name":"a","volumes":[]}]}`, 0, nil},
+		"empty to null":        {`{"tags":{}}`, `{"tags":null}`, 0, nil},
+		"next to a change":     {`{"policy":"a","tags":null}`, `{"policy":"b","tags":{}}`, 1, []string{"policy"}},
+		"null in a list":       {`{"l":[]}`, `{"l":[null]}`, 1, []string{"l[0]"}},
+		"tag added":            {`{"tags":null}`, `{"tags":{"a":"b"}}`, 1, []string{"tags.a"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			b := Build([]ProjectInput{planInput(t, "prod", "", fmt.Sprintf(update, tc.before, tc.after))}, bundle.Context{})
+			if err := b.Validate(); err != nil {
+				t.Fatal(err)
+			}
+			if b.Summary.Drift != tc.want || b.Projects[0].Drift != tc.want || len(b.DriftGroups) != tc.want {
+				t.Fatalf("drift: got %d, %d in the project and %d groups, want %d", b.Summary.Drift, b.Projects[0].Drift, len(b.DriftGroups), tc.want)
+			}
+			var paths []string
+			for _, g := range b.DriftGroups {
+				for _, d := range g.AttrDiffs {
+					paths = append(paths, d.Path)
+				}
+			}
+			if !reflect.DeepEqual(paths, tc.paths) {
+				t.Errorf("got paths %v, want %v", paths, tc.paths)
+			}
+		})
+	}
+
+	// A planned update is carried out whatever it changes, so it is always listed.
+	b := Build([]ProjectInput{planInput(t, "prod", fmt.Sprintf(update, `{"tags":null}`, `{"tags":{}}`), "")}, bundle.Context{})
+	if b.Summary.Change != 1 || len(b.DiffGroups) != 1 {
+		t.Errorf("planned update left out: %+v", b.Summary)
+	}
+
+	// Masking can make both sides look the same. That must not hide the drift.
+	masked := map[string]any{"password": "[REDACTED:secret]"}
+	b = Build([]ProjectInput{{Name: "prod", Scrubbed: &scrub.ScrubbedPlan{Plan: &plan.Plan{ResourceDrift: []plan.ResourceChange{{
+		Address: "x.y", Type: "x", Name: "y", Change: plan.Change{Actions: []string{"update"}, Before: masked, After: masked},
+	}}}}}}, bundle.Context{})
+	if b.Summary.Drift != 1 {
+		t.Errorf("masked drift left out: %+v", b.Summary)
+	}
+}

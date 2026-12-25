@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"reflect"
 	"regexp"
 	"sort"
 	"strconv"
@@ -280,6 +281,11 @@ func BuildWithConfig(inputs []ProjectInput, ctx bundle.Context, cfg *config.Conf
 				continue
 			}
 			attrDiffs := semantic.DiffChange(rc.Change)
+			if act == "update" && len(attrDiffs) == 0 && !reflect.DeepEqual(rc.Change.Before, rc.Change.After) {
+				// The provider only wrote an empty map or list where there was none. If both sides look
+				// equal instead, the scrubber masked what changed, and the drift is still reported.
+				continue
+			}
 			ps.Drift++
 			b.Summary.Drift++
 			if act == plan.ActionUnsupported {

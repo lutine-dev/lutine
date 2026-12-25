@@ -185,6 +185,7 @@ Then open `review.html` in a browser. `--network=none` cuts the container off fr
 3. **Cross-Project / Multi-Region Deduplication (`pkg/dedup`)**:
    - Normalizes region/project tokens and collapses identical changes across N workspaces into one reviewable `DiffGroup`.
    - Computed attributes such as versions and IDs do not keep changes apart: if the old value of a `(known after apply)` attribute is not the same everywhere, the group shows `(differs by target)`.
+   - Leaves out drift that only turns `null` into an empty map or list.
 4. **Deterministic Risk Classification (`pkg/risk`)**:
    - Flags stateful destroys/replaces, IAM/Vault/firewall boundary edits, in-place workload restarts, and simultaneous multi-region production rollouts.
    - Supports CI exit gating via `--fail-on <low|medium|high|critical>` and emits a deterministic `plan_hash` inside `bundle.v1.json`.
