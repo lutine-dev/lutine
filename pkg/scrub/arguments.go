@@ -66,39 +66,25 @@ func (o *shortOption) belongsTo(name string) bool {
 	return false
 }
 
-// commandPattern matches the names of all the commands in shortOptions.
-func commandPattern() string {
-	var names []string
-	for _, o := range shortOptions {
-		for _, command := range o.commands {
-			names = append(names, strings.Replace(command, "*", `[\w-]*`, 1))
-		}
-	}
-	return strings.Join(names, "|")
-}
-
-var (
-	longOptionRe = regexp.MustCompile(`^--?([A-Za-z](?:[\w.-]*\w)?)$`)
-	// optionRe and commandRe find options and commands in a text. A line break may be written as \n.
-	optionRe  = regexp.MustCompile(`(?:^|[^\w-]|\\[nrt])(--?([A-Za-z](?:[\w.-]*\w)?))`)
-	commandRe = regexp.MustCompile(`(?:^|[^\w.-]|\\[nrt])(` + commandPattern() + `)(?:\.exe)?`)
-)
+var longOptionRe = regexp.MustCompile(`^--?([A-Za-z](?:[\w.-]*\w)?)$`)
 
 // isSecretOption reports whether a long option with this name holds a secret.
 func isSecretOption(name string) bool {
-	if isSecretKey(name) {
+	var kt keyTokens
+	kt.parse(name)
+	if isSecretKeyTokens(&kt) {
 		return true
 	}
-	tokens := splitKeyTokens(name)
-	if len(tokens) == 0 {
+	if kt.n == 0 {
 		return false
 	}
-	if _, skip := nonSecretKeyPrefixes[tokens[0]]; skip {
+	if kt.in(nonSecretKeyPrefixes, 0) {
 		return false
 	}
-	_, ok := secretOptions[tokens[len(tokens)-1]]
-	_, whole := secretOptionNames[strings.Join(tokens, "-")]
-	return ok || whole
+	if kt.in(secretOptions, kt.n-1) {
+		return true
+	}
+	return kt.joinedEquals('-', secretOptionNames)
 }
 
 // isMissingValue reports whether arg can't be the value of the option before it, because it is an option
@@ -288,38 +274,135 @@ func scrubArgumentPair(resource, path string, before, after any, bSecret, aSecre
 // findSecretArguments finds the secrets in the commands of a text, such as a shell script.
 func findSecretArguments(input string) []rawReplacement {
 	s := argumentScan{input: input, done: make(map[int]bool), budget: 4*len(input) + 1<<16}
-	for _, loc := range optionRe.FindAllStringSubmatchIndex(input, -1) {
-		name := input[loc[4]:loc[5]]
-		isStrong := isSecretOption(name)
-		if !isStrong && !isWeakName(name) || isGcloudSecretName(input, loc[4], loc[5]) {
+	// Scan options directly around '-' (equivalent to optionRe).
+	for pos := 0; pos < len(input); {
+		rel := strings.IndexByte(input[pos:], '-')
+		if rel < 0 {
+			break
+		}
+		i := pos + rel
+		// Check prefix boundary: ^, [^\w-], or \[nrt].
+		if i > 0 && optWordDashTable[input[i-1]] {
+			if !(i >= 2 && input[i-2] == '\\' && (input[i-1] == 'n' || input[i-1] == 'r' || input[i-1] == 't')) {
+				pos = i + 1
+				continue
+			}
+		}
+		optStart := i
+		nameStart := i + 1
+		if nameStart < len(input) && input[nameStart] == '-' {
+			nameStart++
+		}
+		if nameStart >= len(input) || !isASCIILetter(input[nameStart]) {
+			pos = nameStart
 			continue
 		}
-		start, end := loc[2], loc[3]
+		nameEnd := nameStart + 1
+		for nameEnd < len(input) && identByteTable[input[nameEnd]] {
+			nameEnd++
+		}
+		// Trailing char of multi-char option must be \w ([A-Za-z0-9_]).
+		for nameEnd > nameStart+1 && !wordIdentTable[input[nameEnd-1]] {
+			nameEnd--
+		}
+		pos = nameEnd
+		name := input[nameStart:nameEnd]
+		isStrong := isSecretOption(name)
+		if !isStrong && !isWeakName(name) || isGcloudSecretName(input, nameStart, nameEnd) {
+			continue
+		}
+		start, end := optStart, nameEnd
 		if quote := skipAny(input, end, `\`); quote < len(input) && isQuote(input[quote]) {
 			if start == 0 || !isQuote(input[start-1]) {
 				continue // the end of the text around the option
 			}
 			end = quote + 1
 		}
-		pos := nextArgument(input, start, end)
-		if pos < 0 {
+		nextPos := nextArgument(input, start, end)
+		if nextPos < 0 {
 			continue
 		}
-		start, end, _ = argumentAt(input, pos)
+		start, end, _ = argumentAt(input, nextPos)
 		if arg := input[start:end]; !isMissingValue(arg) && !strings.HasPrefix(arg, "id=") && (isStrong || isWeakSecret(name, arg)) {
 			if from, to := secretSpan(arg, 0, false); to > from {
 				s.repls = append(s.repls, rawReplacement{start: start + from, end: start + to})
 			}
 		}
 	}
-	for _, loc := range commandRe.FindAllStringSubmatchIndex(input, -1) {
-		if loc[1] < len(input) && isWordByte(input[loc[1]]) || s.done[loc[2]] {
-			continue
-		}
-		s.scan(&commandLine{}, loc[2], true)
-	}
+	// Scan commands directly by word boundaries (equivalent to commandRe + word-end check).
+	s.scanCommands()
 	s.findSplitCommands()
 	return mergeReplacements(s.repls)
+}
+
+var exactCommandNames = func() map[string]struct{} {
+	m := make(map[string]struct{})
+	for _, o := range shortOptions {
+		for _, cmd := range o.commands {
+			if !strings.HasSuffix(cmd, "*") {
+				m[cmd] = struct{}{}
+			}
+		}
+	}
+	return m
+}()
+
+var commandFirstBytes = func() [256]bool {
+	var t [256]bool
+	for _, o := range shortOptions {
+		for _, cmd := range o.commands {
+			t[cmd[0]] = true
+		}
+	}
+	return t
+}()
+
+func isShortOptionCommand(word string) bool {
+	if _, ok := exactCommandNames[word]; ok {
+		return true
+	}
+	if len(word) >= 4 {
+		switch word[0] {
+		case 'l':
+			return strings.HasPrefix(word, "ldap")
+		case 'm':
+			return strings.HasPrefix(word, "mysql") || strings.HasPrefix(word, "mariadb") || strings.HasPrefix(word, "mongo")
+		}
+	}
+	return false
+}
+
+// scanCommands finds every command matching commandRe followed by a non-word byte (or EOF) and scans it.
+func (s *argumentScan) scanCommands() {
+	input := s.input
+	n := len(input)
+	for i := 0; i < n; {
+		if !wordByteTable[input[i]] {
+			i++
+			continue
+		}
+		// Start of a word run [i..end]. Also handle \[nrt] prefix (e.g. "\ncurl").
+		start := i
+		if i > 0 && input[i-1] == '\\' && (input[i] == 'n' || input[i] == 'r' || input[i] == 't') && i+1 < n && wordByteTable[input[i+1]] {
+			// Skip the escaped control char so commandStart = i+1.
+			start = i + 1
+		}
+		end := start
+		for end < n && wordByteTable[input[end]] {
+			end++
+		}
+		i = end
+		if start < end && commandFirstBytes[input[start]] {
+			word := input[start:end]
+			if trimmed, ok := strings.CutSuffix(word, ".exe"); ok {
+				word = trimmed
+			}
+			// Command names (including mysql*, mariadb*, mongo*, ldap*) never contain '.'.
+			if strings.IndexByte(word, '.') < 0 && isShortOptionCommand(word) && !s.done[start] {
+				s.scan(&commandLine{}, start, true)
+			}
+		}
+	}
 }
 
 // An argumentScan collects the secrets in the commands of a text.

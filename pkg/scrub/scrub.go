@@ -168,44 +168,37 @@ var (
 var defaultSecretRules = []secretRule{
 	{
 		id:        "pem-private-key",
-		hints:     []string{"-----BEGIN "},
-		re:        regexp.MustCompile(`(?s)-----BEGIN (?:[A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?|OpenVPN Static key V1)-----.*?(?:-----END (?:[A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?|OpenVPN Static key V1)-----|\z)`),
+		find:      findPEMPrivateKeys,
 		fullToken: true,
 	},
 	{
 		id:        "aws-access-key",
-		hints:     []string{"AKIA", "ASIA"},
-		re:        regexp.MustCompile(`\b(AKIA|ASIA)[0-9A-Z]{16}\b`),
+		find:      findAWSAccessKeys,
 		fullToken: true,
 	},
 	{
 		id:        "github-token",
-		hints:     []string{"ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_"},
-		re:        regexp.MustCompile(`\b(gh[pousr]_[A-Za-z0-9_]{36,}|github_pat_[A-Za-z0-9_]{22,})\b`),
+		find:      findGitHubTokens,
 		fullToken: true,
 	},
 	{
 		id:        "vault-token",
-		hints:     []string{"s."},
-		re:        regexp.MustCompile(`\b(hvs\.[A-Za-z0-9_-]{24,}|s\.[A-Za-z0-9]{24,})\b`),
+		find:      findVaultTokens,
 		fullToken: true,
 	},
 	{
 		id:        "gcp-api-key",
-		hints:     []string{"AIza"},
-		re:        regexp.MustCompile(`\bAIza[0-9A-Za-z_-]{35}\b`),
+		find:      findGCPAPIKeys,
 		fullToken: true,
 	},
 	{
 		id:        "slack-token",
-		hints:     []string{"xox"},
-		re:        regexp.MustCompile(`\bxox[baprs]-[0-9A-Za-z-]{10,}\b`),
+		find:      findSlackTokens,
 		fullToken: true,
 	},
 	{
 		id:        "jwt-token",
-		hints:     []string{"eyJ"},
-		re:        regexp.MustCompile(`\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b`),
+		find:      findJWTTokens,
 		fullToken: true,
 	},
 	{
@@ -214,10 +207,8 @@ var defaultSecretRules = []secretRule{
 		fullToken: true,
 	},
 	{
-		id: "password-hash",
-		find: func(input string) []rawReplacement {
-			return mergeReplacements(findPrefixed(input, passwordHashes, false))
-		},
+		id:        "password-hash",
+		find:      findPasswordHashes,
 		fullToken: true,
 	},
 	{
@@ -924,6 +915,7 @@ func replaceSlots(out string, spans []redactedSlot, repls []rawReplacement, rule
 		return out, spans
 	}
 	var b strings.Builder
+	b.Grow(len(out) + len(repls)*32)
 	newSpans := make([]redactedSlot, 0, len(spans)+len(repls))
 	si, last := 0, 0
 	keep := func(to int) { // copies the text up to to, and the spans in it
@@ -968,12 +960,73 @@ func replaceSlots(out string, spans []redactedSlot, repls []rawReplacement, rule
 var portAndPathRe = regexp.MustCompile(`^\d{1,5}[/?#,]`)
 
 func findConnectionStringCredentials(input string) []rawReplacement {
-	if !strings.Contains(input, "@") {
+	if !strings.Contains(input, "@") || !strings.Contains(input, "://") {
 		return nil
 	}
-	indices := connStringCredRe.FindAllStringSubmatchIndex(input, -1)
+	var indices [][]int
+	for pos := 0; pos < len(input); {
+		rel := strings.Index(input[pos:], "://")
+		if rel < 0 {
+			break
+		}
+		sep := pos + rel
+		// Walk back across valid scheme characters [A-Za-z0-9+.-] (max 21 chars).
+		schemeStart := sep
+		for schemeStart > pos && sep-schemeStart < 21 {
+			c := input[schemeStart-1]
+			if !isASCIILetter(c) && (c < '0' || c > '9') && c != '+' && c != '.' && c != '-' {
+				break
+			}
+			schemeStart--
+		}
+		for schemeStart < sep && !isASCIILetter(input[schemeStart]) {
+			schemeStart++
+		}
+		after := sep + 3
+		if sep-schemeStart < 2 {
+			pos = after
+			continue
+		}
+		// Quick scan: need ':' before any '@', '/', '<', '>', whitespace, quote, or '\',
+		// and then '@' before whitespace, quote, or '\'.
+		colon := -1
+		atPos := -1
+		tokEnd := after
+		for tokEnd < len(input) {
+			c := input[tokEnd]
+			if spaceByteTable[c] || c == '"' || c == '\'' || c == '\\' {
+				break
+			}
+			if colon < 0 {
+				if c == ':' {
+					colon = tokEnd
+				} else if c == '@' || c == '/' || c == '<' || c == '>' {
+					break
+				}
+			} else if c == '@' {
+				atPos = tokEnd
+			}
+			tokEnd++
+		}
+		if colon < 0 || atPos < 0 {
+			pos = after
+			continue
+		}
+		for _, loc := range connStringCredRe.FindAllStringSubmatchIndex(input[schemeStart:tokEnd], -1) {
+			for i := range loc {
+				if loc[i] >= 0 {
+					loc[i] += schemeStart
+				}
+			}
+			indices = append(indices, loc)
+		}
+		pos = max(after, tokEnd)
+	}
+	if len(indices) == 0 {
+		return nil
+	}
 	var markers [][]int
-	if len(indices) > 0 {
+	if HasRedaction(input) {
 		markers = markerRe.FindAllStringIndex(input, -1)
 	}
 	var repls []rawReplacement
@@ -1004,10 +1057,29 @@ func findConnectionStringCredentials(input string) []rawReplacement {
 }
 
 func findHTTPAuthHeaders(input string) []rawReplacement {
+	if !containsFoldASCII(input, "authorization") {
+		return nil
+	}
 	var repls []rawReplacement
 	minStart := 0
-	for _, loc := range httpAuthHeaderRe.FindAllStringIndex(input, -1) {
-		vStart := loc[1]
+	for pos := 0; pos < len(input); {
+		rel := indexFoldASCII(input[pos:], "authorization")
+		if rel < 0 {
+			break
+		}
+		idx := pos + rel
+		winStart := max(0, idx-6) // room for "proxy-"
+		if winStart > 0 && wordIdentTable[input[winStart-1]] {
+			winStart--
+		}
+		winEnd := min(len(input), idx+256)
+		loc := httpAuthHeaderRe.FindStringIndex(input[winStart:winEnd])
+		if loc == nil {
+			pos = idx + len("authorization")
+			continue
+		}
+		vStart := winStart + loc[1]
+		pos = max(vStart, idx+len("authorization"))
 		if vStart < minStart {
 			continue
 		}
@@ -1082,24 +1154,154 @@ func nextSecretName(input string, start, end int) int {
 }
 
 func findInlineSecretAssignments(input string) []rawReplacement {
+	if !strings.ContainsAny(input, ":=") {
+		return nil
+	}
 	var repls []rawReplacement
 	minStart := 0
-	text := "\n" + input
+	// minTextPos is the minimum start position in virtual text = "\n" + input (0 = virtual '\n', i+1 = input[i]).
+	minTextPos := 0
+	scanPos := 0
 
-	for from := 0; from < len(text); {
-		loc := inlineSecretKeyRe.FindStringSubmatchIndex(text[from:])
-		if loc == nil {
+	for scanPos < len(input) {
+		sepPos := scanPos
+		for sepPos < len(input) && input[sepPos] != ':' && input[sepPos] != '=' {
+			sepPos++
+		}
+		if sepPos >= len(input) {
 			break
 		}
-		if loc[2] < 0 {
-			loc[2], loc[3] = loc[4], loc[5]
+		sepEnd := sepPos + 1
+		for sepEnd < len(input) && spaceByteTable[input[sepEnd]] {
+			sepEnd++
 		}
-		// Positions in input, which begins one character later than text.
-		keyStart, keyEnd, sepEnd := from+loc[2]-1, from+loc[3]-1, from+loc[1]-1
+		scanPos = sepPos + 1
+
+		// Walk back over optional [?+!] and \s* before separator.
+		p := sepPos
+		if p > 0 && (input[p-1] == '?' || input[p-1] == '+' || input[p-1] == '!') {
+			p--
+		}
+		for p > 0 && spaceByteTable[input[p-1]] {
+			p--
+		}
+		beforeWrapper := p
+		// Walk back over optional closing HTML tags, brackets, quotes, emphasis.
+		strippedTag := false
+		for p > 0 {
+			saved := p
+			for p > 0 && spaceByteTable[input[p-1]] {
+				p--
+			}
+			if p > 2 && input[p-1] == '>' {
+				lt := p - 2
+				limit := max(0, p-128)
+				for lt > limit && input[lt] != '<' && input[lt] != '>' {
+					lt--
+				}
+				if lt >= limit && input[lt] == '<' && lt+1 < p && input[lt+1] == '/' {
+					p = lt
+					strippedTag = true
+					continue
+				}
+			}
+			p = saved
+			break
+		}
+		if !strippedTag && p > 0 {
+			switch input[p-1] {
+			case ']':
+				p--
+				if p > 0 && (input[p-1] == '"' || input[p-1] == '\'' || input[p-1] == '`') {
+					q := input[p-1]
+					p--
+					if (q == '"' || q == '\'') && p > 0 && input[p-1] == '\\' {
+						p--
+					}
+				}
+			case '"', '\'':
+				p--
+				if p > 0 && input[p-1] == '\\' {
+					p--
+				}
+			case '`':
+				p--
+			case '*':
+				for n := 0; n < 3 && p > 0 && input[p-1] == '*'; n++ {
+					p--
+				}
+			case '_':
+				if p >= 2 && input[p-2] == '_' {
+					p -= 2
+				}
+			}
+		}
+
+		identEnd := p
+		identStart := identEnd
+		for identStart > 0 && identByteTable[input[identStart-1]] {
+			identStart--
+		}
+		if identEnd-identStart < 2 || !hasAnyInlineSecretStem(input[identStart:identEnd]) {
+			continue
+		}
+
+		// Fast path for plain identifiers without '.', '-', closing wrappers, or leading ':'
+		// whose suffix is directly matched by secretName (e.g. DB_PASSWORD=, API_TOKEN=, SECRET_KEY:).
+		var keyStart, keyEnd, matchSepEnd int
+		fastMatched := false
+		if !strippedTag && p == beforeWrapper && (identStart == 0 || input[identStart-1] != ':') &&
+			identStart >= minTextPos &&
+			strings.IndexByte(input[identStart:identEnd], '.') < 0 &&
+			strings.IndexByte(input[identStart:identEnd], '-') < 0 {
+			cand := input[identStart:identEnd]
+			if hasSuffixFoldASCII(cand, "password") || hasSuffixFoldASCII(cand, "passwd") ||
+				hasSuffixFoldASCII(cand, "secret") || hasSuffixFoldASCII(cand, "token") ||
+				hasSuffixFoldASCII(cand, "key") || hasSuffixFoldASCII(cand, "pass") {
+				keyStart, keyEnd, matchSepEnd = identStart, identEnd, sepEnd
+				fastMatched = true
+			}
+		}
+
+		if !fastMatched {
+			// Run inlineSecretKeyRe on the minimal bounded window in virtual text = "\n" + input.
+			winStart := max(minTextPos, identStart+1-3)
+			winEnd := sepEnd + 1
+			if winStart >= winEnd {
+				continue
+			}
+			var loc []int
+			if winStart == 0 {
+				loc = inlineSecretKeyRe.FindStringSubmatchIndex("\n" + input[:sepEnd])
+			} else {
+				loc = inlineSecretKeyRe.FindStringSubmatchIndex(input[winStart-1 : sepEnd])
+			}
+			if loc == nil {
+				continue
+			}
+			if loc[2] < 0 {
+				loc[2], loc[3] = loc[4], loc[5]
+			}
+			// Positions in input, which begins one character later than virtual text.
+			keyStart, keyEnd, matchSepEnd = winStart+loc[2]-1, winStart+loc[3]-1, winStart+loc[1]-1
+		}
 		// The end of a separator can be the character before the next name.
-		if from = sepEnd + 1; strings.IndexByte("= \t\r\n", text[from-1]) >= 0 {
-			from--
+		minTextPos = matchSepEnd + 1
+		if minTextPos > 0 {
+			var prev byte
+			if minTextPos == 1 {
+				prev = '\n'
+			} else {
+				prev = input[minTextPos-2]
+			}
+			if prev == '=' || prev == ' ' || prev == '\t' || prev == '\r' || prev == '\n' {
+				minTextPos--
+			}
 		}
+		if matchSepEnd > scanPos {
+			scanPos = matchSepEnd
+		}
+		sepEnd = matchSepEnd
 		if keyEnd <= keyStart || sepEnd >= len(input) {
 			continue
 		}
@@ -1150,12 +1352,6 @@ func findInlineSecretAssignments(input string) []rawReplacement {
 		minStart = valEnd
 	}
 	return repls
-}
-
-// isExistingSecret reports whether a key names a secret in the cluster, as existingSecretPasswordKey does.
-func isExistingSecret(tokens []string) bool {
-	i := slices.Index(tokens, "existing")
-	return i >= 0 && i+1 < len(tokens) && (tokens[i+1] == "secret" || tokens[i+1] == "secrets")
 }
 
 func isGcloudSecretName(input string, start, end int) bool {
@@ -1605,62 +1801,82 @@ var (
 )
 
 func isSecretKey(key string) bool {
-	tokens := splitKeyTokens(key)
-	if len(tokens) == 0 {
+	var kt keyTokens
+	kt.parse(key)
+	return isSecretKeyTokens(&kt)
+}
+
+func isSecretKeyTokens(kt *keyTokens) bool {
+	if kt.n == 0 {
 		return false
 	}
-	if _, skip := nonSecretKeyPrefixes[tokens[0]]; skip || isExistingSecret(tokens) {
+	if kt.in(nonSecretKeyPrefixes, 0) || kt.isExistingSecret() {
 		return false
 	}
-	if len(tokens) >= 2 {
-		if _, isValSuffix := secretValueSuffixes[tokens[len(tokens)-1]]; isValSuffix {
-			tokens = tokens[:len(tokens)-1]
+	n := kt.n
+	if n >= 2 && kt.in(secretValueSuffixes, n-1) {
+		n--
+	}
+	// Trim trailing qualifiers and numbers, matching withoutQualifiers.
+	for n > 0 {
+		lastIdx := n - 1
+		qualifies := kt.in(nameQualifiers, lastIdx)
+		stem := kt.trimRightDigits(lastIdx)
+		lastLen := kt.tokenLen(lastIdx)
+		if n > 1 && (qualifies || (len(stem) == 0 || (len(stem) == 1 && stem[0] == 'v')) && lastLen <= len(stem)+2) {
+			n--
+			continue
 		}
+		if len(stem) != lastLen {
+			if _, ok := directSecretTailTokens[string(stem)]; ok {
+				return true
+			}
+		}
+		break
 	}
-	tokens = withoutQualifiers(tokens)
-	n := len(tokens)
-	last := tokens[n-1]
-	if _, ok := directSecretTailTokens[last]; ok {
+	lastIdx := n - 1
+	if kt.in(directSecretTailTokens, lastIdx) {
 		return true
 	}
 	for _, word := range gluedSecretTails {
-		if strings.HasSuffix(last, word) && !strings.HasPrefix(last, "no") {
+		if kt.hasSuffix(lastIdx, word) && !kt.hasPrefix(lastIdx, "no") {
 			return true
 		}
 	}
-	if last == "pass" {
+	if kt.equal(lastIdx, "pass") {
 		// proxy_pass and fastcgi_pass are the upstreams of nginx, and the others count something.
 		if n == 1 {
 			return true
 		}
-		switch tokens[n-2] {
-		case "fastcgi", "uwsgi", "scgi", "grpc", "memcached", "by", "first", "second", "single", "multi", "boarding", "band":
+		if kt.equal(n-2, "fastcgi") || kt.equal(n-2, "uwsgi") || kt.equal(n-2, "scgi") ||
+			kt.equal(n-2, "grpc") || kt.equal(n-2, "memcached") || kt.equal(n-2, "by") ||
+			kt.equal(n-2, "first") || kt.equal(n-2, "second") || kt.equal(n-2, "single") ||
+			kt.equal(n-2, "multi") || kt.equal(n-2, "boarding") || kt.equal(n-2, "band") {
 			return false
 		}
 		return true
 	}
 	if n >= 2 {
-		prev := tokens[n-2]
-		if prev == "pass" && last == "phrase" || prev == "erlang" && last == "cookie" {
+		prevIdx := n - 2
+		if kt.equal(prevIdx, "pass") && kt.equal(lastIdx, "phrase") || kt.equal(prevIdx, "erlang") && kt.equal(lastIdx, "cookie") {
 			return true
 		}
 		// The ID of the root token is the token.
-		if last == "id" && prev == "token" && n >= 3 && tokens[n-3] == "root" {
+		if kt.equal(lastIdx, "id") && kt.equal(prevIdx, "token") && n >= 3 && kt.equal(n-3, "root") {
 			return true
 		}
-		if last == "key" {
+		if kt.equal(lastIdx, "key") {
 			// A storage_key is often the path of an object, but AZURE_STORAGE_KEY opens the account.
-			if prev == "storage" && n >= 3 && tokens[n-3] == "azure" {
+			if kt.equal(prevIdx, "storage") && n >= 3 && kt.equal(n-3, "azure") {
 				return true
 			}
-			_, ok := secretKeyCompoundPrefixes[prev]
-			return ok
+			return kt.in(secretKeyCompoundPrefixes, prevIdx)
 		}
-		if last == "auth" && (prev == "basic" || prev == "rediscli") {
+		if kt.equal(lastIdx, "auth") && (kt.equal(prevIdx, "basic") || kt.equal(prevIdx, "rediscli")) {
 			return true
 		}
 		// SECRET_KEY_BASE is the master secret of a Rails application.
-		if last == "base" && prev == "key" && n >= 3 && tokens[n-3] == "secret" {
+		if kt.equal(lastIdx, "base") && kt.equal(prevIdx, "key") && n >= 3 && kt.equal(n-3, "secret") {
 			return true
 		}
 	}
@@ -1682,22 +1898,6 @@ var nameQualifiers = func() map[string]struct{} {
 	return words
 }()
 
-// withoutQualifiers removes the numbers and qualifiers at the end of a name: password2, db_password_old.
-func withoutQualifiers(tokens []string) []string {
-	for n := len(tokens); n > 0; n = len(tokens) {
-		last := tokens[n-1]
-		_, qualifies := nameQualifiers[last]
-		if stem := strings.TrimRight(last, "0123456789"); n > 1 && (qualifies || (stem == "" || stem == "v") && len(last) <= len(stem)+2) {
-			tokens = tokens[:n-1]
-			continue
-		} else if _, ok := directSecretTailTokens[stem]; ok && stem != last {
-			return append(tokens[:n-1:n-1], stem)
-		}
-		break
-	}
-	return tokens
-}
-
 // isWeakName reports whether a name may belong to a secret, if its value looks like one.
 func isWeakName(key string) bool {
 	if isDescribingField(key) && !isSecretID(key) {
@@ -1708,9 +1908,9 @@ func isWeakName(key string) bool {
 
 // isSecretID reports whether key is the secret_id of a Vault AppRole, which is a password.
 func isSecretID(key string) bool {
-	tokens := splitKeyTokens(key)
-	n := len(tokens)
-	return n >= 2 && tokens[n-1] == "id" && tokens[n-2] == "secret"
+	var kt keyTokens
+	kt.parse(key)
+	return kt.n >= 2 && kt.equal(kt.n-1, "id") && kt.equal(kt.n-2, "secret")
 }
 
 // isWeakSecret reports whether val is a secret although its name only says that it may be one, such as
@@ -1751,20 +1951,38 @@ var (
 
 func isSecretKeyValueCandidate(key, val string) bool {
 	trimmed := strings.TrimSpace(val)
-	if trimmed == "" || isPlaceholder(trimmed) || secretRefRe.MatchString(trimmed) || redactedConnStringRe.MatchString(trimmed) {
+	if trimmed == "" || isPlaceholder(trimmed) {
 		return false
 	}
-	switch strings.ToLower(trimmed) {
-	case "true", "false", "null", "nil", "none", "convertto-securestring",
-		// The permission of a workflow (id-token: write) and the unit of a lifetime.
-		"read", "write", "seconds", "minutes", "hours", "days", "required", "optional", "enabled", "disabled":
+	if (strings.IndexByte(trimmed, ':') >= 0 || strings.IndexByte(trimmed, '/') >= 0 || strings.IndexByte(trimmed, '(') >= 0) && secretRefRe.MatchString(trimmed) {
 		return false
 	}
-	if codeRefRe.MatchString(trimmed) || yamlRefRe.MatchString(trimmed) {
+	if strings.Contains(trimmed, "[REDACTED:connection-string-credential]@") && redactedConnStringRe.MatchString(trimmed) {
+		return false
+	}
+	if len(trimmed) <= 22 {
+		var buf [22]byte
+		for i := 0; i < len(trimmed); i++ {
+			buf[i] = asciiLowerTable[trimmed[i]]
+		}
+		switch string(buf[:len(trimmed)]) {
+		case "true", "false", "null", "nil", "none", "convertto-securestring",
+			// The permission of a workflow (id-token: write) and the unit of a lifetime.
+			"read", "write", "seconds", "minutes", "hours", "days", "required", "optional", "enabled", "disabled":
+			return false
+		}
+	}
+	if (strings.IndexByte(trimmed, '.') >= 0 || strings.IndexByte(trimmed, '(') >= 0 || strings.IndexByte(trimmed, '[') >= 0 || strings.HasPrefix(trimmed, "await")) && codeRefRe.MatchString(trimmed) {
+		return false
+	}
+	if trimmed[0] == '!' && yamlRefRe.MatchString(trimmed) {
 		return false
 	}
 	// Another name of the secret: DB_PASSWORD, or users.session_token.
-	if constantRe.MatchString(trimmed) && isSecretKey(trimmed) || fieldRefRe.MatchString(trimmed) && isSecretKey(trimmed[strings.LastIndexByte(trimmed, '.')+1:]) {
+	if trimmed[0] >= 'A' && trimmed[0] <= 'Z' && strings.IndexByte(trimmed, '_') >= 0 && constantRe.MatchString(trimmed) && isSecretKey(trimmed) {
+		return false
+	}
+	if dot := strings.LastIndexByte(trimmed, '.'); dot > 0 && fieldRefRe.MatchString(trimmed) && isSecretKey(trimmed[dot+1:]) {
 		return false
 	}
 	key = strings.TrimSpace(key)
@@ -1772,14 +1990,14 @@ func isSecretKeyValueCandidate(key, val string) bool {
 		return false
 	}
 	// An annotation such as nginx.ingress.kubernetes.io/auth-secret: namespace/name.
-	if annotationRe.MatchString(key) && objectPathRe.MatchString(trimmed) {
+	if strings.IndexByte(key, '/') >= 0 && strings.IndexByte(trimmed, '/') >= 0 && annotationRe.MatchString(key) && objectPathRe.MatchString(trimmed) {
 		return false
 	}
 	// The working directory of a shell, and the upstream of nginx (proxy_pass http://app).
-	if strings.EqualFold(key, "pwd") && workingDirRe.MatchString(trimmed) || isUpstream(key, trimmed) {
+	if len(key) == 3 && equalFoldASCII(key, "pwd") && trimmed[0] == '/' && workingDirRe.MatchString(trimmed) || isUpstream(key, trimmed) {
 		return false
 	}
-	if strings.EqualFold(key, "authorization") && isAuthorizationType(trimmed) {
+	if len(key) == 13 && equalFoldASCII(key, "authorization") && isAuthorizationType(trimmed) {
 		return false
 	}
 	return true
@@ -1788,23 +2006,36 @@ func isSecretKeyValueCandidate(key, val string) bool {
 // namesOther reports whether the value of a key is the name of a file, of an entry in a secret or of a
 // variable: { secretKey = "tls.key" }, { userPasswordKey = "app-password" }, { "x-api-key": apiKey }.
 func namesOther(key, val string) bool {
-	if fileNameRe.MatchString(val) {
+	if strings.IndexByte(val, '.') >= 0 && fileNameRe.MatchString(val) {
 		return true
 	}
-	tokens := splitKeyTokens(key)
-	if n := len(tokens); n >= 2 && tokens[n-1] == "key" && tokens[n-2] != "api" && kebabRe.MatchString(val) && isSecretKey(val) {
+	if key == "" {
+		return false
+	}
+	var kt keyTokens
+	kt.parse(key)
+	if kt.n < 2 {
+		return false
+	}
+	if kt.equal(kt.n-1, "key") && !kt.equal(kt.n-2, "api") && strings.IndexByte(val, '-') >= 0 && kebabRe.MatchString(val) && isSecretKey(val) {
 		return true
 	}
-	words := splitKeyTokens(val)
-	n := len(tokens) - len(words)
-	return len(words) >= 2 && n >= 0 && slices.Equal(tokens[n:], words)
+	var wt keyTokens
+	if !wt.parseMax(val, kt.n) {
+		return false
+	}
+	n := kt.n - wt.n
+	return wt.n >= 2 && n >= 0 && kt.equalSlice(n, &wt)
 }
 
 // isUpstream reports whether a value is the address behind proxy_pass or proxyPass.
 func isUpstream(key, val string) bool {
-	tokens := splitKeyTokens(key)
-	n := len(tokens)
-	return n >= 2 && tokens[n-1] == "pass" && tokens[n-2] == "proxy" && strings.Contains(val, "://")
+	if !strings.Contains(val, "://") {
+		return false
+	}
+	var kt keyTokens
+	kt.parse(key)
+	return kt.n >= 2 && kt.equal(kt.n-1, "pass") && kt.equal(kt.n-2, "proxy")
 }
 
 // workingDirRe matches a path such as /srv/app, but not a password that begins with "/".
@@ -1979,8 +2210,22 @@ func marshalYAMLDocs(docs []any) (string, error) {
 // var.password, $PASSWORD or <password>, or a sequence of scrub markers and templates. Text next to
 // a marker or template may be a secret, so anything but separators disqualifies it.
 func isPlaceholder(s string) bool {
-	if envVarPlaceholderRe.MatchString(s) || refPlaceholderRe.MatchString(s) || anglePlaceholderRe.MatchString(s) {
-		return true
+	if len(s) == 0 {
+		return false
+	}
+	switch s[0] {
+	case '$', '[':
+		if envVarPlaceholderRe.MatchString(s) {
+			return true
+		}
+	case '<':
+		if s[len(s)-1] == '>' && anglePlaceholderRe.MatchString(s) {
+			return true
+		}
+	case 'v', 'l', 'e', 'd', 'm':
+		if strings.IndexByte(s, '.') > 0 && refPlaceholderRe.MatchString(s) {
+			return true
+		}
 	}
 	if referenceEnd(s, 0) < 0 {
 		return false

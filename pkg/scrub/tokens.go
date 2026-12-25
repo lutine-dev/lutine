@@ -76,48 +76,373 @@ var (
 	telegramRe  = regexp.MustCompile(`\b(?:bot)?\d{8,10}:AA[\w-]{33}`)
 )
 
-func findVendorTokens(input string) []rawReplacement {
-	repls := findPrefixed(input, vendorTokens, true)
-	for hint, re := range map[string]*regexp.Regexp{"-us": mailchimpRe, ".atlasv1.": hcpRe, ":AA": telegramRe} {
-		if strings.Contains(input, hint) {
-			for _, loc := range re.FindAllStringIndex(input, -1) {
-				repls = append(repls, rawReplacement{start: loc[0], end: loc[1]})
+var pemPrivateKeyRe = regexp.MustCompile(`(?s)^-----BEGIN (?:[A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?|OpenVPN Static key V1)-----.*?(?:-----END (?:[A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?|OpenVPN Static key V1)-----|\z)`)
+
+func findPEMPrivateKeys(input string) []rawReplacement {
+	if !strings.Contains(input, "-----BEGIN ") {
+		return nil
+	}
+	var repls []rawReplacement
+	for pos := 0; pos < len(input); {
+		rel := strings.Index(input[pos:], "-----BEGIN ")
+		if rel < 0 {
+			break
+		}
+		start := pos + rel
+		if loc := pemPrivateKeyRe.FindStringIndex(input[start:]); loc != nil {
+			end := start + loc[1]
+			repls = append(repls, rawReplacement{start: start, end: end})
+			pos = end
+		} else {
+			pos = start + len("-----BEGIN ")
+		}
+	}
+	return repls
+}
+
+func findAWSAccessKeys(input string) []rawReplacement {
+	var repls []rawReplacement
+	n := len(input)
+	for _, prefix := range []string{"AKIA", "ASIA"} {
+		for pos := 0; pos+20 <= n; {
+			rel := strings.Index(input[pos:], prefix)
+			if rel < 0 {
+				break
+			}
+			start := pos + rel
+			pos = start + 4
+			if start+20 > n {
+				break
+			}
+			if start > 0 && wordIdentTable[input[start-1]] {
+				continue
+			}
+			if start+20 < n && wordIdentTable[input[start+20]] {
+				continue
+			}
+			ok := true
+			for i := start + 4; i < start+20; i++ {
+				c := input[i]
+				if !((c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z')) {
+					ok = false
+					break
+				}
+			}
+			if ok {
+				repls = append(repls, rawReplacement{start: start, end: start + 20})
+				pos = start + 20
 			}
 		}
 	}
 	return mergeReplacements(repls)
 }
 
-// findPrefixed finds tokens by their prefix. If they are words, no letter or digit stands before them.
-func findPrefixed(input string, tokens []prefixedToken, areWords bool) []rawReplacement {
+func findGitHubTokens(input string) []rawReplacement {
 	var repls []rawReplacement
-	for _, t := range tokens {
-		for _, prefix := range t.prefixes {
-			for pos := 0; ; {
-				i := strings.Index(input[pos:], prefix)
-				if i < 0 {
-					break
-				}
-				start := pos + i
-				pos = start + len(prefix)
-				if areWords && start > 0 && isTokenByte(input[start-1]) && strings.IndexByte("+/-", input[start-1]) < 0 {
+	n := len(input)
+	for _, spec := range []struct {
+		prefix string
+		minLen int
+	}{
+		{"ghp_", 40}, {"gho_", 40}, {"ghu_", 40}, {"ghs_", 40}, {"ghr_", 40}, {"github_pat_", 33},
+	} {
+		for pos := 0; pos+spec.minLen <= n; {
+			rel := strings.Index(input[pos:], spec.prefix)
+			if rel < 0 {
+				break
+			}
+			start := pos + rel
+			pos = start + len(spec.prefix)
+			if start > 0 && wordIdentTable[input[start-1]] {
+				continue
+			}
+			end := pos
+			for end < n && wordIdentTable[input[end]] {
+				end++
+			}
+			if end-start >= spec.minLen {
+				repls = append(repls, rawReplacement{start: start, end: end})
+				pos = end
+			}
+		}
+	}
+	return mergeReplacements(repls)
+}
+
+func findVaultTokens(input string) []rawReplacement {
+	var repls []rawReplacement
+	n := len(input)
+	for pos := 0; pos+26 <= n; {
+		rel := strings.Index(input[pos:], "s.")
+		if rel < 0 {
+			break
+		}
+		idx := pos + rel
+		pos = idx + 2
+		// Either hvs.[A-Za-z0-9_-]{24,} or s.[A-Za-z0-9]{24,}
+		if idx >= 2 && input[idx-2] == 'h' && input[idx-1] == 'v' {
+			start := idx - 2
+			if start > 0 && wordIdentTable[input[start-1]] {
+				continue
+			}
+			end := idx + 2
+			for end < n && fieldKeyByteTable[input[end]] {
+				end++
+			}
+			if end-(idx+2) >= 24 && (end == n || !wordIdentTable[input[end]]) {
+				// Ensure the last char matched is \w (for \b at end): wait, regexp \b after [A-Za-z0-9_-]{24,}
+				// requires boundary between last char and next char. If last char is '-', \b matches before \w!
+				// Check exact match via small window if ending in '-'.
+				if input[end-1] != '-' {
+					repls = append(repls, rawReplacement{start: start, end: end})
+					pos = end
 					continue
 				}
-				window := input[start:min(len(input), start+maxTokenWindow)]
-				loc := t.re.FindStringIndex(window)
-				if loc == nil {
-					continue
+				for end > idx+2+24 && input[end-1] == '-' && (end == n || !wordIdentTable[input[end]]) {
+					end--
 				}
-				if pos = start + loc[1]; loc[1] == maxTokenWindow {
-					for pos < len(input) && isTokenByte(input[pos]) {
-						pos++
+				if end-(idx+2) >= 24 {
+					lastIsW := wordIdentTable[input[end-1]]
+					nextIsW := end < n && wordIdentTable[input[end]]
+					if lastIsW != nextIsW {
+						repls = append(repls, rawReplacement{start: start, end: end})
+						pos = end
 					}
 				}
-				repls = append(repls, rawReplacement{start: start, end: pos})
+			}
+			continue
+		}
+		if idx > 0 && wordIdentTable[input[idx-1]] {
+			continue
+		}
+		end := idx + 2
+		for end < n {
+			c := input[end]
+			if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')) {
+				break
+			}
+			end++
+		}
+		if end-(idx+2) >= 24 && (end == n || !wordIdentTable[input[end]]) {
+			repls = append(repls, rawReplacement{start: idx, end: end})
+			pos = end
+		}
+	}
+	return repls
+}
+
+func findGCPAPIKeys(input string) []rawReplacement {
+	var repls []rawReplacement
+	n := len(input)
+	for pos := 0; pos+39 <= n; {
+		rel := strings.Index(input[pos:], "AIza")
+		if rel < 0 {
+			break
+		}
+		start := pos + rel
+		pos = start + 4
+		if start+39 > n {
+			break
+		}
+		if start > 0 && wordIdentTable[input[start-1]] {
+			continue
+		}
+		ok := true
+		for i := start + 4; i < start+39; i++ {
+			if !fieldKeyByteTable[input[i]] {
+				ok = false
+				break
+			}
+		}
+		if !ok {
+			continue
+		}
+		lastIsW := wordIdentTable[input[start+38]]
+		nextIsW := start+39 < n && wordIdentTable[input[start+39]]
+		if lastIsW != nextIsW {
+			repls = append(repls, rawReplacement{start: start, end: start + 39})
+			pos = start + 39
+		}
+	}
+	return repls
+}
+
+func findSlackTokens(input string) []rawReplacement {
+	var repls []rawReplacement
+	n := len(input)
+	for pos := 0; pos+15 <= n; {
+		rel := strings.Index(input[pos:], "xox")
+		if rel < 0 {
+			break
+		}
+		start := pos + rel
+		pos = start + 3
+		if start+15 > n || start > 0 && wordIdentTable[input[start-1]] {
+			continue
+		}
+		t := input[start+3]
+		if (t != 'b' && t != 'a' && t != 'p' && t != 'r' && t != 's') || input[start+4] != '-' {
+			continue
+		}
+		end := start + 5
+		for end < n {
+			c := input[end]
+			if !((c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '-') {
+				break
+			}
+			end++
+		}
+		if end-(start+5) >= 10 {
+			for end > start+15 {
+				lastIsW := wordIdentTable[input[end-1]]
+				nextIsW := end < n && wordIdentTable[input[end]]
+				if lastIsW != nextIsW {
+					break
+				}
+				end--
+			}
+			lastIsW := wordIdentTable[input[end-1]]
+			nextIsW := end < n && wordIdentTable[input[end]]
+			if end-(start+5) >= 10 && lastIsW != nextIsW {
+				repls = append(repls, rawReplacement{start: start, end: end})
+				pos = end
 			}
 		}
 	}
 	return repls
+}
+
+func findJWTTokens(input string) []rawReplacement {
+	var repls []rawReplacement
+	n := len(input)
+	for pos := 0; pos+38 <= n; {
+		rel := strings.Index(input[pos:], "eyJ")
+		if rel < 0 {
+			break
+		}
+		start := pos + rel
+		pos = start + 3
+		if start > 0 && wordIdentTable[input[start-1]] {
+			continue
+		}
+		p := start + 3
+		for p < n && fieldKeyByteTable[input[p]] {
+			p++
+		}
+		if p-(start+3) < 10 || p+14 >= n || input[p] != '.' || input[p+1] != 'e' || input[p+2] != 'y' || input[p+3] != 'J' {
+			continue
+		}
+		q := p + 4
+		for q < n && fieldKeyByteTable[input[q]] {
+			q++
+		}
+		if q-(p+4) < 10 || q+11 > n || input[q] != '.' {
+			continue
+		}
+		r := q + 1
+		for r < n && fieldKeyByteTable[input[r]] {
+			r++
+		}
+		if r-(q+1) >= 10 {
+			for r > q+11 {
+				lastIsW := wordIdentTable[input[r-1]]
+				nextIsW := r < n && wordIdentTable[input[r]]
+				if lastIsW != nextIsW {
+					break
+				}
+				r--
+			}
+			lastIsW := wordIdentTable[input[r-1]]
+			nextIsW := r < n && wordIdentTable[input[r]]
+			if r-(q+1) >= 10 && lastIsW != nextIsW {
+				repls = append(repls, rawReplacement{start: start, end: r})
+				pos = r
+			}
+		}
+	}
+	return repls
+}
+
+type vendorPrefixEntry struct {
+	prefix string
+	re     *regexp.Regexp
+}
+
+var (
+	vendorPairBits [1024]uint64
+	vendorByPair   map[uint16][]vendorPrefixEntry
+)
+
+func init() {
+	vendorByPair = make(map[uint16][]vendorPrefixEntry, 64)
+	for _, t := range vendorTokens {
+		for _, prefix := range t.prefixes {
+			pair := uint16(prefix[0])<<8 | uint16(prefix[1])
+			vendorPairBits[pair>>6] |= 1 << (pair & 63)
+			vendorByPair[pair] = append(vendorByPair[pair], vendorPrefixEntry{prefix: prefix, re: t.re})
+		}
+	}
+}
+
+func findVendorTokens(input string) []rawReplacement {
+	var repls []rawReplacement
+	n := len(input)
+	// Single-pass 2-byte bitmap scan across all vendor token prefixes (replaces 59 separate full-text scans).
+	if n >= 2 {
+		for pos := 0; pos < n-1; {
+			pair := uint16(input[pos])<<8 | uint16(input[pos+1])
+			if vendorPairBits[pair>>6]&(1<<(pair&63)) == 0 {
+				pos++
+				continue
+			}
+			if pos > 0 && tokenByteTable[input[pos-1]] && input[pos-1] != '+' && input[pos-1] != '/' && input[pos-1] != '-' {
+				pos++
+				continue
+			}
+			matchedEnd := 0
+			for _, entry := range vendorByPair[pair] {
+				if !strings.HasPrefix(input[pos:], entry.prefix) {
+					continue
+				}
+				window := input[pos:min(n, pos+maxTokenWindow)]
+				loc := entry.re.FindStringIndex(window)
+				if loc == nil {
+					continue
+				}
+				end := pos + loc[1]
+				if loc[1] == maxTokenWindow {
+					for end < n && tokenByteTable[input[end]] {
+						end++
+					}
+				}
+				repls = append(repls, rawReplacement{start: pos, end: end})
+				if end > matchedEnd {
+					matchedEnd = end
+				}
+			}
+			if matchedEnd > pos {
+				pos = matchedEnd
+			} else {
+				pos++
+			}
+		}
+	}
+	if strings.Contains(input, "-us") {
+		for _, loc := range mailchimpRe.FindAllStringIndex(input, -1) {
+			repls = append(repls, rawReplacement{start: loc[0], end: loc[1]})
+		}
+	}
+	if strings.Contains(input, ".atlasv1.") {
+		for _, loc := range hcpRe.FindAllStringIndex(input, -1) {
+			repls = append(repls, rawReplacement{start: loc[0], end: loc[1]})
+		}
+	}
+	if strings.Contains(input, ":AA") {
+		for _, loc := range telegramRe.FindAllStringIndex(input, -1) {
+			repls = append(repls, rawReplacement{start: loc[0], end: loc[1]})
+		}
+	}
+	return mergeReplacements(repls)
 }
 
 var (
@@ -127,8 +452,6 @@ var (
 		`hooks\.zapier\.com/hooks/catch/|chat\.googleapis\.com/v1/spaces/[\w-]+/messages\?key=)([^\s"'<>\\?#]{8,}(?:\?[^\s"'<>\\#]*)?)`)
 	// hookURLRe captures the path of other addresses that take events. A random part of it is a key.
 	hookURLRe = regexp.MustCompile(`(?i)https?://(?:[\w.-]*hooks?\.[\w.:-]+/|[\w.:-]+/(?:[\w./-]*/)?(?:(?:web)?hooks?|integrations?)/)([\w./-]+)`)
-	// signedQueryRe captures the value of a URL parameter that signs or opens the address.
-	signedQueryRe = regexp.MustCompile(`(?i)(?:[?&]|&amp;|\\u0026)(sig|signature|x-(?:amz|goog)-(?:signature|security-token)|code|key|auth|apikey|hmac|hash)=([^&\s"'<>\\#]{8,})`)
 	// urlUserRe captures the user of a URL without a password, which is where a token stands.
 	urlUserRe = regexp.MustCompile(`\b[A-Za-z][A-Za-z0-9+.-]{1,20}://([^:@/\s"'<>\\\[\]]{12,})(?::[\w-]*)?@`)
 	// userInfoRe captures the password in addresses without "://": the DSN of Go's MySQL driver, Oracle's
@@ -144,18 +467,87 @@ var (
 	objectIDRe = regexp.MustCompile(`^(?:A[A-Z]{3}[A-Z0-9]{17}|(?:0oa|0ob|00o|00u|00g|aus|exk)[A-Za-z0-9]{17}|(?:price|prod|cus|acct|plan|sub|pi|evt|we|org|user|team|proj|txn)_[A-Za-z0-9]+)$`)
 	// versionIDRe matches the names that the Serverless Framework gives the versions of functions.
 	versionIDRe = regexp.MustCompile(`LambdaVersion[A-Za-z0-9]{40,}$`)
-	// addressRe matches the start of an ARN up to the word behind it.
-	addressRe = regexp.MustCompile(`arn:aws[^\s"'<>,]*$`)
-	// urlBeforeRe matches the start of a URL up to a word in its path.
-	urlBeforeRe = regexp.MustCompile(`[A-Za-z][\w+.-]*://[^\s"'<>?#=&]*$`)
 	// documentURLRe matches the start of the address of a document, which has a random ID.
 	documentURLRe = regexp.MustCompile(`://(?:docs|drive|sheets|slides)\.google\.$`)
 	uuidRe        = regexp.MustCompile(`(?i)^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
-	// nameBeforeRe captures the name in front of a value, which may be an option.
-	nameBeforeRe = regexp.MustCompile("([A-Za-z_][\\w.-]*)(?:\\\\*[\"'`])?\\]?\\s*(?:=>|[:=])\\s*(?:!!?\\w+\\s+)?\\\\*[\"'`]?$|(?:^|\\s)--?([A-Za-z][\\w-]*)[ \\t]+\\\\*[\"'`]?$|\\b(\\w+[_-](?:secret|token|key|password))[ \\t]+[\"']?$")
-	listBeforeRe = regexp.MustCompile("([A-Za-z_][\\w.-]*)(?:\\\\*[\"'`])?\\s*(?:=>|[:=])\\s*\\[[^\\[\\]{}]*$")
-	hashBeforeRe = regexp.MustCompile(`(?i)(?:sha-?\d{1,3}|md5|vault:v\d+|ssh-(?:rsa|dss|ed25519)|ecdsa-[\w-]+)[ :=-]$`)
+	hashBeforeRe  = regexp.MustCompile(`(?i)(?:sha-?\d{1,3}|md5|vault:v\d+|ssh-(?:rsa|dss|ed25519)|ecdsa-[\w-]+)[ :=-]$`)
 )
+
+func findPasswordHashes(input string) []rawReplacement {
+	if !strings.ContainsAny(input, "${") {
+		return nil
+	}
+	re := passwordHashes[0].re
+	var repls []rawReplacement
+	for pos := 0; pos < len(input); {
+		c := input[pos]
+		if c != '$' && c != '{' {
+			// Jump to next '$' or '{' using SIMD IndexByte when possible.
+			d := strings.IndexByte(input[pos:], '$')
+			b := strings.IndexByte(input[pos:], '{')
+			if d < 0 && b < 0 {
+				break
+			}
+			if d < 0 {
+				pos += b
+			} else if b < 0 || d < b {
+				pos += d
+			} else {
+				pos += b
+			}
+			c = input[pos]
+		}
+		start := pos
+		pos++
+		// Quick prefix filter matching passwordHashes prefixes.
+		rest := input[start:]
+		matched := false
+		if c == '$' && len(rest) >= 3 {
+			switch rest[1] {
+			case '1', '5', '6', '7', 'y':
+				matched = rest[2] == '$'
+			case '2':
+				matched = true
+			case 'g':
+				matched = len(rest) >= 4 && rest[2] == 'y' && rest[3] == '$'
+			case 'a':
+				matched = strings.HasPrefix(rest, "$apr1$") || strings.HasPrefix(rest, "$argon2")
+			case 's':
+				matched = strings.HasPrefix(rest, "$scrypt$")
+			case 'p':
+				matched = strings.HasPrefix(rest, "$pbkdf2")
+			}
+		} else if c == '{' && len(rest) >= 5 {
+			switch rest[1] {
+			case 'S':
+				matched = strings.HasPrefix(rest, "{SSHA") || strings.HasPrefix(rest, "{SHA") || strings.HasPrefix(rest, "{SMD5")
+			case 'M':
+				matched = strings.HasPrefix(rest, "{MD5")
+			case 'C':
+				matched = strings.HasPrefix(rest, "{CRYPT")
+			case 'P':
+				matched = strings.HasPrefix(rest, "{PBKDF2")
+			}
+		}
+		if !matched {
+			continue
+		}
+		window := input[start:min(len(input), start+maxTokenWindow)]
+		loc := re.FindStringIndex(window)
+		if loc == nil {
+			continue
+		}
+		end := start + loc[1]
+		if loc[1] == maxTokenWindow {
+			for end < len(input) && tokenByteTable[input[end]] {
+				end++
+			}
+		}
+		repls = append(repls, rawReplacement{start: start, end: end})
+		pos = end
+	}
+	return mergeReplacements(repls)
+}
 
 func findSecretURLParts(input string) []rawReplacement {
 	if !strings.Contains(input, "/") {
@@ -167,50 +559,207 @@ func findSecretURLParts(input string) []rawReplacement {
 			repls = append(repls, rawReplacement{start: start, end: end})
 		}
 	}
-	if lower := strings.ToLower(input); containsAny(lower, []string{"hook", "pagerduty", "chat.googleapis"}) {
+	hasHook := containsFoldASCII(input, "hook")
+	if hasHook || containsFoldASCII(input, "pagerduty") || containsFoldASCII(input, "chat.googleapis") {
 		for _, loc := range webhookRe.FindAllStringSubmatchIndex(input, -1) {
 			add(loc[2], loc[3])
 		}
 	}
-	for _, loc := range hookURLRe.FindAllStringSubmatchIndex(input, -1) {
-		for start := loc[2]; start < loc[3]; {
-			end := loc[3]
-			if i := strings.IndexByte(input[start:end], '/'); i >= 0 {
-				end = start + i
+	hasScheme := strings.Contains(input, "://")
+	if hasScheme && (hasHook || containsFoldASCII(input, "integration")) {
+		for _, loc := range hookURLRe.FindAllStringSubmatchIndex(input, -1) {
+			for start := loc[2]; start < loc[3]; {
+				end := loc[3]
+				if i := strings.IndexByte(input[start:end], '/'); i >= 0 {
+					end = start + i
+				}
+				if part := input[start:end]; uuidRe.MatchString(part) || looksRandom(part, true) || looksRandom(part[strings.LastIndexByte(part, '-')+1:], true) {
+					add(start, end)
+				}
+				start = end + 1
 			}
-			if part := input[start:end]; uuidRe.MatchString(part) || looksRandom(part, true) || looksRandom(part[strings.LastIndexByte(part, '-')+1:], true) {
-				add(start, end)
-			}
-			start = end + 1
 		}
 	}
-	var queries [][]int
-	if strings.ContainsAny(input, "?&") || strings.Contains(input, `\u0026`) {
-		queries = signedQueryRe.FindAllStringSubmatchIndex(input, -1)
-	}
-	for _, loc := range queries {
-		name, value := strings.ToLower(input[loc[2]:loc[3]]), input[loc[4]:loc[5]]
-		signs := strings.HasPrefix(name, "sig") || strings.HasPrefix(name, "x-") || name == "apikey"
-		if signs || looksRandom(strings.TrimRight(value, "="), true) || uuidRe.MatchString(value) && strings.Contains(input[max(0, loc[0]-maxPairLen):loc[0]], "webhook") {
-			add(loc[4], loc[5])
-		}
+	if strings.ContainsAny(input, "?&") || containsFoldASCII(input, `\u0026`) {
+		scanSignedQueries(input, add)
 	}
 	if !strings.Contains(input, "@") {
 		return mergeReplacements(repls)
 	}
-	for _, loc := range urlUserRe.FindAllStringSubmatchIndex(input, -1) {
-		if user := input[loc[2]:loc[3]]; looksRandom(user, true) {
-			add(loc[2], loc[3])
+	if hasScheme {
+		for pos := 0; pos < len(input); {
+			rel := strings.Index(input[pos:], "://")
+			if rel < 0 {
+				break
+			}
+			sep := pos + rel
+			after := sep + 3
+			// Quick scan: look for '@' before whitespace, quote, '/', '<', '>', '\', '[', ']'.
+			atPos := -1
+			tokEnd := after
+			for tokEnd < len(input) {
+				c := input[tokEnd]
+				if c == '@' {
+					atPos = tokEnd
+					break
+				}
+				if spaceByteTable[c] || c == '/' || c == '"' || c == '\'' || c == '<' || c == '>' || c == '\\' || c == '[' || c == ']' {
+					break
+				}
+				tokEnd++
+			}
+			if atPos < 0 || atPos-after < 12 {
+				pos = after
+				continue
+			}
+			// Walk back across valid scheme [A-Za-z0-9+.-] (max 21 chars + 1 for \b check).
+			winStart := max(0, sep-22)
+			if loc := urlUserRe.FindStringSubmatchIndex(input[winStart : atPos+1]); loc != nil {
+				uStart, uEnd := winStart+loc[2], winStart+loc[3]
+				if looksRandom(input[uStart:uEnd], true) {
+					add(uStart, uEnd)
+				}
+			}
+			pos = atPos + 1
 		}
 	}
-	for _, loc := range userInfoRe.FindAllStringSubmatchIndex(input, -1) {
-		for group := 2; group < len(loc); group += 2 {
-			if loc[group] >= 0 && (group < 6 || looksLikePassword(input[loc[group]:loc[group+1]])) {
-				add(loc[group], loc[group+1])
+	// @-driven scan for userInfoRe: only run userInfoRe on lines that have ':' or '/' in the token before '@'.
+	lastLineEnd := -1
+	for pos := 0; pos < len(input); {
+		rel := strings.IndexByte(input[pos:], '@')
+		if rel < 0 {
+			break
+		}
+		at := pos + rel
+		pos = at + 1
+		if at < lastLineEnd {
+			continue
+		}
+		// Walk backwards from '@' stopping at whitespace, quotes, or '\'.
+		hasSep := false
+		for p := at - 1; p >= 0; p-- {
+			c := input[p]
+			if c == ':' || c == '/' {
+				hasSep = true
+				break
+			}
+			if spaceByteTable[c] || c == '\'' || c == '\\' {
+				break
+			}
+			if c == '"' && (p == 0 || input[p-1] != '/') && p != at-1 {
+				break
+			}
+		}
+		if !hasSep {
+			continue
+		}
+		lineStart := strings.LastIndexByte(input[:at], '\n') + 1
+		lineEnd := len(input)
+		if nl := strings.IndexByte(input[at:], '\n'); nl >= 0 {
+			lineEnd = at + nl
+		}
+		lastLineEnd = lineEnd
+		for _, loc := range userInfoRe.FindAllStringSubmatchIndex(input[lineStart:lineEnd], -1) {
+			for group := 2; group < len(loc); group += 2 {
+				if loc[group] >= 0 {
+					s, e := lineStart+loc[group], lineStart+loc[group+1]
+					if group < 6 || looksLikePassword(input[s:e]) {
+						add(s, e)
+					}
+				}
 			}
 		}
 	}
 	return mergeReplacements(repls)
+}
+
+func scanSignedQueries(input string, add func(start, end int)) {
+	n := len(input)
+	for i := 0; i < n; {
+		c := input[i]
+		nameStart := -1
+		if c == '?' {
+			nameStart = i + 1
+		} else if c == '&' {
+			if hasPrefixFoldASCII(input[i+1:], "amp;") {
+				nameStart = i + 5
+			} else {
+				nameStart = i + 1
+			}
+		} else if c == '\\' && hasPrefixFoldASCII(input[i:], `\u0026`) {
+			nameStart = i + 6
+		} else {
+			i++
+			continue
+		}
+		if nameStart >= n {
+			break
+		}
+		rest := input[nameStart:]
+		var nameLen int
+		switch asciiLowerTable[rest[0]] {
+		case 's':
+			if hasPrefixFoldASCII(rest, "signature=") {
+				nameLen = 9
+			} else if hasPrefixFoldASCII(rest, "sig=") {
+				nameLen = 3
+			}
+		case 'x':
+			if hasPrefixFoldASCII(rest, "x-amz-signature=") {
+				nameLen = 15
+			} else if hasPrefixFoldASCII(rest, "x-amz-security-token=") {
+				nameLen = 20
+			} else if hasPrefixFoldASCII(rest, "x-goog-signature=") {
+				nameLen = 16
+			} else if hasPrefixFoldASCII(rest, "x-goog-security-token=") {
+				nameLen = 21
+			}
+		case 'c':
+			if hasPrefixFoldASCII(rest, "code=") {
+				nameLen = 4
+			}
+		case 'k':
+			if hasPrefixFoldASCII(rest, "key=") {
+				nameLen = 3
+			}
+		case 'a':
+			if hasPrefixFoldASCII(rest, "apikey=") {
+				nameLen = 6
+			} else if hasPrefixFoldASCII(rest, "auth=") {
+				nameLen = 4
+			}
+		case 'h':
+			if hasPrefixFoldASCII(rest, "hmac=") {
+				nameLen = 4
+			} else if hasPrefixFoldASCII(rest, "hash=") {
+				nameLen = 4
+			}
+		}
+		if nameLen == 0 {
+			i++
+			continue
+		}
+		vStart := nameStart + nameLen + 1 // skip '='
+		vEnd := vStart
+		for vEnd < n {
+			vc := input[vEnd]
+			if vc == '&' || spaceByteTable[vc] || vc == '"' || vc == '\'' || vc == '<' || vc == '>' || vc == '\\' || vc == '#' {
+				break
+			}
+			vEnd++
+		}
+		if vEnd-vStart >= 8 {
+			name := input[nameStart : nameStart+nameLen]
+			value := input[vStart:vEnd]
+			signs := hasPrefixFoldASCII(name, "sig") || hasPrefixFoldASCII(name, "x-") || equalFoldASCII(name, "apikey")
+			if signs || looksRandom(strings.TrimRight(value, "="), true) || uuidRe.MatchString(value) && strings.Contains(input[max(0, i-maxPairLen):i], "webhook") {
+				add(vStart, vEnd)
+			}
+			i = vEnd
+			continue
+		}
+		i++
+	}
 }
 
 // harmlessNames are the last words of names whose values may look random but open nothing.
@@ -248,28 +797,38 @@ const (
 )
 
 func hintOf(name string) nameHint {
-	tokens := splitKeyTokens(name)
-	n := len(tokens)
+	var kt keyTokens
+	kt.parse(name)
+	return hintOfTokens(&kt, kt.n)
+}
+
+func hintOfTokens(kt *keyTokens, n int) nameHint {
 	if n == 0 {
 		return saysNothing
 	}
-	last := tokens[n-1]
-	if last == "key" || last == "keys" {
-		if n >= 2 {
-			if _, ok := harmlessKeys[tokens[n-2]]; ok {
-				return saysHarmless
-			}
+	lastIdx := n - 1
+	if kt.equal(lastIdx, "key") || kt.equal(lastIdx, "keys") {
+		if n >= 2 && kt.in(harmlessKeys, n-2) {
+			return saysHarmless
 		}
 		return saysMaybe
 	}
-	if _, ok := harmlessNames[last]; ok {
+	if kt.in(harmlessNames, lastIdx) {
 		return saysHarmless
 	}
 	// source_code_hash_value, public_key_openssh, certificate_pem.
-	if _, ok := secretValueSuffixes[last]; ok && n >= 2 {
-		return hintOf(strings.Join(tokens[:n-1], "_"))
+	if kt.in(secretValueSuffixes, lastIdx) && n >= 2 {
+		return hintOfTokens(kt, n-1)
 	}
-	if _, ok := weakNames[last]; ok || isSecretKey(name) {
+	if kt.in(weakNames, lastIdx) {
+		return saysMaybe
+	}
+	// Check isSecretKey on the prefix tokens[0:n].
+	saved := kt.n
+	kt.n = n
+	secret := isSecretKeyTokens(kt)
+	kt.n = saved
+	if secret {
 		return saysMaybe
 	}
 	return saysNothing
@@ -282,12 +841,12 @@ func findRandomTokens(input, key string) []rawReplacement {
 	var public [][]int // the certificates and public keys
 	searched := false
 	for pos := 0; pos < len(input); {
-		if !isTokenByte(input[pos]) {
+		if !tokenByteTable[input[pos]] {
 			pos++
 			continue
 		}
 		start := pos
-		for pos < len(input) && isTokenByte(input[pos]) {
+		for pos < len(input) && tokenByteTable[input[pos]] {
 			pos++
 		}
 		if pos-start < minRandomLen {
@@ -297,21 +856,25 @@ func findRandomTokens(input, key string) []rawReplacement {
 		for end < len(input) && input[end] == '=' && end < pos+2 {
 			end++
 		}
-		parts := randomParts(input[start:pos], true, false)
+		tok := input[start:pos]
+		if hasHarmlessTokenPrefix(tok) {
+			continue
+		}
+		parts := randomParts(tok, true, false)
 		if len(parts) == 0 {
 			continue
 		}
-		inURL := strings.Contains(input[start:pos], "/") && urlBeforeRe.MatchString(input[max(0, start-maxReferenceLen):start])
+		inURL := strings.IndexByte(tok, '/') >= 0 && hasURLBefore(input, start)
 		if inURL {
-			if parts = randomParts(input[start:pos], true, true); len(parts) == 0 {
+			if parts = randomParts(tok, true, true); len(parts) == 0 {
 				continue
 			}
 		}
 		hint := hintBefore(input, start, end, key)
 		if hint == saysNothing {
-			parts = randomParts(input[start:pos], false, inURL)
+			parts = randomParts(tok, false, inURL)
 		}
-		if hint == saysHarmless || len(parts) == 0 || isHarmlessToken(input[start:pos]) {
+		if hint == saysHarmless || len(parts) == 0 || isHarmlessToken(tok) {
 			continue
 		}
 		if !searched {
@@ -332,37 +895,353 @@ func findRandomTokens(input, key string) []rawReplacement {
 }
 
 func isTokenByte(c byte) bool {
-	return isASCIILetter(c) || c >= '0' && c <= '9' || c == '+' || c == '/' || c == '_' || c == '-'
+	return tokenByteTable[c]
+}
+
+// hasURLBefore matches urlBeforeRe (`[A-Za-z][\w+.-]*://[^\s"'<>?#=&]*$`) ending at start.
+func hasURLBefore(input string, start int) bool {
+	from := max(0, start-maxReferenceLen)
+	p := start
+	for p > from {
+		c := input[p-1]
+		if spaceByteTable[c] || c == '"' || c == '\'' || c == '<' || c == '>' || c == '?' || c == '#' || c == '=' || c == '&' {
+			break
+		}
+		p--
+	}
+	idx := strings.Index(input[p:start], "://")
+	if idx <= 0 {
+		return false
+	}
+	scheme := input[p : p+idx]
+	// Need at least one [A-Za-z] followed by [\w+.-]* ending at scheme end.
+	for i := len(scheme) - 1; i >= 0; i-- {
+		c := scheme[i]
+		if isASCIILetter(c) {
+			return true
+		}
+		if !wordIdentTable[c] && c != '+' && c != '.' && c != '-' {
+			return false
+		}
+	}
+	return false
+}
+
+// hasARNBefore matches addressRe (`arn:aws[^\s"'<>,]*$`) ending at start.
+func hasARNBefore(input string, start int) bool {
+	from := max(0, start-maxPairLen)
+	p := start
+	for p > from {
+		c := input[p-1]
+		if spaceByteTable[c] || c == '"' || c == '\'' || c == '<' || c == '>' || c == ',' {
+			break
+		}
+		p--
+	}
+	return strings.Contains(input[p:start], "arn:aws")
+}
+
+// matchNameBefore matches nameBeforeRe anchored at the end of before.
+func matchNameBefore(before string) string {
+	n := len(before)
+	if n == 0 {
+		return ""
+	}
+	p := n
+	hadBacktick := false
+	if before[p-1] == '"' || before[p-1] == '\'' || before[p-1] == '`' {
+		hadBacktick = before[p-1] == '`'
+		p--
+	}
+	bsStart := p
+	for p > 0 && before[p-1] == '\\' {
+		p--
+	}
+	hadBackslashes := p < bsStart
+	afterQuote := p
+
+	// Branch 1: ([A-Za-z_][\w.-]*)(?:\\*["'`])?\]?\s*(?:=>|[:=])\s*(?:!!?\w+\s+)?\\*["'`]?$
+	{
+		q := afterQuote
+		for q > 0 && spaceByteTable[before[q-1]] {
+			q--
+		}
+		// Optional YAML tag: (?:!!?\w+\s+)?
+		// Only valid if there was trailing whitespace between the tag and afterQuote.
+		if q < afterQuote && q > 1 && wordIdentTable[before[q-1]] {
+			t := q
+			for t > 0 && wordIdentTable[before[t-1]] {
+				t--
+			}
+			if t > 0 && before[t-1] == '!' {
+				t--
+				if t > 0 && before[t-1] == '!' {
+					t--
+				}
+				// Check if preceded by \s*(?:=>|[:=])
+				u := t
+				for u > 0 && spaceByteTable[before[u-1]] {
+					u--
+				}
+				if u > 0 && (before[u-1] == ':' || before[u-1] == '=' || (before[u-1] == '>' && u >= 2 && before[u-2] == '=')) {
+					q = u
+				}
+			}
+		}
+		matchedSep := false
+		if q > 0 {
+			if before[q-1] == '>' && q >= 2 && before[q-2] == '=' {
+				q -= 2
+				matchedSep = true
+			} else if before[q-1] == ':' || before[q-1] == '=' {
+				q--
+				matchedSep = true
+			}
+		}
+		if matchedSep {
+			for q > 0 && spaceByteTable[before[q-1]] {
+				q--
+			}
+			if q > 0 && before[q-1] == ']' {
+				q--
+			}
+			if q > 0 && (before[q-1] == '"' || before[q-1] == '\'' || before[q-1] == '`') {
+				q--
+				for q > 0 && before[q-1] == '\\' {
+					q--
+				}
+			}
+			end := q
+			s := end
+			for s > 0 && identByteTable[before[s-1]] {
+				s--
+			}
+			for s < end && !isASCIILetter(before[s]) && before[s] != '_' {
+				s++
+			}
+			if s < end {
+				return before[s:end]
+			}
+		}
+	}
+
+	// Branch 2: (?:^|\s)--?([A-Za-z][\w-]*)[ \t]+\\*["'`]?$
+	{
+		q := afterQuote
+		for q > 0 && (before[q-1] == ' ' || before[q-1] == '\t') {
+			q--
+		}
+		if q < afterQuote && q > 0 {
+			end := q
+			s := end
+			for s > 0 && fieldKeyByteTable[before[s-1]] {
+				s--
+			}
+			// Check for leading - or -- right after start or whitespace.
+			if s < end && before[s] == '-' && (s == 0 || spaceByteTable[before[s-1]]) {
+				ns := s + 1
+				if ns < end && before[ns] == '-' {
+					ns++
+				}
+				if ns < end && isASCIILetter(before[ns]) {
+					return before[ns:end]
+				}
+			}
+		}
+	}
+
+	// Branch 3: \b(\w+[_-](?:secret|token|key|password))[ \t]+["']?$
+	if !hadBacktick && !hadBackslashes {
+		q := afterQuote
+		for q > 0 && (before[q-1] == ' ' || before[q-1] == '\t') {
+			q--
+		}
+		if q < afterQuote && q >= 5 {
+			var sufLen int
+			switch before[q-1] {
+			case 't':
+				if q >= 7 && before[q-6:q] == "secret" {
+					sufLen = 6
+				}
+			case 'n':
+				if q >= 6 && before[q-5:q] == "token" {
+					sufLen = 5
+				}
+			case 'y':
+				if q >= 4 && before[q-3:q] == "key" {
+					sufLen = 3
+				}
+			case 'd':
+				if q >= 9 && before[q-8:q] == "password" {
+					sufLen = 8
+				}
+			}
+			if sufLen > 0 {
+				sepIdx := q - sufLen - 1
+				if sepIdx > 0 && (before[sepIdx] == '_' || before[sepIdx] == '-') && wordIdentTable[before[sepIdx-1]] {
+					s := sepIdx - 1
+					for s > 0 && wordIdentTable[before[s-1]] {
+						s--
+					}
+					return before[s:q]
+				}
+			}
+		}
+	}
+	return ""
+}
+
+// matchListBefore matches listBeforeRe (`([A-Za-z_][\w.-]*)(?:\\*["'`])?\s*(?:=>|[:=])\s*\[[^\[\]{}]*$`) ending at start.
+func matchListBefore(input string, start int) string {
+	from := max(0, start-maxReferenceLen)
+	slice := input[from:start]
+	lb := strings.LastIndexByte(slice, '[')
+	if lb <= 0 {
+		return ""
+	}
+	for i := lb + 1; i < len(slice); i++ {
+		c := slice[i]
+		if c == ']' || c == '{' || c == '}' {
+			return ""
+		}
+	}
+	q := lb
+	for q > 0 && spaceByteTable[slice[q-1]] {
+		q--
+	}
+	if q == 0 {
+		return ""
+	}
+	if slice[q-1] == '>' && q >= 2 && slice[q-2] == '=' {
+		q -= 2
+	} else if slice[q-1] == ':' || slice[q-1] == '=' {
+		q--
+	} else {
+		return ""
+	}
+	for q > 0 && spaceByteTable[slice[q-1]] {
+		q--
+	}
+	if q > 0 && (slice[q-1] == '"' || slice[q-1] == '\'' || slice[q-1] == '`') {
+		q--
+		for q > 0 && slice[q-1] == '\\' {
+			q--
+		}
+	}
+	end := q
+	s := end
+	for s > 0 && identByteTable[slice[s-1]] {
+		s--
+	}
+	for s < end && !isASCIILetter(slice[s]) && slice[s] != '_' {
+		s++
+	}
+	if s < end {
+		return slice[s:end]
+	}
+	return ""
+}
+
+// hasHashBefore matches hashBeforeRe (`(?i)(?:sha-?\d{1,3}|md5|vault:v\d+|ssh-(?:rsa|dss|ed25519)|ecdsa-[\w-]+)[ :=-]$`).
+func hasHashBefore(before string) bool {
+	n := len(before)
+	if n < 4 {
+		return false
+	}
+	last := before[n-1]
+	if last != ' ' && last != ':' && last != '=' && last != '-' {
+		return false
+	}
+	s := before[:n-1]
+	m := len(s)
+	c := asciiLowerTable[s[m-1]]
+	if c >= '0' && c <= '9' {
+		// sha-?\d{1,3}, md5, vault:v\d+, ssh-ed25519, or ecdsa-[\w-]+
+		if c == '5' && hasSuffixFoldASCII(s, "md5") {
+			return true
+		}
+		if c == '9' && hasSuffixFoldASCII(s, "ssh-ed25519") {
+			return true
+		}
+		// Strip trailing digits for sha-?\d{1,3} and vault:v\d+.
+		d := m
+		for d > 0 && s[d-1] >= '0' && s[d-1] <= '9' {
+			d--
+		}
+		if m-d <= 3 {
+			if hasSuffixFoldASCII(s[:d], "sha") || hasSuffixFoldASCII(s[:d], "sha-") {
+				return true
+			}
+		}
+		if hasSuffixFoldASCII(s[:d], "vault:v") {
+			return true
+		}
+	} else if c == 'a' && hasSuffixFoldASCII(s, "ssh-rsa") {
+		return true
+	} else if c == 's' && hasSuffixFoldASCII(s, "ssh-dss") {
+		return true
+	}
+	// Check ecdsa-[\w-]+
+	if wordIdentTable[s[m-1]] || s[m-1] == '-' {
+		p := m
+		for p > 0 && (wordIdentTable[s[p-1]] || s[p-1] == '-') {
+			p--
+		}
+		if m-p >= 7 && containsFoldASCII(s[p:m], "ecdsa-") {
+			return hashBeforeRe.MatchString(before[p:])
+		}
+	}
+	return false
 }
 
 // hintBefore returns what the name of the token from start to end says about it.
 func hintBefore(input string, start, end int, key string) nameHint {
 	from := max(0, start-maxPairLen)
 	before := input[from:start]
-	if hashBeforeRe.MatchString(before) || addressRe.MatchString(before) || documentURLRe.MatchString(before) {
-		return saysHarmless
-	}
-	if m := nameBeforeRe.FindStringSubmatch(before); m != nil {
-		return hintOf(m[1] + m[2] + m[3])
-	}
-	if from = max(0, start-maxReferenceLen); strings.IndexByte(input[from:start], '[') >= 0 {
-		if m := listBeforeRe.FindStringSubmatch(input[from:start]); m != nil {
-			return hintOf(m[1])
+	if len(before) > 0 {
+		last := before[len(before)-1]
+		if hasHashBefore(before) {
+			return saysHarmless
+		}
+		if hasARNBefore(input, start) {
+			return saysHarmless
+		}
+		if last == '.' && strings.HasSuffix(before, ".google.") && documentURLRe.MatchString(before) {
+			return saysHarmless
+		}
+		if name := matchNameBefore(before); name != "" {
+			return hintOf(name)
 		}
 	}
+	if name := matchListBefore(input, start); name != "" {
+		return hintOf(name)
+	}
 	// In a longer text the name of the text says nothing about one word of it.
-	if strings.TrimSpace(input) == input[start:end] {
+	if end-start <= len(input) && strings.TrimSpace(input) == input[start:end] {
 		return hintOf(key)
 	}
 	return saysNothing
 }
 
+func hasHarmlessTokenPrefix(token string) bool {
+	if len(token) < 5 {
+		return false
+	}
+	switch token[0] {
+	case 'A':
+		return strings.HasPrefix(token, "AAAAB3NzaC1") || strings.HasPrefix(token, "AAAAC3NzaC1") ||
+			strings.HasPrefix(token, "AAAAE2VjZHNh") || strings.HasPrefix(token, "AAAAGnNrLXNza")
+	case 's':
+		return strings.HasPrefix(token, "sha1-") || strings.HasPrefix(token, "sha256-") ||
+			strings.HasPrefix(token, "sha384-") || strings.HasPrefix(token, "sha512-")
+	}
+	return false
+}
+
 // isHarmlessToken reports whether a token that looks random is known to be no secret.
 func isHarmlessToken(token string) bool {
-	for _, prefix := range []string{"AAAAB3NzaC1", "AAAAC3NzaC1", "AAAAE2VjZHNh", "AAAAGnNrLXNza", "sha1-", "sha256-", "sha384-", "sha512-"} {
-		if strings.HasPrefix(token, prefix) {
-			return true
-		}
+	if hasHarmlessTokenPrefix(token) {
+		return true
 	}
 	if objectIDRe.MatchString(token) || versionIDRe.MatchString(token) {
 		return true
@@ -401,12 +1280,70 @@ func inSpans(spans [][]int, pos int) bool {
 // decodeBase64 decodes s in the standard or the URL alphabet, with or without padding.
 func decodeBase64(s string) ([]byte, bool) {
 	s = strings.TrimRight(s, "=")
+	if len(s)%4 == 1 {
+		return nil, false
+	}
+	hasURL := false
+	hasStd := false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c == '-' || c == '_' {
+			hasURL = true
+		} else if c == '+' || c == '/' {
+			hasStd = true
+		}
+	}
+	if hasURL && hasStd {
+		return nil, false
+	}
 	enc := base64.RawStdEncoding
-	if strings.ContainsAny(s, "-_") {
+	if hasURL {
 		enc = base64.RawURLEncoding
 	}
 	out, err := enc.DecodeString(s)
 	return out, err == nil
+}
+
+// decodeBase64Into decodes s into buf (growing if needed) with zero heap allocations for small inputs.
+func decodeBase64Into(s string, buf []byte) ([]byte, bool) {
+	s = strings.TrimRight(s, "=")
+	if len(s)%4 == 1 {
+		return nil, false
+	}
+	hasURL := false
+	hasStd := false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c == '-' || c == '_' {
+			hasURL = true
+		} else if c == '+' || c == '/' {
+			hasStd = true
+		}
+	}
+	if hasURL && hasStd {
+		return nil, false
+	}
+	enc := base64.RawStdEncoding
+	if hasURL {
+		enc = base64.RawURLEncoding
+	}
+	need := enc.DecodedLen(len(s))
+	if need > len(buf) {
+		buf = make([]byte, need)
+	}
+	var srcStack [384]byte
+	var src []byte
+	if len(s) <= len(srcStack) {
+		src = srcStack[:len(s)]
+		copy(src, s)
+	} else {
+		src = []byte(s)
+	}
+	n, err := enc.Decode(buf, src)
+	if err != nil {
+		return nil, false
+	}
+	return buf[:n], true
 }
 
 // decodeText returns the text that s encodes in base64. It returns false if s encodes something else.

@@ -38,23 +38,20 @@ var secretWords = map[string]struct{}{
 }
 
 func namesSecretWord(word string) bool {
-	if isSecretKey(word) {
+	var kt keyTokens
+	kt.parse(word)
+	if isSecretKeyTokens(&kt) {
 		return true
 	}
-	tokens := splitKeyTokens(word)
-	if len(tokens) == 0 {
+	if kt.n == 0 || kt.in(nonSecretKeyPrefixes, 0) {
 		return false
 	}
-	if _, skip := nonSecretKeyPrefixes[tokens[0]]; skip {
-		return false
-	}
-	_, ok := secretWords[tokens[len(tokens)-1]]
-	return ok || strings.EqualFold(word, "ConvertTo-SecureString")
+	return kt.in(secretWords, kt.n-1) || equalFoldASCII(word, "convertto-securestring")
 }
 
 // isPasswordByte reports whether c can be a part of a password outside of quotes.
 func isPasswordByte(c byte) bool {
-	return c > ' ' && c < 0x7f && strings.IndexByte("\"'`\\()[]{}<>,;|=:", c) < 0
+	return passwordByteTable[c]
 }
 
 // findNearbyPasswords finds the words that look like passwords on lines that name a secret.
@@ -70,7 +67,7 @@ func findNearbyPasswords(input string) []rawReplacement {
 
 func nearbyPasswords(input string, from, to int) []rawReplacement {
 	line := input[from:to]
-	if len(line) < minKnownLen {
+	if len(line) < minKnownLen || !hasAnyNearbySecretStem(line) {
 		return nil
 	}
 	var words []rawReplacement // that look like passwords
@@ -133,11 +130,10 @@ func hasOwnName(before string) bool {
 	if echoRe.MatchString(before) {
 		return false
 	}
-	m := nameBeforeRe.FindStringSubmatch(before[max(0, len(before)-maxPairLen):])
-	if m == nil {
+	name := matchNameBefore(before[max(0, len(before)-maxPairLen):])
+	if name == "" {
 		return false
 	}
-	name := m[1] + m[2] + m[3]
 	return !namesSecretWord(name) && !isValueField(name) && !isContentField(name) && hintOf(name) != saysMaybe
 }
 
@@ -146,23 +142,21 @@ func hasOwnName(before string) bool {
 func passwordsIn(line string, start, end int) []rawReplacement {
 	word := line[start:end]
 	// The rest of a value that was redacted, such as the host in a connection string, or of an ARN.
-	if start > 0 && line[start-1] == ']' || addressRe.MatchString(line[max(0, start-maxPairLen):start]) {
+	if start > 0 && line[start-1] == ']' {
 		return nil
 	}
 	if end < len(line) && (line[end] == '(' || line[end] == '=') || strings.HasPrefix(word, "/") && !strings.Contains(word, "//") {
 		return nil
 	}
-	if !strings.Contains(word, "/") {
+	if strings.IndexByte(word, '/') < 0 {
 		trimmed := strings.TrimRight(strings.TrimLeft(word, "-"), ".!?")
-		if len(trimmed) < 6 {
+		if len(trimmed) < 6 || !looksLikePassword(trimmed) || hasARNBefore(line, start) {
 			return nil
 		}
-		if offset := start + strings.Index(word, trimmed); looksLikePassword(trimmed) {
-			return []rawReplacement{{start: offset, end: end}}
-		}
-		return nil
+		offset := start + strings.Index(word, trimmed)
+		return []rawReplacement{{start: offset, end: end}}
 	}
-	if !strings.HasPrefix(word, "s/") {
+	if !strings.HasPrefix(word, "s/") || hasARNBefore(line, start) {
 		return nil
 	}
 	var found []rawReplacement
@@ -180,10 +174,18 @@ func passwordsIn(line string, start, end int) []rawReplacement {
 func looksLikePassword(s string) bool {
 	// The expressions below are slow, and most words have only small letters.
 	if len(s) < 6 || !mixesCharacters(s) || strings.IndexByte("$~%@#&*.", s[0]) >= 0 && !strings.ContainsAny(s[1:], "0123456789") || isPlaceholder(s) || HasRedaction(s) ||
-		hostNameRe.MatchString(s) || userAtHostRe.MatchString(s) || versionRe.MatchString(s) || uuidRe.MatchString(s) || strings.HasPrefix(s, "arn:") {
+		strings.IndexByte(s, '.') >= 0 && hostNameRe.MatchString(s) ||
+		strings.IndexByte(s, '@') >= 0 && userAtHostRe.MatchString(s) ||
+		versionRe.MatchString(s) ||
+		len(s) == 36 && uuidRe.MatchString(s) ||
+		strings.HasPrefix(s, "arn:") {
 		return false
 	}
-	return mixesCharacters(techWordRe.ReplaceAllString(envVarRe.ReplaceAllString(s, ""), ""))
+	cleaned := s
+	if strings.IndexByte(cleaned, '$') >= 0 {
+		cleaned = envVarRe.ReplaceAllString(cleaned, "")
+	}
+	return mixesCharacters(techWordRe.ReplaceAllString(cleaned, ""))
 }
 
 func mixesCharacters(s string) bool {
