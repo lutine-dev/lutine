@@ -49,6 +49,41 @@ type groupEntry struct {
 	repRegion  string
 	literal    string // fingerprint of the first member without token normalization
 	mixed      bool   // members differ by region or project tokens
+	replaced   []replacedValue
+}
+
+// differsByTarget is shown for an old value that is not the same in every member of a group.
+const differsByTarget = "(differs by target)"
+
+// replacedValue is what the members of a group had in one attribute that is only known after apply.
+// It is not part of the fingerprint: it is often a version or an ID that Terraform computes for each
+// target, which would keep changes apart that are the same otherwise.
+type replacedValue struct {
+	index             int // in AttrDiffs
+	literal           string
+	normalized        string
+	literalDiffers    bool
+	normalizedDiffers bool
+}
+
+func replacedValues(diffs []semantic.AttrDiff, project, region string) []replacedValue {
+	var out []replacedValue
+	for i, d := range diffs {
+		if d.After == semantic.KnownAfterApply {
+			out = append(out, replacedValue{index: i, literal: d.Before, normalized: normalizeTokens(d.Before, project, region)})
+		}
+	}
+	return out
+}
+
+// mergeReplaced adds the values of other members. Both lists belong to the same attributes, because
+// only changes with equal fingerprints are grouped.
+func (e *groupEntry) mergeReplaced(other []replacedValue) {
+	for i, o := range other {
+		v := &e.replaced[i]
+		v.literalDiffers = v.literalDiffers || o.literalDiffers || o.literal != v.literal
+		v.normalizedDiffers = v.normalizedDiffers || o.normalizedDiffers || o.normalized != v.normalized
+	}
 }
 
 // Build merges 1..N scrubbed project plans into a single deduplicated, risk-scored Bundle.
@@ -197,7 +232,7 @@ func BuildWithConfig(inputs []ProjectInput, ctx bundle.Context, cfg *config.Conf
 				b.Summary.Replace++
 			}
 
-			rLevel := addResourceToGroupMap(groupMap, rc, act, in.Name, reg, env, cfg)
+			rLevel := addResourceToGroupMap(groupMap, rc, semantic.DiffChange(rc.Change), act, in.Name, reg, env, cfg)
 			b.Summary.MaxRisk = risk.Max(b.Summary.MaxRisk, rLevel)
 		}
 
@@ -244,13 +279,14 @@ func BuildWithConfig(inputs []ProjectInput, ctx bundle.Context, cfg *config.Conf
 			if !plan.IsMutating(act) && act != plan.ActionUnsupported {
 				continue
 			}
+			attrDiffs := semantic.DiffChange(rc.Change)
 			ps.Drift++
 			b.Summary.Drift++
 			if act == plan.ActionUnsupported {
 				extraUnsupportedTargets = append(extraUnsupportedTargets,
 					fmtUnsupportedTarget(in.Name+":drift:"+rc.Address, rc.Change.Actions))
 			}
-			addResourceToGroupMap(driftGroupMap, rc, act, in.Name, reg, env, cfg)
+			addResourceToGroupMap(driftGroupMap, rc, attrDiffs, act, in.Name, reg, env, cfg)
 		}
 
 		if projectMutated {
@@ -346,10 +382,10 @@ func BuildWithConfig(inputs []ProjectInput, ctx bundle.Context, cfg *config.Conf
 func addResourceToGroupMap(
 	groupMap map[string]*groupEntry,
 	rc plan.ResourceChange,
+	attrDiffs []semantic.AttrDiff,
 	act, project, reg, env string,
 	cfg *config.Config,
 ) string {
-	attrDiffs := semantic.DiffChange(rc.Change)
 	actionsCopy := copyStrings(rc.Change.Actions)
 	rLevel, rReasons := risk.EvaluateResourceActionsWithConfig(rc.Type, act, actionsCopy, attrDiffs, cfg)
 	replacePaths := plan.FormatReplacePaths(rc.Change.ReplacePaths)
@@ -365,7 +401,10 @@ func addResourceToGroupMap(
 		ActionReason: rc.ActionReason,
 	}
 
+	replaced := replacedValues(attrDiffs, project, reg)
+
 	if entry, ok := groupMap[fp]; ok {
+		entry.mergeReplaced(replaced)
 		entry.mixed = entry.mixed || entry.literal != literal
 		entry.group.Members = append(entry.group.Members, member)
 		if risk.Rank(rLevel) > risk.Rank(entry.group.Risk) {
@@ -399,6 +438,7 @@ func addResourceToGroupMap(
 			repProject: project,
 			repRegion:  reg,
 			literal:    literal,
+			replaced:   replaced,
 		}
 	}
 	return rLevel
@@ -419,6 +459,7 @@ func mergeIdentical(groupMap map[string]*groupEntry) []*groupEntry {
 		if !entry.mixed {
 			if first, ok := byLiteral[entry.literal]; ok {
 				first.group.Members = append(first.group.Members, entry.group.Members...)
+				first.mergeReplaced(entry.replaced)
 				continue
 			}
 			byLiteral[entry.literal] = entry
@@ -472,6 +513,9 @@ func finalizeGroups(groupMap map[string]*groupEntry) []bundle.DiffGroup {
 			}
 			for i := range g.AttrDiffs {
 				d := &g.AttrDiffs[i]
+				if d.After == semantic.KnownAfterApply {
+					continue
+				}
 				nb := normalizeTokens(d.Before, normProject, normRegion)
 				na := normalizeTokens(d.After, normProject, normRegion)
 				nu := normalizeTokens(d.UnifiedDiff, normProject, normRegion)
@@ -481,6 +525,17 @@ func finalizeGroups(groupMap map[string]*groupEntry) []bundle.DiffGroup {
 					d.UnifiedDiff = nu
 					g.Parameterized = true
 				}
+			}
+		}
+
+		for _, v := range entry.replaced {
+			d := &g.AttrDiffs[v.index]
+			switch {
+			case v.normalizedDiffers && v.literalDiffers:
+				d.Before = differsByTarget
+			case v.literalDiffers:
+				d.Before = normalizeTokens(v.literal, normProject, normRegion)
+				g.Parameterized = true
 			}
 		}
 
@@ -534,7 +589,7 @@ func buildOutputDiff(name, act string, ch plan.Change) semantic.AttrDiff {
 		d.Before = formatOutputScalar(ch.Before)
 	}
 	if isTrueBool(ch.AfterUnknown) {
-		d.After = "(known after apply)"
+		d.After = semantic.KnownAfterApply
 	} else if ch.After != nil {
 		d.After = formatOutputScalar(ch.After)
 	}
@@ -556,7 +611,7 @@ func mapOutputAction(act string) string {
 
 func formatOutputBlob(v, unknown any) string {
 	if isTrueBool(unknown) {
-		return "(known after apply)"
+		return semantic.KnownAfterApply
 	}
 	if v == nil {
 		return ""
@@ -646,12 +701,16 @@ func fingerprintChange(resourceType, action string, actions, replacePaths []stri
 	}
 	norm := make([]normAttr, 0, len(diffs))
 	for _, d := range diffs {
+		before, after := normalizeTokens(d.Before, project, region), normalizeTokens(d.After, project, region)
+		if d.After == semantic.KnownAfterApply {
+			before, after = "", d.After // see replacedValue
+		}
 		norm = append(norm, normAttr{
 			Path:              d.Path,
 			Action:            d.Action,
 			Format:            d.Format,
-			Before:            normalizeTokens(d.Before, project, region),
-			After:             normalizeTokens(d.After, project, region),
+			Before:            before,
+			After:             after,
 			Diff:              normalizeTokens(d.UnifiedDiff, project, region),
 			Sensitive:         d.Sensitive,
 			ForcesReplacement: d.ForcesReplacement,

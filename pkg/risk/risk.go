@@ -19,9 +19,6 @@ const (
 	Critical = "critical"
 )
 
-// knownAfterApply is how pkg/semantic shows a value that is unknown until apply.
-const knownAfterApply = "(known after apply)"
-
 // IsValid reports whether level is a recognized risk level (case-insensitive).
 func IsValid(level string) bool {
 	return Rank(strings.ToLower(level)) > 0
@@ -197,7 +194,7 @@ func EvaluateResourceActionsWithConfig(resourceType, action string, actions []st
 		}
 		// On create the value is new, not changed.
 		if d.Sensitive && action != "create" {
-			if d.After == knownAfterApply {
+			if d.After == semantic.KnownAfterApply {
 				sensitiveUnknown = true
 			} else {
 				sensitiveChanged = true
