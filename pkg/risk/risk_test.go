@@ -202,7 +202,7 @@ func TestEvaluateResourceWithConfig(t *testing.T) {
 	}
 
 	// Wildcard override raising risk appends reason.
-	lvl, reasons := EvaluateResourceWithConfig("aws_s3_bucket_policy", "update", normalDiff, cfg)
+	lvl, reasons := EvaluateResourceWithConfig("aws_s3_bucket_versioning", "update", normalDiff, cfg)
 	if lvl != High {
 		t.Fatalf("wildcard override raise = %q, want high", lvl)
 	}
@@ -211,7 +211,7 @@ func TestEvaluateResourceWithConfig(t *testing.T) {
 	}
 
 	// Action filter mismatch does not apply override.
-	if lvl, _ := EvaluateResourceWithConfig("aws_s3_bucket_policy", "create", normalDiff, cfg); lvl != Low {
+	if lvl, _ := EvaluateResourceWithConfig("aws_s3_bucket_versioning", "create", normalDiff, cfg); lvl != Low {
 		t.Fatalf("action mismatch should stay low, got %q", lvl)
 	}
 
@@ -470,6 +470,47 @@ func TestStatefulTypes(t *testing.T) {
 	for _, rt := range []string{"aws_s3_bucket_policy", "aws_s3_bucket_versioning", "aws_s3_bucket_object_lock_configuration", "aws_db_instance_role_association", "aws_kms_key_policy", "google_storage_bucket_iam_member"} {
 		if lvl, _ := EvaluateResource(rt, "delete", nil); lvl != High {
 			t.Errorf("delete of %s = %q, want high", rt, lvl)
+		}
+	}
+}
+
+func TestSecurityBoundaryResources(t *testing.T) {
+	normalDiff := []semantic.AttrDiff{{Path: "policy", Action: "update", Format: "scalar", Before: "a", After: "b"}}
+	fmtOnlyDiff := []semantic.AttrDiff{{Path: "policy", Action: "update", Format: "json", FormattingOnly: true}}
+
+	securityTypes := []string{
+		"aws_s3_bucket_policy",
+		"aws_s3_bucket_public_access_block",
+		"aws_s3_account_public_access_block",
+		"aws_s3_bucket_acl",
+		"google_storage_bucket_acl",
+		"google_storage_default_object_acl",
+		"google_storage_object_acl",
+		"aws_wafv2_web_acl",
+		"consul_acl_policy",
+	}
+	for _, rt := range securityTypes {
+		if lvl, reasons := EvaluateResource(rt, "update", normalDiff); lvl != High || !strings.Contains(strings.Join(reasons, "; "), "security/access boundary change") {
+			t.Errorf("update of %s = (%q, %v), want high security boundary", rt, lvl, reasons)
+		}
+		if lvl, _ := EvaluateResource(rt, "update", fmtOnlyDiff); lvl != Low {
+			t.Errorf("formatting-only update of %s = %q, want low", rt, lvl)
+		}
+		findings := EvaluatePR([]bundle.DiffGroup{{
+			ResourceType: rt,
+			Action:       "update",
+			Risk:         High,
+			Members:      []bundle.Member{{Project: "p1", Address: rt + ".main"}},
+		}})
+		if len(findings) != 1 || findings[0].RuleID != "security-boundary-change" {
+			t.Errorf("EvaluatePR(%s) = %+v, want security-boundary-change", rt, findings)
+		}
+	}
+
+	// Non-security S3 bucket settings stay low on create/update.
+	for _, rt := range []string{"aws_s3_bucket_versioning", "aws_s3_bucket_lifecycle_configuration", "aws_s3_bucket_logging"} {
+		if lvl, _ := EvaluateResource(rt, "update", normalDiff); lvl != Low {
+			t.Errorf("update of %s = %q, want low", rt, lvl)
 		}
 	}
 }
