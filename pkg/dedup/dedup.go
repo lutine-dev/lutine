@@ -32,11 +32,12 @@ type ProjectInput struct {
 }
 
 var (
-	regionRe     = regexp.MustCompile(`(?i)\b(us-(?:east|west|central)-\d+|eu-(?:west|central|north|south)-\d+|ap-(?:south|southeast|northeast|east)-\d+|ams\d+|fra\d+|ewr\d+|iad\d+|sjc\d+|sin\d+|tyo\d+|eu|us|ap)\b`)
-	envNonProdRe = regexp.MustCompile(`(?i)(?:^|[^a-z0-9])(?:nonprod|non-prod)(?:$|[^a-z0-9])`)
-	envStagingRe = regexp.MustCompile(`(?i)(?:^|[^a-z0-9])(?:preprod|pre-prod|staging|stage|stag|testnet)(?:$|[^a-z0-9])`)
-	envProdRe    = regexp.MustCompile(`(?i)(?:^|[^a-z0-9])(?:prod|production|mainnet)(?:$|[^a-z0-9])`)
-	envDevRe     = regexp.MustCompile(`(?i)(?:^|[^a-z0-9])(?:dev|development)(?:$|[^a-z0-9])`)
+	regionRe      = regexp.MustCompile(`(?i)(?:^|[^a-z0-9])(us-(?:gov-)?(?:east|west|central|south)-?\d+|eu-(?:west|central|north|south)-?\d+|ap-(?:south|southeast|northeast|east)-?\d+|(?:ca|sa|me|af|il|mx)-(?:east|west|central|north|south)-?\d+|europe-(?:west|central|north|south|southwest)\d+|asia-(?:east|northeast|south|southeast)\d+|(?:northamerica|southamerica)-(?:northeast|north|south|east|west)\d+|australia-southeast\d+|africa-south\d+|ams\d+|fra\d+|ewr\d+|iad\d+|sjc\d+|sin\d+|tyo\d+)(?:$|[^a-z0-9])`)
+	shortRegionRe = regexp.MustCompile(`(?i)(?:^|[^a-z0-9])(eu|us|ap)(?:$|[^a-z0-9])`)
+	envNonProdRe  = regexp.MustCompile(`(?i)(?:^|[^a-z0-9])(?:nonprod|non-prod)(?:$|[^a-z0-9])`)
+	envStagingRe  = regexp.MustCompile(`(?i)(?:^|[^a-z0-9])(?:preprod|pre-prod|staging|stage|stag|testnet)(?:$|[^a-z0-9])`)
+	envProdRe     = regexp.MustCompile(`(?i)(?:^|[^a-z0-9])(?:prod|production|mainnet)(?:$|[^a-z0-9])`)
+	envDevRe      = regexp.MustCompile(`(?i)(?:^|[^a-z0-9])(?:dev|development)(?:$|[^a-z0-9])`)
 )
 
 type compiledEnvRule struct {
@@ -837,8 +838,13 @@ func inferRegionWithConfig(name string, customPatterns []*regexp.Regexp) string 
 }
 
 func inferRegion(name string) string {
-	m := regionRe.FindString(name)
-	return strings.ToLower(m)
+	if m := regionRe.FindStringSubmatch(name); len(m) >= 2 {
+		return strings.ToLower(m[1])
+	}
+	if m := shortRegionRe.FindStringSubmatch(name); len(m) >= 2 {
+		return strings.ToLower(m[1])
+	}
+	return ""
 }
 
 func inferEnvironmentWithRules(name string, rules []compiledEnvRule) string {

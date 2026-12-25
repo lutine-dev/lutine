@@ -1184,3 +1184,57 @@ func TestDriftFromNullToEmptyIsLeftOut(t *testing.T) {
 		t.Errorf("masked drift left out: %+v", b.Summary)
 	}
 }
+
+func TestInferRegionGCPAndCloudRegions(t *testing.T) {
+	cases := map[string]string{
+		"prod-us-central1":             "us-central1",
+		"prod-us-east4":                "us-east4",
+		"prod-us-south1":               "us-south1",
+		"prod-europe-west1":            "europe-west1",
+		"prod-europe-west12":           "europe-west12",
+		"prod-europe-central2":         "europe-central2",
+		"prod-europe-southwest1":       "europe-southwest1",
+		"prod-asia-southeast1":         "asia-southeast1",
+		"prod-asia-northeast3":         "asia-northeast3",
+		"prod-northamerica-northeast1": "northamerica-northeast1",
+		"prod-southamerica-east1":      "southamerica-east1",
+		"prod-australia-southeast2":    "australia-southeast2",
+		"prod-me-central1":             "me-central1",
+		"prod-me-west1":                "me-west1",
+		"prod-africa-south1":           "africa-south1",
+		"prod_us-central1":             "us-central1",
+		"prod-ca-central-1":            "ca-central-1",
+		"prod-sa-east-1":               "sa-east-1",
+		"prod-af-south-1":              "af-south-1",
+		"prod-us-gov-west-1":           "us-gov-west-1",
+		"eu-app-europe-west4":          "europe-west4",
+		"us-app-us-central1":           "us-central1",
+		"prod-us":                      "us",
+		"prod-eu":                      "eu",
+		"status-service":               "",
+		"europe-notes":                 "",
+	}
+	for name, want := range cases {
+		if got := inferRegion(name); got != want {
+			t.Errorf("inferRegion(%q) = %q, want %q", name, got, want)
+		}
+	}
+
+	// GCP multi-region prod changes group with <REGION> (including zones like us-central1-a) and trigger multi-region-prod-change.
+	b := buildAttr(t, nil, map[string][2]string{
+		"prod-us-central1":  {"projects/p/zones/us-central1-a", "projects/p/zones/us-central1-b"},
+		"prod-europe-west1": {"projects/p/zones/europe-west1-a", "projects/p/zones/europe-west1-b"},
+	})
+	if len(b.DiffGroups) != 1 || !b.DiffGroups[0].Parameterized || b.DiffGroups[0].AttrDiffs[0].After != "projects/p/zones/<REGION>-b" {
+		t.Fatalf("expected parameterized GCP group, got %+v", b.DiffGroups)
+	}
+	foundMultiRegion := false
+	for _, rf := range b.RiskFindings {
+		if rf.RuleID == "multi-region-prod-change" {
+			foundMultiRegion = true
+		}
+	}
+	if !foundMultiRegion {
+		t.Fatalf("expected multi-region-prod-change for GCP regions, got %+v", b.RiskFindings)
+	}
+}
