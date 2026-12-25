@@ -32,7 +32,7 @@ type Options struct {
 	// Paranoid replaces every remaining non-sensitive scalar leaf with type/length placeholders
 	// so zero raw configuration values leave the runner.
 	Paranoid bool
-	// DisableSecondaryScanner skips regex/entropy secret detection on non-sensitive fields.
+	// DisableSecondaryScanner skips the detection of secrets that Terraform does not mark.
 	DisableSecondaryScanner bool
 
 	// around belongs to the value that is scrubbed, not to the ones inside it.

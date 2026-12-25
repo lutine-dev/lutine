@@ -6,6 +6,172 @@ Lutine turns multi-megabyte Terraform/OpenTofu plans into scrubbed, semantically
 
 The name comes from the Lutine bell at Lloyd's of London, rung in the underwriting room when news arrived of an overdue ship.
 
+## Example
+
+A pull request raises a connection pool limit, adds an IAM permission and rotates a webhook token, in three production regions. The names and secrets are made up, but both outputs are real.
+
+**Before:** `terraform plan` prints about 70 lines per region. They include the whole config file, with the database password in plain text.
+
+<details>
+<summary>Show the plan for one of the three regions</summary>
+
+```text
+  # aws_iam_policy.reader will be updated in-place
+  ~ resource "aws_iam_policy" "reader" {
+        id               = "arn:aws:iam::123456789012:policy/eu-west-1-reader"
+        name             = "eu-west-1-reader"
+      ~ policy           = jsonencode(
+          ~ {
+              ~ Statement = [
+                  ~ {
+                      ~ Action   = [
+                            "s3:GetObject",
+                          + "s3:ListBucket",
+                        ]
+                        # (2 unchanged attributes hidden)
+                    },
+                ]
+                # (1 unchanged attribute hidden)
+            }
+        )
+        tags             = {}
+        # (7 unchanged attributes hidden)
+    }
+
+  # consul_key_prefix.checkout will be updated in-place
+  ~ resource "consul_key_prefix" "checkout" {
+        id          = "eu-west-1/checkout/"
+      ~ subkeys     = {
+          ~ "config.yaml" = <<-EOT
+                server:
+                  port: 8080
+                  region: eu-west-1
+                  read_timeout: 15s
+                  write_timeout: 15s
+                  shutdown_grace: 30s
+                logging:
+                  level: info
+                  format: json
+                cache:
+                  host: redis.eu-west-1.acme.internal
+                  port: 6379
+                  ttl: 300s
+                queue:
+                  url: https://sqs.eu-west-1.amazonaws.com/123456789012/checkout
+                  batch_size: 10
+                  visibility_timeout: 60s
+                database:
+                  host: checkout-db.eu-west-1.acme.internal
+                  port: 5432
+                  user: checkout
+                  password: vK7mQ2xTr9LpZ4wd
+              -   pool_size: 20
+              +   pool_size: 80
+                  ssl_mode: verify-full
+                features:
+                  express_checkout: true
+                  gift_cards: true
+                  saved_carts: false
+                tracing:
+                  endpoint: http://otel.eu-west-1.acme.internal:4317
+                  sample_rate: 0.05
+            EOT
+        }
+        # (2 unchanged attributes hidden)
+    }
+
+  # vault_generic_secret.webhook will be updated in-place
+  ~ resource "vault_generic_secret" "webhook" {
+      ~ data_json           = (sensitive value)
+        id                  = "secret/eu-west-1/webhook"
+        # (4 unchanged attributes hidden)
+    }
+
+Plan: 0 to add, 3 to change, 0 to destroy.
+```
+
+</details>
+
+**After:** Lutine writes one review for all three regions. Open the last change to see the line that changed, with the password redacted.
+
+> ### 🟠 Plan Review — `HIGH` risk
+>
+> | Projects Changed | Add | Change | Replace | Destroy | Sensitive Changes | Redactions |
+> |---:|---:|---:|---:|---:|---:|---:|
+> | 3 / 3 | +0 | ~9 | ±0 | -0 | 3 | 6 |
+>
+> Plan hash: `02b0d4b454e8` · Compressed 32.2 KB → 6.0 KB (81% smaller)
+>
+> #### Risk Findings
+> - 🟠 **`multi-region-prod-change`**: Modifies `aws_iam_policy` across 3 production regions simultaneously (`ap-southeast-1`, `eu-west-1`, `us-east-1`)
+> - 🟠 **`multi-region-prod-change`**: Modifies `consul_key_prefix` across 3 production regions simultaneously (`ap-southeast-1`, `eu-west-1`, `us-east-1`)
+> - 🟠 **`multi-region-prod-change`**: Modifies `vault_generic_secret` across 3 production regions simultaneously (`ap-southeast-1`, `eu-west-1`, `us-east-1`)
+> - 🟠 **`security-boundary-change`**: 3 IAM/policy/network boundary resource(s) modified
+>
+> #### Grouped Changes (3 unique diff group(s))
+>
+> <details open>
+> <summary>🟠 <b>1. <code>aws_iam_policy</code> (update)</b> — 3 resource(s)</summary>
+>
+> Risk: security/access boundary change on `aws_iam_policy`
+>
+> **Affected targets:** `prod-ap-southeast-1:aws_iam_policy.reader`, `prod-eu-west-1:aws_iam_policy.reader`, `prod-us-east-1:aws_iam_policy.reader`
+>
+> `policy` _(json: +2/-1 of 1 lines)_
+> ```diff
+> @@ -2,7 +2,8 @@
+>    "Statement": [
+>      {
+>        "Action": [
+> -        "s3:GetObject"
+> +        "s3:GetObject",
+> +        "s3:ListBucket"
+>        ],
+>        "Effect": "Allow",
+>        "Resource": "arn:aws:s3:::acme-artifacts/*"
+> ```
+>
+> </details>
+>
+> <details>
+> <summary>🟡 <b>2. <code>vault_generic_secret</code> (update)</b> — 3 resource(s)</summary>
+>
+> Risk: sensitive attribute changed
+>
+> **Affected targets:** `prod-ap-southeast-1:vault_generic_secret.webhook`, `prod-eu-west-1:vault_generic_secret.webhook`, `prod-us-east-1:vault_generic_secret.webhook`
+>
+> - `data_json`: `[SENSITIVE]` → `[SENSITIVE:changed]`
+>
+> </details>
+>
+> <details>
+> <summary>🟢 <b>3. <code>consul_key_prefix</code> (update)</b> — 3 resource(s) <i>(parameterized)</i></summary>
+>
+> **Affected targets:** `prod-ap-southeast-1:consul_key_prefix.checkout`, `prod-eu-west-1:consul_key_prefix.checkout`, `prod-us-east-1:consul_key_prefix.checkout`
+>
+> `subkeys.config.yaml` _(yaml: +1/-1 of 31 lines)_
+> ```diff
+> @@ -5,7 +5,7 @@
+>  database:
+>    host: checkout-db.<REGION>.acme.internal
+>    password: '[REDACTED:secret-key]'
+> -  pool_size: 20
+> +  pool_size: 80
+>    port: 5432
+>    ssl_mode: verify-full
+>    user: checkout
+> ```
+>
+> </details>
+
+### Try it on your own plan
+
+```bash
+terraform show -json plan.tfplan | docker run --rm -i --network=none ghcr.io/lutine-dev/lutine render --format html > review.html
+```
+
+Then open `review.html` in a browser. `--network=none` cuts the container off from the network, so nothing in your plan can leave your machine. With OpenTofu, use `tofu show`. Without Docker, download a binary from [Releases](https://github.com/lutine-dev/lutine/releases).
+
 ## What It Does
 
 1. **Local Secret Firewall (`pkg/scrub`)**:
