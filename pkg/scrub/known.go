@@ -94,17 +94,23 @@ type needle struct {
 }
 
 // needles finds known secrets in a text.
-type needles map[string][]needle // by their first minKnownLen bytes
+type needles struct {
+	byPrefix map[string][]needle // by their first minKnownLen bytes
+	pairBits [1024]uint64        // exact 2-byte prefix filter for fast scanning
+}
 
 func (k *knownSecrets) needles() needles {
-	n := make(needles)
+	n := needles{byPrefix: make(map[string][]needle)}
 	seen := make(map[string]struct{})
 	add := func(text string, encoded bool) {
 		if _, dup := seen[text]; dup || len(text) < minKnownLen {
 			return
 		}
 		seen[text] = struct{}{}
-		n[text[:minKnownLen]] = append(n[text[:minKnownLen]], needle{text, encoded})
+		prefix := text[:minKnownLen]
+		n.byPrefix[prefix] = append(n.byPrefix[prefix], needle{text, encoded})
+		pair := uint16(prefix[0])<<8 | uint16(prefix[1])
+		n.pairBits[pair>>6] |= 1 << (pair & 63)
 	}
 	for v := range k.values {
 		add(v, false)
@@ -129,7 +135,7 @@ func (k *knownSecrets) needles() needles {
 			}
 		}
 	}
-	for _, list := range n {
+	for _, list := range n.byPrefix {
 		sort.Slice(list, func(i, j int) bool {
 			if len(list[i].text) != len(list[j].text) {
 				return len(list[i].text) > len(list[j].text)
@@ -140,24 +146,30 @@ func (k *knownSecrets) needles() needles {
 	return n
 }
 
-func (n needles) find(input string) []rawReplacement {
-	if len(n) == 0 {
+func (n *needles) find(input string) []rawReplacement {
+	if len(n.byPrefix) == 0 || len(input) < minKnownLen {
 		return nil
 	}
 	var repls []rawReplacement
-	for pos := 0; pos+minKnownLen <= len(input); {
+	limit := len(input) - minKnownLen
+	for pos := 0; pos <= limit; {
+		pair := uint16(input[pos])<<8 | uint16(input[pos+1])
+		if n.pairBits[pair>>6]&(1<<(pair&63)) == 0 {
+			pos++
+			continue
+		}
 		end := 0
-		for _, needle := range n[input[pos:pos+minKnownLen]] {
+		for _, needle := range n.byPrefix[input[pos:pos+minKnownLen]] {
 			if !strings.HasPrefix(input[pos:], needle.text) {
 				continue
 			}
 			start := pos
 			end = pos + len(needle.text)
 			if needle.encoded {
-				for start > 0 && isTokenByte(input[start-1]) && (len(repls) == 0 || start > repls[len(repls)-1].end) {
+				for start > 0 && tokenByteTable[input[start-1]] && (len(repls) == 0 || start > repls[len(repls)-1].end) {
 					start--
 				}
-				for end < len(input) && (isTokenByte(input[end]) || input[end] == '=') {
+				for end < len(input) && (tokenByteTable[input[end]] || input[end] == '=') {
 					end++
 				}
 			}

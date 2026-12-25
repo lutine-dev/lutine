@@ -20,8 +20,6 @@ const (
 )
 
 var (
-	// base64Re matches base64 on one line, or on lines of the same length as in MIME and PEM.
-	base64Re = regexp.MustCompile(`[A-Za-z0-9+/_-]{12,}(?:(?:\r?\n[ \t]*|\\n)[A-Za-z0-9+/_-]{16,})*(?:(?:\r?\n[ \t]*|\\n)[A-Za-z0-9+/_-]+)?={0,2}`)
 	// userPasswordRe matches the credentials of basic authentication.
 	userPasswordRe = regexp.MustCompile(`^[\w.@+-]{0,64}:[!-~]{3,}$`)
 	base64LineRe   = regexp.MustCompile(`[A-Za-z0-9+/_-]{12,}={0,2}`)
@@ -66,17 +64,70 @@ func findEncodedSecrets(input, key string, rep *Report) []rawReplacement {
 			}
 		}
 	}
-	for _, loc := range base64Re.FindAllStringIndex(input, -1) {
-		text := input[loc[0]:loc[1]]
-		if !strings.ContainsAny(text, "\n\\") {
-			check(loc[0], loc[1], text)
+	// Scan base64 runs directly (equivalent to base64Re) without regex NFA overhead.
+	n := len(input)
+	for i := 0; i < n; {
+		if !base64ByteTable[input[i]] {
+			i++
 			continue
 		}
-		if check(loc[0], loc[1], lineBreakRe.ReplaceAllString(text, "")) {
+		start := i
+		p := i + 1
+		for p < n && base64ByteTable[input[p]] {
+			p++
+		}
+		if p-start < 12 {
+			i = p
+			continue
+		}
+		multiline := false
+		for p < n {
+			q := p
+			if input[q] == '\r' && q+1 < n && input[q+1] == '\n' {
+				q += 2
+				for q < n && (input[q] == ' ' || input[q] == '\t') {
+					q++
+				}
+			} else if input[q] == '\n' {
+				q++
+				for q < n && (input[q] == ' ' || input[q] == '\t') {
+					q++
+				}
+			} else if input[q] == '\\' && q+1 < n && input[q+1] == 'n' {
+				q += 2
+			} else {
+				break
+			}
+			r := q
+			for r < n && base64ByteTable[input[r]] {
+				r++
+			}
+			if r == q {
+				break
+			}
+			multiline = true
+			p = r
+			if r-q < 16 {
+				break
+			}
+		}
+		if p < n && input[p] == '=' {
+			p++
+			if p < n && input[p] == '=' {
+				p++
+			}
+		}
+		text := input[start:p]
+		i = p
+		if !multiline {
+			check(start, p, text)
+			continue
+		}
+		if check(start, p, lineBreakRe.ReplaceAllString(text, "")) {
 			continue
 		}
 		for _, line := range base64LineRe.FindAllStringIndex(text, -1) {
-			check(loc[0]+line[0], loc[0]+line[1], text[line[0]:line[1]])
+			check(start+line[0], start+line[1], text[line[0]:line[1]])
 		}
 	}
 	return mergeReplacements(repls)
@@ -84,7 +135,8 @@ func findEncodedSecrets(input, key string, rep *Report) []rawReplacement {
 
 // decodeBlob returns the text that s encodes in base64, which may be compressed as well.
 func decodeBlob(s string) (string, bool) {
-	raw, ok := decodeBase64(s)
+	var stackBuf [256]byte
+	raw, ok := decodeBase64Into(s, stackBuf[:])
 	if !ok {
 		return "", false
 	}

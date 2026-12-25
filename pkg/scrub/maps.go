@@ -107,13 +107,12 @@ var fieldsNextToSecrets = map[string]struct{}{
 
 // isDescribingField reports whether key describes the secrets next to it, such as type or max_length.
 func isDescribingField(key string) bool {
-	tokens := splitKeyTokens(key)
-	if len(tokens) == 0 {
+	var kt keyTokens
+	kt.parse(key)
+	if kt.n == 0 {
 		return false
 	}
-	_, skip := nonSecretKeyPrefixes[tokens[0]]
-	_, describes := describingFields[tokens[len(tokens)-1]]
-	return skip || describes
+	return kt.in(nonSecretKeyPrefixes, 0) || kt.in(describingFields, kt.n-1)
 }
 
 // inSecretMap reports whether key names a secret because of the name of the map around it, which is at
@@ -220,43 +219,217 @@ func isSecretData(key string) (isData, always bool) {
 }
 
 var (
-	// secretMapRe matches the names of all the maps that findSecretMapValues looks for.
-	secretMapRe = regexp.MustCompile(`(?i)(?:passwords|passwds|passphrases|pwds|tokens|keys|pats|secrets|string_?data|kind\\*["']?\s*[:=]\s*\\*["']?Secret\b)`)
-	// mapEntryRe matches a name, which may be quoted, and the separator after it.
-	mapEntryRe = regexp.MustCompile(`(?:\\*["']([^"'\\\r\n]{1,128})\\*["']|([\w./@+-]+))\s*[?+!]?[:=]>?`)
-	// mapOwnerRe matches the name in front of a map. Unlike in namedOwnerRe the map can't be the element of
-	// a list, because those have fields of their own: api_keys = [{ id = "a", stage = "b" }].
-	mapOwnerRe = regexp.MustCompile(`([\w.-]+)\\*["']?\s*(?:=>|[:=])\s*$|(?:^|\n)[ \t]*(passwords|tokens|secrets)[ \t]+$`)
 	// secretKindRe matches the kind of a Kubernetes Secret, and documentRe the line between two documents.
 	secretKindRe = regexp.MustCompile(`(?:^|[^\w.-])kind\\*["']?\s*[:=]\s*\\*["']?Secret(?:[^\w.-]|$)`)
 	documentRe   = regexp.MustCompile(`(?m)^---`)
 )
 
+var secretMapHints = []string{
+	"passwords", "passwds", "passphrases", "pwds", "tokens", "keys", "pats", "secrets", "stringdata", "string_data",
+}
+
+var secretKindFoldRe = regexp.MustCompile(`(?i)kind\\*["']?\s*[:=]\s*\\*["']?Secret\b`)
+
+func hasSecretMapHint(input string) bool {
+	if containsAnyFoldASCII(input, secretMapHints) {
+		return true
+	}
+	if !containsFoldASCII(input, "secret") {
+		return false
+	}
+	for pos := 0; pos < len(input); {
+		rel := indexFoldASCII(input[pos:], "kind")
+		if rel < 0 {
+			return false
+		}
+		idx := pos + rel
+		winEnd := min(len(input), idx+32)
+		if secretKindFoldRe.MatchString(input[idx:winEnd]) {
+			return true
+		}
+		pos = idx + 4
+	}
+	return false
+}
+
 // findSecretMapValues finds the values of maps that hold secrets in a text that is not valid JSON or YAML.
 func findSecretMapValues(input string) []rawReplacement {
-	if !secretMapRe.MatchString(input) {
+	if !strings.ContainsAny(input, ":=") || !hasSecretMapHint(input) {
 		return nil
 	}
-	var fields []namedField
-	markers := markerRe.FindAllStringIndex(input, -1)
-	for _, loc := range mapEntryRe.FindAllStringSubmatchIndex(input, -1) {
-		if loc[2] < 0 {
-			loc[2], loc[3] = loc[4], loc[5]
-		}
-		// [REDACTED:secret-key] is no name with a value.
-		for len(markers) > 0 && markers[0][1] <= loc[2] {
-			markers = markers[1:]
-		}
-		if len(markers) > 0 && markers[0][0] < loc[2] {
-			continue
-		}
-		fields = append(fields, namedField{start: loc[2], end: loc[3], sep: loc[1]})
+	var markers [][]int
+	if HasRedaction(input) {
+		markers = markerRe.FindAllStringIndex(input, -1)
+	}
+	fields := scanMapEntries(input, markers)
+	if len(fields) == 0 {
+		return nil
 	}
 	s := newNamedScan(input, fields)
 	m := mapScan{namedScan: s, manifests: secretManifests(input)}
 	s.add = m.addEntry
 	s.scan()
 	return mergeReplacements(m.values)
+}
+
+// scanMapEntries finds all non-overlapping matches of mapEntryRe in input, skipping entries inside markers.
+func scanMapEntries(input string, markers [][]int) []namedField {
+	var fields []namedField
+	n := len(input)
+	mi := 0
+	for i := 0; i < n; {
+		c := input[i]
+		// Branch 1: \\*["']([^"'\\\r\n]{1,128})\\*["']\s*[?+!]?[:=]>?
+		if c == '\\' || c == '"' || c == '\'' {
+			q := i
+			for q < n && input[q] == '\\' {
+				q++
+			}
+			if q < n && (input[q] == '"' || input[q] == '\'') {
+				kStart := q + 1
+				kEnd := kStart
+				limit := min(n, kStart+128)
+				for kEnd < limit {
+					kc := input[kEnd]
+					if kc == '"' || kc == '\'' || kc == '\\' || kc == '\r' || kc == '\n' {
+						break
+					}
+					kEnd++
+				}
+				if kEnd > kStart && kEnd < n {
+					cq := kEnd
+					for cq < n && input[cq] == '\\' {
+						cq++
+					}
+					if cq < n && (input[cq] == '"' || input[cq] == '\'') {
+						p := cq + 1
+						for p < n && spaceByteTable[input[p]] {
+							p++
+						}
+						if p < n && (input[p] == '?' || input[p] == '+' || input[p] == '!') {
+							p++
+						}
+						if p < n && (input[p] == ':' || input[p] == '=') {
+							sep := p + 1
+							if sep < n && input[sep] == '>' {
+								sep++
+							}
+							for mi < len(markers) && markers[mi][1] <= kStart {
+								mi++
+							}
+							if mi >= len(markers) || markers[mi][0] >= kStart {
+								fields = append(fields, namedField{start: kStart, end: kEnd, sep: sep})
+							}
+							i = sep
+							continue
+						}
+					}
+				}
+			}
+			i++
+			continue
+		}
+		// Branch 2: ([\w./@+-]+)\s*[?+!]?[:=]>?
+		if mapIdentByteTable[c] {
+			kStart := i
+			kEnd := i + 1
+			for kEnd < n && mapIdentByteTable[input[kEnd]] {
+				kEnd++
+			}
+			p := kEnd
+			for p < n && spaceByteTable[input[p]] {
+				p++
+			}
+			if p < n && (input[p] == '?' || input[p] == '+' || input[p] == '!') {
+				p++
+			}
+			if p < n && (input[p] == ':' || input[p] == '=') {
+				sep := p + 1
+				if sep < n && input[sep] == '>' {
+					sep++
+				}
+				for mi < len(markers) && markers[mi][1] <= kStart {
+					mi++
+				}
+				if mi >= len(markers) || markers[mi][0] >= kStart {
+					fields = append(fields, namedField{start: kStart, end: kEnd, sep: sep})
+				}
+				i = sep
+				continue
+			}
+			i = kEnd
+			continue
+		}
+		i++
+	}
+	return fields
+}
+
+// matchMapOwner matches mapOwnerRe ending at owner.
+func matchMapOwner(input string, owner int) (name string, isBlock bool, ok bool) {
+	if owner <= 0 {
+		return "", false, false
+	}
+	from := max(0, owner-maxPairLen)
+	// Branch 1: ([\w.-]+)\\*["']?\s*(?:=>|[:=])\s*$
+	p := owner
+	for p > from && spaceByteTable[input[p-1]] {
+		p--
+	}
+	if p > from {
+		matchedSep := false
+		if input[p-1] == '>' && p-1 > from && input[p-2] == '=' {
+			p -= 2
+			matchedSep = true
+		} else if input[p-1] == ':' || input[p-1] == '=' {
+			p--
+			matchedSep = true
+		}
+		if matchedSep {
+			for p > from && spaceByteTable[input[p-1]] {
+				p--
+			}
+			if p > from && (input[p-1] == '"' || input[p-1] == '\'') {
+				p--
+			}
+			for p > from && input[p-1] == '\\' {
+				p--
+			}
+			end := p
+			for p > from && identByteTable[input[p-1]] {
+				p--
+			}
+			if end > p {
+				return input[p:end], false, true
+			}
+		}
+	}
+	// Branch 2: (?:^|\n)[ \t]*(passwords|tokens|secrets)[ \t]+$
+	p = owner
+	for p > from && (input[p-1] == ' ' || input[p-1] == '\t') {
+		p--
+	}
+	if p < owner {
+		var word string
+		switch {
+		case p-from >= 9 && input[p-9:p] == "passwords":
+			word = "passwords"
+		case p-from >= 7 && input[p-7:p] == "secrets":
+			word = "secrets"
+		case p-from >= 6 && input[p-6:p] == "tokens":
+			word = "tokens"
+		}
+		if word != "" {
+			q := p - len(word)
+			for q > from && (input[q-1] == ' ' || input[q-1] == '\t') {
+				q--
+			}
+			if q == 0 || (q > 0 && input[q-1] == '\n') {
+				return word, true, true
+			}
+		}
+	}
+	return "", false, false
 }
 
 // A mapScan collects the values of the maps that hold secrets.
@@ -275,12 +448,13 @@ func (m *mapScan) addEntry(f namedField) int {
 	top := m.frames.top()
 	if top.group == nil {
 		top.group = &fieldGroup{}
-		if owner := mapOwnerRe.FindStringSubmatch(m.input[max(0, top.owner-maxPairLen):top.owner]); owner != nil && !top.isElement {
-			top.group.isBlock = owner[2] != ""
-			owner[1] += owner[2]
-			isData, always := isSecretData(owner[1])
-			top.group.allSecret = always || isData && m.inManifest(top.owner)
-			top.group.secret = top.group.allSecret || isSecretMapName(owner[1])
+		if !top.isElement {
+			if ownerName, isBlock, ok := matchMapOwner(m.input, top.owner); ok {
+				top.group.isBlock = isBlock
+				isData, always := isSecretData(ownerName)
+				top.group.allSecret = always || isData && m.inManifest(top.owner)
+				top.group.secret = top.group.allSecret || isSecretMapName(ownerName)
+			}
 		}
 	}
 	pos := skipAny(m.input, f.sep, " \t")
@@ -313,7 +487,23 @@ func (m *mapScan) inManifest(pos int) bool {
 
 // secretManifests returns the spans of the YAML documents that contain a Kubernetes Secret.
 func secretManifests(input string) [][2]int {
-	kinds := secretKindRe.FindAllStringIndex(input, -1)
+	if !strings.Contains(input, "Secret") || !strings.Contains(input, "kind") {
+		return nil
+	}
+	var kinds [][]int
+	for pos := 0; pos < len(input); {
+		rel := strings.Index(input[pos:], "Secret")
+		if rel < 0 {
+			break
+		}
+		idx := pos + rel
+		winStart := max(0, idx-32)
+		winEnd := min(len(input), idx+len("Secret")+1)
+		if loc := secretKindRe.FindStringIndex(input[winStart:winEnd]); loc != nil {
+			kinds = append(kinds, []int{winStart + loc[0], winStart + loc[1]})
+		}
+		pos = idx + len("Secret")
+	}
 	if len(kinds) == 0 {
 		return nil
 	}

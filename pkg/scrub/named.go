@@ -23,12 +23,12 @@ var nameFields = map[string]struct{}{
 
 // isNameField reports whether key is a field such as name, key or ParameterKey.
 func isNameField(key string) bool {
-	tokens := splitKeyTokens(key)
-	if len(tokens) == 0 {
+	var kt keyTokens
+	kt.parse(key)
+	if kt.n == 0 {
 		return false
 	}
-	_, ok := nameFields[tokens[len(tokens)-1]]
-	return ok
+	return kt.in(nameFields, kt.n-1)
 }
 
 // isValueField reports whether key is a field such as value, values or ParameterValue, but not max_value.
@@ -37,18 +37,19 @@ func isValueField(key string) bool {
 	if n := len(key); n > 0 && key[n-1]|0x20 == 's' {
 		singular = key[:n-1]
 	}
-	if n := len(singular); (n < 5 || !strings.EqualFold(singular[n-5:], "value")) && (n < 3 || !strings.EqualFold(singular[n-3:], "val")) {
+	if n := len(singular); (n < 5 || !equalFoldASCII(singular[n-5:], "value")) && (n < 3 || !equalFoldASCII(singular[n-3:], "val")) {
 		return false
 	}
-	tokens := splitKeyTokens(singular)
-	if last := tokens[len(tokens)-1]; last != "value" && last != "val" {
+	var kt keyTokens
+	kt.parse(singular)
+	if kt.n == 0 || (!kt.equal(kt.n-1, "value") && !kt.equal(kt.n-1, "val")) {
 		return false
 	}
-	if _, skip := nonSecretKeyPrefixes[tokens[0]]; skip {
+	if kt.in(nonSecretKeyPrefixes, 0) {
 		return false
 	}
 	// allowed_values and valid_values say what the value can be.
-	return singular == key || tokens[0] != "allowed" && tokens[0] != "valid"
+	return singular == key || !kt.equal(0, "allowed") && !kt.equal(0, "valid")
 }
 
 // contentFields are the names of fields that hold a value next to a name field, but often something else.
@@ -316,13 +317,6 @@ func scrubFieldPair[K comparable](resource, path string, k K, bFields, aFields m
 	return bOut, aOut
 }
 
-// namedFieldRe matches a name or value field and the separator after it.
-var namedFieldRe = regexp.MustCompile(`(?i)[^a-z0-9_-]([a-z0-9_-]*?(?:name|key|path|id|label|type|kind|env|variable|var|parameter|param|option|` +
-	`property|field|header|attribute|setting|values?|vals?))\\*["'` + "`" + `]?\s*[?+!]?[:=]>?`)
-
-// namedOwnerRe matches the name in front of an object, as in "DB_PASSWORD": { or DB_PASSWORD:.
-var namedOwnerRe = regexp.MustCompile(`([\w.-]+)\\*["']?\s*(?:=>|[:=])?\s*\[?\s*$`)
-
 // authSchemeRe matches the scheme before the credentials in the value of an Authorization header.
 var authSchemeRe = regexp.MustCompile(`(?i)^(?:bearer|basic|token)[ \t]+`)
 
@@ -372,17 +366,83 @@ func findNamedSecretValues(input string) []rawReplacement {
 	return mergeReplacements(repls)
 }
 
+// namedFieldSuffixes are the suffixes matched by namedFieldRe.
+var namedFieldSuffixes = []string{
+	"name", "key", "path", "id", "label", "type", "kind", "env", "variable", "var",
+	"parameter", "param", "option", "property", "field", "header", "attribute", "setting",
+	"values", "value", "vals", "val",
+}
+
+func hasNamedFieldSuffix(key string) bool {
+	n := len(key)
+	if n < 2 {
+		return false
+	}
+	// Quick last-byte filter: suffixes end in e, y, h, d, l, v, r, n, g, s.
+	switch asciiLowerTable[key[n-1]] {
+	case 'e', 'y', 'h', 'd', 'l', 'v', 'r', 'n', 'g', 's':
+	default:
+		return false
+	}
+	for _, suf := range namedFieldSuffixes {
+		if hasSuffixFoldASCII(key, suf) {
+			return true
+		}
+	}
+	return false
+}
+
 func namedFields(input string) (fields []namedField, hasValue bool) {
-	if !strings.Contains(strings.ToLower(input), "val") {
+	if !containsFoldASCII(input, "val") || !strings.ContainsAny(input, ":=") {
 		return nil, false
 	}
-	for _, loc := range namedFieldRe.FindAllStringSubmatchIndex("\n"+input, -1) {
-		f := namedField{start: loc[2] - 1, end: loc[3] - 1, sep: loc[1] - 1}
-		key := input[f.start:f.end]
-		f.isValue = isValueField(key)
-		if f.isValue || isNameField(key) {
-			fields = append(fields, f)
-			hasValue = hasValue || f.isValue
+	// Scan separators ':' and '=' directly, matching namedFieldRe exactly without regex overhead.
+	// lastSep tracks the end of the previous match (in input coordinates) so non-overlapping
+	// [^a-z0-9_-] prefix requirement is preserved.
+	lastSep := -1
+	for sepPos := 0; sepPos < len(input); sepPos++ {
+		c := input[sepPos]
+		if c != ':' && c != '=' {
+			continue
+		}
+		sep := sepPos + 1
+		if sep < len(input) && input[sep] == '>' {
+			sep++
+		}
+		p := sepPos
+		if p > 0 && (input[p-1] == '?' || input[p-1] == '+' || input[p-1] == '!') {
+			p--
+		}
+		for p > 0 && spaceByteTable[input[p-1]] {
+			p--
+		}
+		if p > 0 && (input[p-1] == '"' || input[p-1] == '\'' || input[p-1] == '`') {
+			p--
+		}
+		for p > 0 && input[p-1] == '\\' {
+			p--
+		}
+		end := p
+		start := end
+		for start > 0 && fieldKeyByteTable[input[start-1]] {
+			start--
+		}
+		// Match requires one preceding [^a-z0-9_-] byte at or after lastSep (virtual '\n' at -1 for first match).
+		if start <= lastSep || end-start < 2 {
+			continue
+		}
+		key := input[start:end]
+		if !hasNamedFieldSuffix(key) {
+			continue
+		}
+		isVal := isValueField(key)
+		if isVal || isNameField(key) {
+			fields = append(fields, namedField{start: start, end: end, sep: sep, isValue: isVal})
+			hasValue = hasValue || isVal
+		}
+		lastSep = sep
+		if sep > sepPos+1 {
+			sepPos = sep - 1
 		}
 	}
 	return fields, hasValue
@@ -547,8 +607,10 @@ func (s *namedScan) group(f namedField) *fieldGroup {
 	}
 	if g == nil {
 		g = &fieldGroup{keys: make(map[string]struct{}), nameFirst: !f.isValue}
-		if m := namedOwnerRe.FindStringSubmatch(s.input[max(0, top.owner-maxPairLen):top.owner]); m != nil {
-			g.secret = isSecretKey(m[1])
+		if top.owner > 0 {
+			if owner := matchNamedOwner(s.input, top.owner); owner != "" {
+				g.secret = isSecretKey(owner)
+			}
 		}
 		top.group = g
 		s.groups = append(s.groups, g)
@@ -633,6 +695,23 @@ func firstWord(s string) string {
 // stringEnd returns the position of the quote that ends the string at pos, or -1 if it is not on the
 // same line. The quotes of the string stand behind this number of backslashes.
 func stringEnd(input string, pos, escapes int) int {
+	if escapes == 0 {
+		for i := pos + 1; i < len(input); i++ {
+			c := input[i]
+			if c == '\n' {
+				return -1
+			}
+			if c == '"' {
+				return i
+			}
+			if c == '\\' {
+				if i+1 < len(input) && input[i+1] != '\n' {
+					i++
+				}
+			}
+		}
+		return -1
+	}
 	for i := pos + 1; i < len(input) && input[i] != '\n'; i++ {
 		quote := skipAny(input, i, "\\")
 		if quote < len(input) && input[quote] == '"' {
@@ -656,6 +735,45 @@ func skipAny(input string, pos int, chars string) int {
 
 func isASCIILetter(c byte) bool {
 	return c|0x20 >= 'a' && c|0x20 <= 'z'
+}
+
+// matchNamedOwner matches namedOwnerRe (`([\w.-]+)\\*["']?\s*(?:=>|[:=])?\s*\[?\s*$`) ending at owner.
+func matchNamedOwner(input string, owner int) string {
+	from := max(0, owner-maxPairLen)
+	p := owner
+	for p > from && spaceByteTable[input[p-1]] {
+		p--
+	}
+	if p > from && input[p-1] == '[' {
+		p--
+		for p > from && spaceByteTable[input[p-1]] {
+			p--
+		}
+	}
+	if p > from {
+		if input[p-1] == '>' && p-1 > from && input[p-2] == '=' {
+			p -= 2
+		} else if input[p-1] == ':' || input[p-1] == '=' {
+			p--
+		}
+	}
+	for p > from && spaceByteTable[input[p-1]] {
+		p--
+	}
+	if p > from && (input[p-1] == '"' || input[p-1] == '\'') {
+		p--
+	}
+	for p > from && input[p-1] == '\\' {
+		p--
+	}
+	end := p
+	for p > from && identByteTable[input[p-1]] {
+		p--
+	}
+	if p == end {
+		return ""
+	}
+	return input[p:end]
 }
 
 // fieldFrames is the stack of the objects around a position in a text. The first one is the whole text.

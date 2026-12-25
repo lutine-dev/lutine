@@ -2,7 +2,6 @@ package scrub
 
 import (
 	"fmt"
-	"regexp"
 	"sort"
 	"strings"
 )
@@ -22,15 +21,20 @@ var commandParts = map[string]int{
 
 // commandPart returns which part of a command the field called key holds, or 0.
 func commandPart(key string) int {
-	tokens := splitKeyTokens(key)
-	n := len(tokens)
+	var kt keyTokens
+	kt.parse(key)
+	n := kt.n
 	if n == 0 {
 		return 0
 	}
-	if n >= 2 && tokens[n-1] == "point" && tokens[n-2] == "entry" {
+	if n >= 2 && kt.equal(n-1, "point") && kt.equal(n-2, "entry") {
 		return commandParts["entrypoint"]
 	}
-	return commandParts[tokens[n-1]]
+	if kt.extra != nil {
+		return commandParts[kt.extra[n-1]]
+	}
+	sp := kt.spans[n-1]
+	return commandParts[string(kt.lower[sp[0]:sp[1]])]
 }
 
 // commandBefore returns the command whose arguments the field called key holds: the parts of it in the
@@ -84,8 +88,9 @@ func commandBefore[K comparable](fields map[K]any, key string) commandLine {
 
 // isImageField reports whether key is a field such as image or container_image.
 func isImageField(key string) bool {
-	tokens := splitKeyTokens(key)
-	return len(tokens) > 0 && tokens[len(tokens)-1] == "image"
+	var kt keyTokens
+	kt.parse(key)
+	return kt.n > 0 && kt.equal(kt.n-1, "image")
 }
 
 // nextImage goes through the name of an image, which mostly is the one of its command.
@@ -156,19 +161,82 @@ func scanArguments(resource, path, input string, command commandLine, rep *Repor
 	return strings.TrimPrefix(out, prefix), spans
 }
 
-// commandFieldRe matches a field with a part of a command, and the separator after it.
-var commandFieldRe = regexp.MustCompile(`(?i)[^a-z0-9_-]([a-z0-9_-]*?(?:entry[_-]?point|command|cmd|executable|program|args|arguments|argv|image))\\*["'` + "`" + `]?\s*[?+!]?[:=]>?`)
+var commandFieldSuffixes = []string{
+	"entrypoint", "entry_point", "entry-point", "command", "cmd",
+	"executable", "program", "args", "arguments", "argv", "image",
+}
+
+func hasCommandFieldSuffix(key string) bool {
+	n := len(key)
+	if n < 3 {
+		return false
+	}
+	// Quick last-byte filter: t, d, e, m, s, v.
+	switch asciiLowerTable[key[n-1]] {
+	case 't', 'd', 'e', 'm', 's', 'v':
+	default:
+		return false
+	}
+	for _, suf := range commandFieldSuffixes {
+		if hasSuffixFoldASCII(key, suf) {
+			return true
+		}
+	}
+	return false
+}
 
 // findSplitCommands finds the secrets in commands whose parts stand in several fields.
 func (s *argumentScan) findSplitCommands() {
+	if !strings.ContainsAny(s.input, ":=") {
+		return
+	}
 	var fields []namedField
 	hasCommand := false
-	for _, loc := range commandFieldRe.FindAllStringSubmatchIndex("\n"+s.input, -1) {
-		f := namedField{start: loc[2] - 1, end: loc[3] - 1, sep: loc[1] - 1}
-		if key := s.input[f.start:f.end]; commandPart(key) > 0 {
+	input := s.input
+	lastSep := -1
+	for sepPos := 0; sepPos < len(input); sepPos++ {
+		c := input[sepPos]
+		if c != ':' && c != '=' {
+			continue
+		}
+		sep := sepPos + 1
+		if sep < len(input) && input[sep] == '>' {
+			sep++
+		}
+		p := sepPos
+		if p > 0 && (input[p-1] == '?' || input[p-1] == '+' || input[p-1] == '!') {
+			p--
+		}
+		for p > 0 && spaceByteTable[input[p-1]] {
+			p--
+		}
+		if p > 0 && (input[p-1] == '"' || input[p-1] == '\'' || input[p-1] == '`') {
+			p--
+		}
+		for p > 0 && input[p-1] == '\\' {
+			p--
+		}
+		end := p
+		start := end
+		for start > 0 && fieldKeyByteTable[input[start-1]] {
+			start--
+		}
+		if start <= lastSep || end-start < 3 {
+			continue
+		}
+		key := input[start:end]
+		if !hasCommandFieldSuffix(key) {
+			continue
+		}
+		f := namedField{start: start, end: end, sep: sep}
+		if commandPart(key) > 0 {
 			fields, hasCommand = append(fields, f), true
 		} else if isImageField(key) {
 			fields = append(fields, f)
+		}
+		lastSep = sep
+		if sep > sepPos+1 {
+			sepPos = sep - 1
 		}
 	}
 	if !hasCommand {
