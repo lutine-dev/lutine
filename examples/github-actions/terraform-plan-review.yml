@@ -36,9 +36,9 @@ permissions: {}
 
 env:
   # Update the version and both checksums together, from checksums.txt in the release.
-  LUTINE_VERSION: "0.1.4"
-  LUTINE_SHA256_AMD64: e144260fe1f6a6b10df9abd544ab5d59cfd9d3552e3302cb48a364a260ba19ed
-  LUTINE_SHA256_ARM64: 0c8bdea28ca126d5afe01e5420e9300179f406a00f653f75df59b78c9e1c4276
+  LUTINE_VERSION: "0.1.5"
+  LUTINE_SHA256_AMD64: f83bdb4b0cb6077c17f3c00db48754a3eae760648431a6bdbfc924ad4057d12c
+  LUTINE_SHA256_ARM64: c4016e1c0cf02aac3dd9fc61f37f035502d5749b1afec7469d83df8f2c34f3a0
 
 jobs:
   plan:
@@ -138,7 +138,7 @@ jobs:
 
       - name: Generate unified plan review & upsert sticky PR comment
         id: lutine
-        uses: lutine-dev/lutine@22a65263d321b9764a9ffeb48cb5fb58ea64e006 # v0.1.4
+        uses: lutine-dev/lutine@6339047a3409c08c30523d739d5af7a57d388114 # v0.1.5
         with:
           plans: "scrubbed-plans/*.scrubbed.json"
           # Protect .lutine.yaml via CODEOWNERS or load it from the base branch in untrusted PR workflows.
