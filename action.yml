@@ -263,7 +263,7 @@ runs:
         PR_AUTHOR: ${{ github.event.pull_request.user.login || github.actor || '' }}
       run: |
         set -euo pipefail
-        shopt -s nullglob globstar
+        shopt -s nullglob
 
         fail() {
           echo "::error::$1"
@@ -284,16 +284,122 @@ runs:
           return 1
         }
 
+        # Appends matches for a pattern (which may contain **) to MATCHES.
+        # Avoids Bash 4's globstar so the action works with macOS /bin/bash (3.2).
+        glob_pattern() {
+          local pat="$1"
+          local IFS=""
+          while [[ "${pat}" == *'**/**'* ]]; do
+            pat="${pat//\*\*\/\*\*/**}"
+          done
+          if [[ "${pat}" != *'**'* ]]; then
+            local -a found=()
+            # shellcheck disable=SC2206
+            found=( $pat )
+            local f
+            for f in ${found[@]+"${found[@]}"}; do
+              if [[ -e "${f}" ]] && ! contains "${f}" ${MATCHES[@]+"${MATCHES[@]}"}; then
+                MATCHES+=( "${f}" )
+              fi
+            done
+            return 0
+          fi
+
+          local prefix="" rest=""
+          local -a roots=()
+          if [[ "${pat}" == '**' ]]; then
+            roots=( "." )
+            rest="*"
+          elif [[ "${pat}" == '/**' ]]; then
+            roots=( "/" )
+            rest="*"
+          elif [[ "${pat}" == '**/'* ]]; then
+            roots=( "." )
+            rest="${pat#\*\*/}"
+          elif [[ "${pat}" == '/**/'* ]]; then
+            roots=( "/" )
+            rest="${pat#/\*\*/}"
+          elif [[ "${pat}" == *'/**/'* ]]; then
+            prefix="${pat%%/\*\*/*}"
+            rest="${pat#*/\*\*/}"
+            # shellcheck disable=SC2206
+            roots=( $prefix )
+          elif [[ "${pat}" == *'/**' ]]; then
+            prefix="${pat%/\*\*}"
+            rest="*"
+            # shellcheck disable=SC2206
+            roots=( $prefix )
+          else
+            # ** inside a single path component behaves like *.
+            glob_pattern "${pat//\*\*/*}"
+            return 0
+          fi
+
+          local -a queue=()
+          local r
+          for r in ${roots[@]+"${roots[@]}"}; do
+            if [[ -d "${r}" ]]; then
+              queue+=( "${r}" )
+            fi
+          done
+
+          local idx=0 dir sub next_pat f
+          while [[ ${idx} -lt ${#queue[@]} ]]; do
+            dir="${queue[${idx}]}"
+            idx=$((idx + 1))
+
+            if [[ "${rest}" != *'**'* ]]; then
+              local -a found=()
+              if [[ "${dir}" == "." ]]; then
+                # shellcheck disable=SC2206
+                found=( $rest )
+              elif [[ "${dir}" == "/" ]]; then
+                # shellcheck disable=SC2206
+                found=( /$rest )
+              else
+                # shellcheck disable=SC2206
+                found=( "${dir}"/$rest )
+              fi
+              for f in ${found[@]+"${found[@]}"}; do
+                if [[ -e "${f}" ]] && ! contains "${f}" ${MATCHES[@]+"${MATCHES[@]}"}; then
+                  MATCHES+=( "${f}" )
+                fi
+              done
+            else
+              if [[ "${dir}" == "." ]]; then
+                next_pat="${rest}"
+              elif [[ "${dir}" == "/" ]]; then
+                next_pat="/${rest}"
+              else
+                next_pat="${dir}/${rest}"
+              fi
+              glob_pattern "${next_pat}"
+            fi
+
+            local -a children=()
+            if [[ "${dir}" == "/" ]]; then
+              children=( /* )
+            else
+              children=( "${dir}"/* )
+            fi
+            for sub in ${children[@]+"${children[@]}"}; do
+              if [[ -d "${sub}" && ! -L "${sub}" ]]; then
+                if [[ "${dir}" == "." ]]; then
+                  queue+=( "${sub#./}" )
+                else
+                  queue+=( "${sub}" )
+                fi
+              fi
+            done
+          done
+        }
+
         # Sets MATCHES to the files a path or glob stands for.
         match_files() {
-          local IFS="" # no word splitting: spaces belong to the path
-          # shellcheck disable=SC2206
-          MATCHES=( $1 )
-          if [[ ${#MATCHES[@]} -eq 1 && ! -e "${MATCHES[0]}" ]]; then
-            MATCHES=()
-          fi
+          MATCHES=()
+          glob_pattern "$1"
           # Read as a glob, a file called "plan[1].json" does not match itself.
-          if [[ -e "$1" ]] && ! contains "$1" "${MATCHES[@]}"; then
+          if [[ -e "$1" ]] && ! contains "$1" ${MATCHES[@]+"${MATCHES[@]}"}; then
             MATCHES+=( "$1" )
           fi
         }
@@ -303,24 +409,24 @@ runs:
         # redirect an entry away from the plan it was written for.
         resolve_entry() {
           local entry="$1" file
-          local -a as_written
+          local -a as_written=()
           PREFIX=""
           match_files "${entry}"
           if [[ "${entry}" != *=* || "${entry}" == ./* || "${entry}" == /* ]]; then
             return 0
           fi
-          as_written=( "${MATCHES[@]}" )
+          as_written=( ${MATCHES[@]+"${MATCHES[@]}"} )
           match_files "${entry#*=}"
           if [[ ${#as_written[@]} -eq 0 ]]; then
             PREFIX="${entry%%=*}="
             return 0
           fi
-          for file in "${MATCHES[@]}"; do
-            if ! contains "${file}" "${as_written[@]}"; then
+          for file in ${MATCHES[@]+"${MATCHES[@]}"}; do
+            if ! contains "${file}" ${as_written[@]+"${as_written[@]}"}; then
               fail "Plan entry '${entry}' is ambiguous: '${as_written[0]}' and '${file}' both exist. Write './${entry}' for the path, or rename one of them."
             fi
           done
-          MATCHES=( "${as_written[@]}" )
+          MATCHES=( ${as_written[@]+"${as_written[@]}"} )
         }
 
         ENTRIES=()
@@ -349,12 +455,12 @@ runs:
 
         NAMED_PLANS=()
         PLAN_FILES=()
-        for entry in "${ENTRIES[@]}"; do
+        for entry in ${ENTRIES[@]+"${ENTRIES[@]}"}; do
           resolve_entry "${entry}"
           if [[ ${#MATCHES[@]} -eq 0 ]]; then
             fail "Plan pattern '${entry}' matched no files."
           elif [[ -z "${PREFIX}" ]]; then
-            PLAN_FILES+=( "${MATCHES[@]}" )
+            PLAN_FILES+=( ${MATCHES[@]+"${MATCHES[@]}"} )
           elif [[ ${#MATCHES[@]} -eq 1 ]]; then
             NAMED_PLANS+=( --plan "${PREFIX}${MATCHES[0]}" )
           else
@@ -395,7 +501,7 @@ runs:
           BUNDLE_ARGS+=( --config "${INPUT_CONFIG}" )
         fi
         mkdir -p "$(dirname "${JSON_OUT}")"
-        "${BIN}" render "${BUILD_ARGS[@]}" --fail-on none --format json --out "${JSON_OUT}" "${NAMED_PLANS[@]}" -- "${PLAN_FILES[@]}"
+        "${BIN}" render "${BUILD_ARGS[@]}" --fail-on none --format json --out "${JSON_OUT}" ${NAMED_PLANS[@]+"${NAMED_PLANS[@]}"} -- ${PLAN_FILES[@]+"${PLAN_FILES[@]}"}
 
         MAX_RISK="$(json_field summary.max_risk < "${JSON_OUT}")"
         PLAN_HASH="$(json_field plan_hash < "${JSON_OUT}")"

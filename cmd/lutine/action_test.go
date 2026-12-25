@@ -575,6 +575,12 @@ func TestCompositeActionPlansInput(t *testing.T) {
 		t.Skip("bash not available")
 	}
 	script := loadActionReviewScript(t)
+	for _, line := range strings.Split(script, "\n") {
+		code, _, _ := strings.Cut(line, "#")
+		if strings.Contains(code, "globstar") {
+			t.Fatalf("action.yml review script must not rely on Bash 4 globstar (macOS ships Bash 3.2): %s", strings.TrimSpace(line))
+		}
+	}
 	binPath := buildTestBinary(t)
 
 	cases := []struct {
@@ -615,6 +621,23 @@ func TestCompositeActionPlansInput(t *testing.T) {
 			want: map[string]string{
 				"prod eu": "my plans/prod eu.json", "prod us": "my plans/prod us.json",
 				"prod eu 2": "eu/plan.json", "us": "us/plan.json", "z": "deep/x/y/z.json",
+			},
+		},
+		{
+			name:  "recursive ** patterns without bash globstar",
+			files: []string{"root.json", "deep/top.json", "deep/x/y/z.json", "my plans/sub dir/prod eu.json", "a/b/c/d.json"},
+			plans: "**/*.json\n",
+			want: map[string]string{
+				"root": "root.json", "top": "deep/top.json", "z": "deep/x/y/z.json",
+				"prod eu": "my plans/sub dir/prod eu.json", "d": "a/b/c/d.json",
+			},
+		},
+		{
+			name:  "nested and repeated ** with spaces",
+			files: []string{"my plans/a/mid/b/leaf.json", "my plans/mid/leaf2.json"},
+			plans: "my plans/**/**/mid/**/*.json\n",
+			want: map[string]string{
+				"leaf": "my plans/a/mid/b/leaf.json", "leaf2": "my plans/mid/leaf2.json",
 			},
 		},
 		{
