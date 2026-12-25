@@ -76,25 +76,38 @@ func ParseArtifact(raw []byte) (*Artifact, bool, error) {
 	if art.RawBytes < 0 {
 		return nil, true, fmt.Errorf("invalid scrubbed plan artifact: raw_bytes must be >= 0")
 	}
-	if art.PlanDigest != "" && !IsValidSHA256Digest(art.PlanDigest) {
+	if art.PlanDigest != "" && !IsValidPlanDigest(art.PlanDigest) {
 		return nil, true, fmt.Errorf("invalid scrubbed plan artifact: invalid plan_digest %q", art.PlanDigest)
 	}
 	return &art, true, nil
 }
 
-// IsValidSHA256Digest reports whether s has the canonical "sha256:<64-lowercase-hex>" form.
-func IsValidSHA256Digest(s string) bool {
-	hexPart, ok := strings.CutPrefix(s, "sha256:")
-	if !ok || len(hexPart) != 64 {
+func isLowerHex64(s string) bool {
+	if len(s) != 64 {
 		return false
 	}
-	for i := 0; i < len(hexPart); i++ {
-		c := hexPart[i]
+	for i := 0; i < len(s); i++ {
+		c := s[i]
 		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
 			return false
 		}
 	}
 	return true
+}
+
+// IsValidSHA256Digest reports whether s has the canonical "sha256:<64-lowercase-hex>" form.
+func IsValidSHA256Digest(s string) bool {
+	hexPart, ok := strings.CutPrefix(s, "sha256:")
+	return ok && isLowerHex64(hexPart)
+}
+
+// IsValidPlanDigest reports whether s has a valid per-project plan_digest form:
+// keyed "hmac-sha256:<64-lowercase-hex>" or legacy "sha256:<64-lowercase-hex>".
+func IsValidPlanDigest(s string) bool {
+	if hexPart, ok := strings.CutPrefix(s, "hmac-sha256:"); ok {
+		return isLowerHex64(hexPart)
+	}
+	return IsValidSHA256Digest(s)
 }
 
 func copyBoolPtr(b *bool) *bool {

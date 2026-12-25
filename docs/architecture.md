@@ -44,7 +44,7 @@ Decoupling the CLI and server through a strict, versioned JSON schema (`pkg/bund
 - The **server performs zero Terraform/HCL parsing** and never requires cloud credentials.
 - Any team can inspect the exact JSON payload (`render --format json`) before enabling `push`.
 - `plan_hash` is computed deterministically over canonical `diff_groups`, `drift_groups`, `output_changes`, `risk_findings`, `paranoid` mode, and canonical `projects` (excluding transport metrics such as `raw_bytes`, `compact_bytes`, and `plan_digest`), giving a whitespace-independent identifier for the scrubbed review.
-- Optional `v1` fields (`projects[].plan_digest`, `context.author`, `paranoid`, `incomplete`, and `deferred_changes`) support Phase 2/3 compliance audit trails, active-author attribution, and incomplete-plan gating without breaking `bundle.v1.json` compatibility.
+- Optional `v1` fields (`projects[].plan_digest`, `context.author`, `paranoid`, `incomplete`, and `deferred_changes`) support Phase 2/3 compliance audit trails, active-author attribution, and incomplete-plan gating without breaking `bundle.v1.json` compatibility. To prevent offline secret guess confirmation against raw plans, `projects[].plan_digest` is omitted by default and emitted as a keyed `hmac-sha256:...` digest only when opted in via `--plan-digest-key-file` or `LUTINE_PLAN_DIGEST_KEY` (kept on the CI runner and preserved through `scrubbed-plan.v1` fan-in); validation also accepts legacy `sha256:...` digests from older artifacts.
 - Public Go packages under `pkg/` (`bundle`, `plan`, `scrub`, `semantic`, `dedup`, `risk`, `config`, `render`) expose the contract and core pipeline, while CLI-only GitHub/push HTTP transport lives under `internal/github`.
 
 ## Runner Integration Patterns

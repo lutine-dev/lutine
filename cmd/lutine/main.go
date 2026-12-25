@@ -25,6 +25,8 @@ import (
 
 var version = "0.1.0-dev"
 
+const planDigestKeyEnv = "LUTINE_PLAN_DIGEST_KEY"
+
 type stringSlice []string
 
 func (s *stringSlice) String() string { return strings.Join(*s, ",") }
@@ -109,16 +111,17 @@ Examples:
 }
 
 type buildPlanFlags struct {
-	planFlags   stringSlice
-	projectName string
-	repo        string
-	prNum       int
-	commitSHA   string
-	author      string
-	runner      string
-	configPath  string
-	paranoid    bool
-	failOn      string
+	planFlags         stringSlice
+	projectName       string
+	repo              string
+	prNum             int
+	commitSHA         string
+	author            string
+	runner            string
+	configPath        string
+	paranoid          bool
+	failOn            string
+	planDigestKeyFile string
 }
 
 func registerBuildFlags(fs *flag.FlagSet, bf *buildPlanFlags) {
@@ -132,6 +135,36 @@ func registerBuildFlags(fs *flag.FlagSet, bf *buildPlanFlags) {
 	fs.StringVar(&bf.configPath, "config", "", "Path to .lutine.yaml config file (auto-discovered if present)")
 	fs.BoolVar(&bf.paranoid, "paranoid", false, "Replace all scalar leaf values with type/length placeholders")
 	fs.StringVar(&bf.failOn, "fail-on", "", "Exit with code 2 if max risk >= threshold (low|medium|high|critical|none|off)")
+	fs.StringVar(&bf.planDigestKeyFile, "plan-digest-key-file", "", "Path to key file (>=16 bytes) for opt-in keyed HMAC-SHA256 plan_digest (or set LUTINE_PLAN_DIGEST_KEY)")
+}
+
+// loadPlanDigestKey loads an optional secret key for keyed HMAC-SHA256 plan_digest
+// computation. When keyFile is set, it reads the file and strips at most one trailing
+// \r\n or \n while preserving all other bytes. Otherwise it checks LUTINE_PLAN_DIGEST_KEY,
+// treating an unset or empty variable as disabled and rejecting shorter non-empty keys.
+func loadPlanDigestKey(keyFile string) ([]byte, error) {
+	if keyFile != "" {
+		key, err := os.ReadFile(keyFile)
+		if err != nil {
+			return nil, fmt.Errorf("read --plan-digest-key-file %s: %w", keyFile, err)
+		}
+		if bytes.HasSuffix(key, []byte("\r\n")) {
+			key = key[:len(key)-2]
+		} else if bytes.HasSuffix(key, []byte("\n")) {
+			key = key[:len(key)-1]
+		}
+		if len(key) < bundle.MinPlanDigestKeyBytes {
+			return nil, fmt.Errorf("invalid --plan-digest-key-file %s: key must be at least %d bytes (got %d)", keyFile, bundle.MinPlanDigestKeyBytes, len(key))
+		}
+		return key, nil
+	}
+	if envKey, ok := os.LookupEnv(planDigestKeyEnv); ok && envKey != "" {
+		if len(envKey) < bundle.MinPlanDigestKeyBytes {
+			return nil, fmt.Errorf("invalid %s: key must be at least %d bytes (got %d)", planDigestKeyEnv, bundle.MinPlanDigestKeyBytes, len(envKey))
+		}
+		return []byte(envKey), nil
+	}
+	return nil, nil
 }
 
 type planSpec struct {
@@ -160,6 +193,10 @@ func parsePlanFlag(rawSpec string) (planSpec, error) {
 
 func loadAndBuildBundle(bf *buildPlanFlags, positional []string, stdin io.Reader) (*bundle.Bundle, *config.Config, error) {
 	cfg, err := config.LoadOptional(bf.configPath)
+	if err != nil {
+		return nil, nil, err
+	}
+	planDigestKey, err := loadPlanDigestKey(bf.planDigestKeyFile)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -277,11 +314,18 @@ func loadAndBuildBundle(bf *buildPlanFlags, positional []string, stdin io.Reader
 		seenProjects[name] = pth
 
 		scrubbed := scrub.Plan(p, scrub.Options{Paranoid: bf.paranoid})
+		var planDigest string
+		if len(planDigestKey) > 0 {
+			planDigest, err = bundle.KeyedDigestBytes(planDigestKey, raw)
+			if err != nil {
+				return nil, nil, err
+			}
+		}
 		inputs = append(inputs, dedup.ProjectInput{
 			Name:       name,
 			Scrubbed:   scrubbed,
 			RawBytes:   rawBytes,
-			PlanDigest: bundle.DigestBytes(raw),
+			PlanDigest: planDigest,
 			Paranoid:   bf.paranoid,
 		})
 	}
@@ -555,14 +599,15 @@ func runPush(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 
 func checkBundleFlagConflicts(fs *flag.FlagSet) error {
 	incompatible := map[string]bool{
-		"plan":     true,
-		"project":  true,
-		"repo":     true,
-		"pr":       true,
-		"commit":   true,
-		"author":   true,
-		"runner":   true,
-		"paranoid": true,
+		"plan":                 true,
+		"project":              true,
+		"repo":                 true,
+		"pr":                   true,
+		"commit":               true,
+		"author":               true,
+		"runner":               true,
+		"paranoid":             true,
+		"plan-digest-key-file": true,
 	}
 	var conflicts []string
 	fs.Visit(func(f *flag.Flag) {
@@ -599,16 +644,20 @@ func runScrub(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	environment := fs.String("env", "", "Optional environment override to embed in the scrubbed-plan.v1 artifact")
 	paranoid := fs.Bool("paranoid", false, "Replace all scalar leaf values with type/length placeholders")
 	outPath := fs.String("out", "", "Write scrubbed artifact to file instead of stdout")
+	planDigestKeyFile := fs.String("plan-digest-key-file", "", "Path to key file (>=16 bytes) for opt-in keyed HMAC-SHA256 plan_digest (or set LUTINE_PLAN_DIGEST_KEY)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 	if fs.NArg() > 1 {
 		return fmt.Errorf("scrub accepts at most one plan input path (got %d)", fs.NArg())
 	}
+	planDigestKey, err := loadPlanDigestKey(*planDigestKeyFile)
+	if err != nil {
+		return err
+	}
 
 	var (
 		raw    []byte
-		err    error
 		inPath string
 	)
 	if fs.NArg() == 0 || fs.Arg(0) == "-" {
@@ -636,7 +685,12 @@ func runScrub(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	opts := scrub.Options{Paranoid: *paranoid}
 	res := scrub.Plan(p, opts)
 	art := scrub.NewArtifact(proj, *region, *environment, rawBytes, opts, res)
-	art.PlanDigest = bundle.DigestBytes(raw)
+	if len(planDigestKey) > 0 {
+		art.PlanDigest, err = bundle.KeyedDigestBytes(planDigestKey, raw)
+		if err != nil {
+			return err
+		}
+	}
 
 	outBytes, err := json.MarshalIndent(art, "", "  ")
 	if err != nil {
