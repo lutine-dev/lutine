@@ -15,6 +15,7 @@ import (
 	"github.com/lutine-dev/lutine/pkg/render"
 	"github.com/lutine-dev/lutine/pkg/risk"
 	"github.com/lutine-dev/lutine/pkg/scrub"
+	"github.com/lutine-dev/lutine/pkg/semantic"
 )
 
 func TestEndToEndMultiRegionDedupAndRisk(t *testing.T) {
@@ -1020,5 +1021,166 @@ func TestEveryBuiltBundleIsValid(t *testing.T) {
 		if _, err := bundle.Parse(raw); err != nil {
 			t.Fatalf("plan %d after a round trip: %v", i, err)
 		}
+	}
+}
+
+// planInput builds a plan from the JSON of its resource_changes and resource_drift.
+func planInput(t *testing.T, name, changes, drift string) ProjectInput {
+	t.Helper()
+	p, n, err := plan.LoadReader(strings.NewReader(fmt.Sprintf(`{"format_version":"1.2","resource_changes":[%s],"resource_drift":[%s]}`, changes, drift)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return ProjectInput{Name: name, Scrubbed: scrub.Plan(p, scrub.Options{}), RawBytes: n}
+}
+
+func attrDiff(t *testing.T, g bundle.DiffGroup, path string) semantic.AttrDiff {
+	t.Helper()
+	for _, d := range g.AttrDiffs {
+		if d.Path == path {
+			return d
+		}
+	}
+	t.Fatalf("no entry for %q in %+v", path, g.AttrDiffs)
+	return semantic.AttrDiff{}
+}
+
+// The two changes are cut down from real plans of the Nomad and AWS providers. Terraform lists a computed
+// attribute with its old value, which depends on how often each target was applied before.
+func TestOldValuesOfUnknownAttributesDoNotSplitGroups(t *testing.T) {
+	changes := func(region, image, index, revision string) string {
+		return strings.NewReplacer("REGION", region, "IMAGE", image, "INDEX", index, "REVISION", revision).Replace(`
+			{"address":"nomad_job.api","type":"nomad_job","name":"api","change":{"actions":["update"],
+				"before":{"allocation_ids":[],"jobspec":"job \"api-REGION\" {\n  image = \"api:v1\"\n}\n","modify_index":"INDEX","region":"global"},
+				"after":{"jobspec":"job \"api-REGION\" {\n  image = \"api:IMAGE\"\n}\n"},
+				"after_unknown":{"allocation_ids":true,"modify_index":true,"region":true}}},
+			{"address":"aws_ecs_task_definition.api","type":"aws_ecs_task_definition","name":"api","change":{"actions":["delete","create"],
+				"before":{"arn":"arn:aws:ecs:REGION:123456789012:task-definition/api:REVISION","arn_without_revision":"arn:aws:ecs:REGION:123456789012:task-definition/api","container_definitions":"[{\"image\":\"api:v1\"}]","id":"api","revision":REVISION},
+				"after":{"container_definitions":"[{\"image\":\"api:IMAGE\"}]"},
+				"after_unknown":{"arn":true,"arn_without_revision":true,"id":true,"revision":true},
+				"replace_paths":[["container_definitions"]]}}`)
+	}
+	b := Build([]ProjectInput{
+		planInput(t, "prod-eu-west-1", changes("eu-west-1", "v2", "9", "1"), ""),
+		planInput(t, "prod-us-east-1", changes("us-east-1", "v2", "14", "3"), ""),
+		planInput(t, "prod-us-west-2", changes("us-west-2", "v3", "14", "3"), ""),
+	}, bundle.Context{})
+	if err := b.Validate(); err != nil {
+		t.Fatal(err)
+	}
+
+	// us-west-2 gets another image, so it stays on its own.
+	if len(b.DiffGroups) != 4 {
+		t.Fatalf("got %d groups, want 4: %+v", len(b.DiffGroups), b.DiffGroups)
+	}
+	for _, g := range b.DiffGroups {
+		want := map[string]string{"allocation_ids": "[]", "modify_index": "(differs by target)", "region": "global"}
+		if g.ResourceType == "aws_ecs_task_definition" {
+			want = map[string]string{
+				"arn":                  "(differs by target)",
+				"arn_without_revision": "arn:aws:ecs:<REGION>:123456789012:task-definition/api",
+				"id":                   "api",
+				"revision":             "(differs by target)",
+			}
+		}
+		if len(g.Members) == 1 {
+			if g.Members[0].Project != "prod-us-west-2" {
+				t.Fatalf("%s is not grouped: %+v", g.ResourceType, g.Members)
+			}
+			for path := range want {
+				if before := attrDiff(t, g, path).Before; before == "(differs by target)" || strings.Contains(before, "<REGION>") {
+					t.Errorf("%s %s of a single target: old value %q is not shown", g.ResourceType, path, before)
+				}
+			}
+			continue
+		}
+		if len(g.Members) != 2 || !g.Parameterized {
+			t.Errorf("%s: want 2 members and a parameterized group, got %+v", g.ResourceType, g)
+		}
+		for path, before := range want {
+			if d := attrDiff(t, g, path); d.Before != before || d.After != "(known after apply)" {
+				t.Errorf("%s %s: got %q -> %q, want %q", g.ResourceType, path, d.Before, d.After, before)
+			}
+		}
+	}
+}
+
+func TestOldValueDisplay(t *testing.T) {
+	for name, tc := range map[string]struct {
+		old  map[string]string // project -> old value
+		want string
+	}{
+		"same text that holds the region of one target": {map[string]string{"prod-us": "en-us", "prod-eu": "en-us"}, "en-us"},
+		"only the region differs":                       {map[string]string{"prod-us": "fn-us", "prod-eu": "fn-eu"}, "fn-<REGION>"},
+		"more than the region differs":                  {map[string]string{"prod-us": "fn-us", "prod-eu": "fn-eu-2"}, "(differs by target)"},
+		"one of three differs":                          {map[string]string{"prod-ap": "7", "prod-eu": "7", "prod-us": "8"}, "(differs by target)"},
+		"project named like the text for unknown":       {map[string]string{"apply": "1", "target": "2"}, "(differs by target)"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var inputs []ProjectInput
+			for project, old := range tc.old {
+				inputs = append(inputs, planInput(t, project, fmt.Sprintf(`{"address":"x.y","type":"x","name":"y","change":{"actions":["update"],
+					"before":{"name":"%[1]s","v":%[2]q},"after":{"name":"%[1]s-2"},"after_unknown":{"v":true}}}`, project, old), ""))
+			}
+			b := Build(inputs, bundle.Context{})
+			if len(b.DiffGroups) != 1 {
+				t.Fatalf("got %d groups, want 1: %+v", len(b.DiffGroups), b.DiffGroups)
+			}
+			if d := attrDiff(t, b.DiffGroups[0], "v"); d.Before != tc.want || d.After != "(known after apply)" {
+				t.Errorf("got %q -> %q, want %q -> (known after apply)", d.Before, d.After, tc.want)
+			}
+		})
+	}
+}
+
+// After the first refresh, providers often store {} or [] where the state had null. Terraform reports that
+// as drift. The first two are cut down from real plans of the AWS and Nomad providers.
+func TestDriftFromNullToEmptyIsLeftOut(t *testing.T) {
+	const update = `{"address":"x.y","type":"aws_iam_policy","name":"y","change":{"actions":["update"],"before":%s,"after":%s}}`
+	for name, tc := range map[string]struct {
+		before, after string
+		want          int
+		paths         []string
+	}{
+		"empty map":            {`{"name":"a","tags":null}`, `{"name":"a","tags":{}}`, 0, nil},
+		"empty list in a list": {`{"g":[{"count":4,"name":"a","volumes":null}]}`, `{"g":[{"count":4,"name":"a","volumes":[]}]}`, 0, nil},
+		"empty to null":        {`{"tags":{}}`, `{"tags":null}`, 0, nil},
+		"next to a change":     {`{"policy":"a","tags":null}`, `{"policy":"b","tags":{}}`, 1, []string{"policy"}},
+		"null in a list":       {`{"l":[]}`, `{"l":[null]}`, 1, []string{"l[0]"}},
+		"tag added":            {`{"tags":null}`, `{"tags":{"a":"b"}}`, 1, []string{"tags.a"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			b := Build([]ProjectInput{planInput(t, "prod", "", fmt.Sprintf(update, tc.before, tc.after))}, bundle.Context{})
+			if err := b.Validate(); err != nil {
+				t.Fatal(err)
+			}
+			if b.Summary.Drift != tc.want || b.Projects[0].Drift != tc.want || len(b.DriftGroups) != tc.want {
+				t.Fatalf("drift: got %d, %d in the project and %d groups, want %d", b.Summary.Drift, b.Projects[0].Drift, len(b.DriftGroups), tc.want)
+			}
+			var paths []string
+			for _, g := range b.DriftGroups {
+				for _, d := range g.AttrDiffs {
+					paths = append(paths, d.Path)
+				}
+			}
+			if !reflect.DeepEqual(paths, tc.paths) {
+				t.Errorf("got paths %v, want %v", paths, tc.paths)
+			}
+		})
+	}
+
+	// A planned update is carried out whatever it changes, so it is always listed.
+	b := Build([]ProjectInput{planInput(t, "prod", fmt.Sprintf(update, `{"tags":null}`, `{"tags":{}}`), "")}, bundle.Context{})
+	if b.Summary.Change != 1 || len(b.DiffGroups) != 1 {
+		t.Errorf("planned update left out: %+v", b.Summary)
+	}
+
+	// Masking can make both sides look the same. That must not hide the drift.
+	masked := map[string]any{"password": "[REDACTED:secret]"}
+	b = Build([]ProjectInput{{Name: "prod", Scrubbed: &scrub.ScrubbedPlan{Plan: &plan.Plan{ResourceDrift: []plan.ResourceChange{{
+		Address: "x.y", Type: "x", Name: "y", Change: plan.Change{Actions: []string{"update"}, Before: masked, After: masked},
+	}}}}}}, bundle.Context{})
+	if b.Summary.Drift != 1 {
+		t.Errorf("masked drift left out: %+v", b.Summary)
 	}
 }

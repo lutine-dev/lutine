@@ -38,7 +38,8 @@ type AttrDiff struct {
 	ForcesReplacement bool   `json:"forces_replacement,omitempty"`
 }
 
-const knownAfterApply = "(known after apply)"
+// KnownAfterApply stands for a new value that Terraform only learns during apply.
+const KnownAfterApply = "(known after apply)"
 
 // DiffChange extracts only changed attributes from a scrubbed Change,
 // using semantic JSON/YAML/HCL diffing for multi-line or large string blobs.
@@ -203,9 +204,9 @@ func (w *walker) walk(p diffPath, before, after, unknown, sensitive any) {
 // compared, so the entry is sensitive if either side is.
 func (w *walker) addUnknown(p diffPath, before any, sensitive bool) {
 	d := AttrDiff{
-		Action:    changeAction(before, knownAfterApply),
+		Action:    changeAction(before, KnownAfterApply),
 		Format:    "scalar",
-		After:     knownAfterApply,
+		After:     KnownAfterApply,
 		Sensitive: sensitive || containsString(before, scrub.HasRedaction),
 	}
 	if before != nil {
@@ -688,7 +689,7 @@ func withUnknown(v, unknown any) any {
 		}
 		return out
 	}
-	return knownAfterApply
+	return KnownAfterApply
 }
 
 func isContainer(v any) bool {
