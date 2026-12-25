@@ -68,19 +68,23 @@ changelog:
     - title: Other Changes
       order: 999
 
-# Uncomment once a Homebrew tap repository is created:
-# brews:
-#   - name: lutine
-#     homepage: "https://github.com/lutine-dev/lutine"
-#     description: "Runner-agnostic OpenTofu/Terraform Plan Review & Risk CLI"
-#     license: "Apache-2.0"
-#     repository:
-#       owner: lutine-dev
-#       name: homebrew-tap
-#       branch: main
-#       token: "{{ .Env.HOMEBREW_TAP_GITHUB_TOKEN }}"
-#     directory: Formula
-#     install: |
-#       bin.install "lutine"
-#     test: |
-#       system "#{bin}/lutine", "version"
+homebrew_casks:
+  - name: lutine
+    homepage: "https://github.com/lutine-dev/lutine"
+    description: "Runner-agnostic OpenTofu/Terraform Plan Review & Risk CLI"
+    license: "Apache-2.0"
+    repository:
+      owner: lutine-dev
+      name: homebrew-tap
+      branch: main
+      token: "{{ .Env.HOMEBREW_TAP_GITHUB_TOKEN }}"
+    directory: Casks
+    binaries:
+      - lutine
+    skip_upload: auto
+    hooks:
+      post:
+        install_steps: |
+          on_macos do
+            run "/usr/bin/xattr", args: ["-dr", "com.apple.quarantine", "{{ .StagedPath }}/lutine"]
+          end
