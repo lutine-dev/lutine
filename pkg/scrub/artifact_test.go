@@ -41,7 +41,7 @@ func TestArtifactRoundTripAndRawPlanDetection(t *testing.T) {
 	}
 	res := Plan(p, Options{})
 	wrapped := NewArtifact("prod-eu-west-1", "eu-west-1", "production", rawBytes, Options{}, res)
-	wrapped.PlanDigest = "sha256:" + strings.Repeat("a", 64)
+	wrapped.PlanDigest = "hmac-sha256:" + strings.Repeat("a", 64)
 
 	encoded, err := json.Marshal(wrapped)
 	if err != nil {
@@ -104,6 +104,21 @@ func TestParseArtifactRejectsInvalidAndUnsupported(t *testing.T) {
 			want: "invalid plan_digest",
 		},
 		{
+			name: "uppercase hmac-sha256 plan_digest",
+			raw:  `{"schema_version":"scrubbed-plan.v1","plan_digest":"hmac-sha256:` + strings.Repeat("A", 64) + `","plan":{"format_version":"1.2"}}`,
+			want: "invalid plan_digest",
+		},
+		{
+			name: "short hmac-sha256 plan_digest",
+			raw:  `{"schema_version":"scrubbed-plan.v1","plan_digest":"hmac-sha256:` + strings.Repeat("a", 63) + `","plan":{"format_version":"1.2"}}`,
+			want: "invalid plan_digest",
+		},
+		{
+			name: "unknown prefix plan_digest",
+			raw:  `{"schema_version":"scrubbed-plan.v1","plan_digest":"sha512:` + strings.Repeat("a", 64) + `","plan":{"format_version":"1.2"}}`,
+			want: "invalid plan_digest",
+		},
+		{
 			name: "unsupported plan format_version",
 			raw:  `{"schema_version":"scrubbed-plan.v1","plan":{"format_version":"2.0","resource_changes":[]}}`,
 			want: "unsupported Terraform/OpenTofu plan format_version",
@@ -122,6 +137,46 @@ func TestParseArtifactRejectsInvalidAndUnsupported(t *testing.T) {
 				t.Fatalf("ParseArtifact = (ok=%v, err=%v), want ok=true and err containing %q", ok, err, tc.want)
 			}
 		})
+	}
+}
+
+func TestIsValidPlanDigestAndArtifactCompatibility(t *testing.T) {
+	hex64 := strings.Repeat("0123456789abcdef", 4)
+	validCases := []struct {
+		name      string
+		digest    string
+		wantSHA   bool
+		wantPlanD bool
+	}{
+		{name: "keyed hmac-sha256", digest: "hmac-sha256:" + hex64, wantSHA: false, wantPlanD: true},
+		{name: "legacy sha256", digest: "sha256:" + hex64, wantSHA: true, wantPlanD: true},
+		{name: "empty", digest: "", wantSHA: false, wantPlanD: false},
+		{name: "uppercase hmac-sha256", digest: "hmac-sha256:" + strings.ToUpper(hex64), wantSHA: false, wantPlanD: false},
+		{name: "uppercase sha256", digest: "sha256:" + strings.ToUpper(hex64), wantSHA: false, wantPlanD: false},
+		{name: "too short", digest: "hmac-sha256:" + hex64[:63], wantSHA: false, wantPlanD: false},
+		{name: "too long", digest: "hmac-sha256:" + hex64 + "0", wantSHA: false, wantPlanD: false},
+		{name: "non-hex char", digest: "hmac-sha256:" + hex64[:63] + "g", wantSHA: false, wantPlanD: false},
+		{name: "unknown algorithm", digest: "hmac-sha512:" + hex64, wantSHA: false, wantPlanD: false},
+	}
+
+	for _, tc := range validCases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := IsValidSHA256Digest(tc.digest); got != tc.wantSHA {
+				t.Errorf("IsValidSHA256Digest(%q) = %v, want %v", tc.digest, got, tc.wantSHA)
+			}
+			if got := IsValidPlanDigest(tc.digest); got != tc.wantPlanD {
+				t.Errorf("IsValidPlanDigest(%q) = %v, want %v", tc.digest, got, tc.wantPlanD)
+			}
+		})
+	}
+
+	// ParseArtifact accepts omitted, hmac-sha256, and legacy sha256 plan_digest values.
+	for _, digest := range []string{"", "hmac-sha256:" + hex64, "sha256:" + hex64} {
+		raw := `{"schema_version":"scrubbed-plan.v1","plan_digest":"` + digest + `","plan":{"format_version":"1.2"}}`
+		art, ok, err := ParseArtifact([]byte(raw))
+		if err != nil || !ok || art.PlanDigest != digest {
+			t.Fatalf("ParseArtifact(digest=%q) = (art=%v, ok=%v, err=%v), want valid", digest, art, ok, err)
+		}
 	}
 }
 

@@ -766,12 +766,22 @@ func TestBundleOptionalFieldsPlanDigestAndParanoid(t *testing.T) {
 		},
 	}
 
+	digestKey := []byte("0123456789abcdef-test-key")
+	compactDigest, err := bundle.KeyedDigestBytes(digestKey, []byte(`{"compact":true}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	prettyDigest, err := bundle.KeyedDigestBytes(digestKey, []byte("{\n  \"compact\": true\n}\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
 	bCompact := Build([]ProjectInput{
 		{
 			Name:       "dev-eu-west-1",
 			Scrubbed:   scrub.Plan(p, scrub.Options{Paranoid: true}),
 			RawBytes:   512,
-			PlanDigest: bundle.DigestBytes([]byte(`{"compact":true}`)),
+			PlanDigest: compactDigest,
 			Paranoid:   true,
 		},
 	}, bundle.Context{Author: "alice"})
@@ -781,13 +791,16 @@ func TestBundleOptionalFieldsPlanDigestAndParanoid(t *testing.T) {
 			Name:       "dev-eu-west-1",
 			Scrubbed:   scrub.Plan(p, scrub.Options{Paranoid: true}),
 			RawBytes:   4096,
-			PlanDigest: bundle.DigestBytes([]byte("{\n  \"compact\": true\n}\n")),
+			PlanDigest: prettyDigest,
 			Paranoid:   true,
 		},
 	}, bundle.Context{Author: "bob"})
 
 	if err := bCompact.Validate(); err != nil {
 		t.Fatalf("bCompact.Validate(): %v", err)
+	}
+	if err := bPretty.Validate(); err != nil {
+		t.Fatalf("bPretty.Validate(): %v", err)
 	}
 	if !bCompact.Paranoid {
 		t.Errorf("expected bCompact.Paranoid=true")

@@ -319,3 +319,72 @@ func TestParseAndValidate(t *testing.T) {
 		}
 	})
 }
+
+func TestKeyedDigestBytesAndPlanDigestValidation(t *testing.T) {
+	keyA := []byte("0123456789abcdef") // exactly MinPlanDigestKeyBytes (16)
+	keyB := []byte("fedcba9876543210")
+
+	for _, shortKey := range [][]byte{nil, {}, []byte("short"), []byte("123456789012345")} {
+		if _, err := KeyedDigestBytes(shortKey, []byte(`{}`)); err == nil {
+			t.Fatalf("KeyedDigestBytes(len=%d): expected error, got nil", len(shortKey))
+		}
+	}
+
+	dCompact, err := KeyedDigestBytes(keyA, []byte(`{"format_version":"1.2"}`))
+	if err != nil {
+		t.Fatalf("KeyedDigestBytes(compact): %v", err)
+	}
+	dPretty, err := KeyedDigestBytes(keyA, []byte("{\n  \"format_version\": \"1.2\"\n}\n"))
+	if err != nil {
+		t.Fatalf("KeyedDigestBytes(pretty): %v", err)
+	}
+	dOtherKey, err := KeyedDigestBytes(keyB, []byte(`{"format_version":"1.2"}`))
+	if err != nil {
+		t.Fatalf("KeyedDigestBytes(other key): %v", err)
+	}
+
+	if !strings.HasPrefix(dCompact, "hmac-sha256:") || !IsValidPlanDigest(dCompact) {
+		t.Fatalf("unexpected keyed digest: %q", dCompact)
+	}
+	if IsValidSHA256Digest(dCompact) {
+		t.Fatalf("IsValidSHA256Digest(%q) = true, want false (plan_hash remains sha256-only)", dCompact)
+	}
+	if dCompact == dPretty {
+		t.Fatalf("expected compact and pretty inputs to produce different keyed digests")
+	}
+	if dCompact == dOtherKey {
+		t.Fatalf("expected distinct keys to produce different keyed digests")
+	}
+
+	// Validate accepts omitted, keyed hmac-sha256, and legacy sha256 plan_digest values.
+	for _, digest := range []string{"", dCompact, DigestBytes([]byte(`{"format_version":"1.2"}`))} {
+		b := sampleBundle()
+		b.Projects[0].PlanDigest = digest
+		if err := b.Validate(); err != nil {
+			t.Fatalf("Validate(plan_digest=%q): unexpected error: %v", digest, err)
+		}
+	}
+
+	// Validate rejects malformed plan_digest values and rejects hmac-sha256 as plan_hash.
+	hex64 := strings.Repeat("a", 64)
+	for _, bad := range []string{
+		"hmac-sha256:" + strings.Repeat("A", 64),
+		"hmac-sha256:" + hex64[:63],
+		"hmac-sha256:" + hex64 + "0",
+		"sha256:" + strings.Repeat("A", 64),
+		"sha512:" + hex64,
+		"not-a-digest",
+	} {
+		b := sampleBundle()
+		b.Projects[0].PlanDigest = bad
+		if err := b.Validate(); err == nil || !strings.Contains(err.Error(), "invalid plan_digest") {
+			t.Fatalf("Validate(bad plan_digest=%q) = %v, want invalid plan_digest error", bad, err)
+		}
+	}
+
+	b := sampleBundle()
+	b.PlanHash = dCompact
+	if err := b.Validate(); err == nil || !strings.Contains(err.Error(), "invalid or missing bundle plan_hash") {
+		t.Fatalf("Validate(hmac plan_hash) = %v, want invalid plan_hash error", err)
+	}
+}

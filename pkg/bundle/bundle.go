@@ -2,6 +2,7 @@ package bundle
 
 import (
 	"bytes"
+	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -124,8 +125,28 @@ type ProjectSummary struct {
 	RawBytes         int    `json:"raw_bytes"`
 }
 
-// DigestBytes returns a formatted SHA-256 digest ("sha256:<hex>") of raw bytes,
-// suitable for recording per-project raw plan_digest artifact identity.
+// MinPlanDigestKeyBytes is the minimum key length (128 bits) required for
+// keyed HMAC-SHA256 plan_digest computation.
+const MinPlanDigestKeyBytes = 16
+
+// KeyedDigestBytes returns a keyed HMAC-SHA256 digest ("hmac-sha256:<hex>") of raw bytes,
+// suitable for opt-in per-project raw plan_digest artifact binding without enabling
+// offline secret guess confirmation by anyone who does not hold key.
+func KeyedDigestBytes(key, raw []byte) (string, error) {
+	if len(key) < MinPlanDigestKeyBytes {
+		return "", fmt.Errorf("plan digest key must be at least %d bytes (got %d)", MinPlanDigestKeyBytes, len(key))
+	}
+	mac := hmac.New(sha256.New, key)
+	_, _ = mac.Write(raw)
+	return "hmac-sha256:" + hex.EncodeToString(mac.Sum(nil)), nil
+}
+
+// DigestBytes returns an unsalted SHA-256 digest ("sha256:<hex>") of raw bytes.
+//
+// Warning: DigestBytes produces an unsalted SHA-256 and MUST NOT be exposed for
+// raw plans that may contain secrets; someone who knows the rest of a plan could
+// use it to confirm a guess at a short secret offline. Use KeyedDigestBytes with
+// a runner-held key for per-project plan_digest values instead.
 func DigestBytes(raw []byte) string {
 	sum := sha256.Sum256(raw)
 	return "sha256:" + hex.EncodeToString(sum[:])
@@ -136,11 +157,17 @@ func IsValidSHA256Digest(s string) bool {
 	return scrub.IsValidSHA256Digest(s)
 }
 
+// IsValidPlanDigest reports whether s has a valid per-project plan_digest form:
+// keyed "hmac-sha256:<64-lowercase-hex>" or legacy "sha256:<64-lowercase-hex>".
+func IsValidPlanDigest(s string) bool {
+	return scrub.IsValidPlanDigest(s)
+}
+
 // ComputePlanHash returns a deterministic SHA-256 digest of the canonical scrubbed review
 // (diffs, drift, output changes, risk findings, and canonical project summaries),
 // excluding transport metrics such as raw_bytes, plan_digest, compact_bytes, and timestamps.
-// Treat plan_hash as an identifier for the scrubbed review; use per-project plan_digest
-// (or an independent trusted artifact digest) to bind approval to a specific saved raw plan.
+// Treat plan_hash as an identifier for the scrubbed review; use an opt-in keyed per-project
+// plan_digest (or an independent trusted artifact digest) to bind approval to a specific saved raw plan.
 func ComputePlanHash(b *Bundle) string {
 	type hashProject struct {
 		Name             string `json:"name"`
@@ -280,7 +307,7 @@ func (b *Bundle) Validate() error {
 			p.Drift < 0 || p.OutputsChanged < 0 || p.DeferredChanges < 0 || p.RawBytes < 0 {
 			return fmt.Errorf("bundle projects[%d] (%s): negative counts are not allowed", i, p.Name)
 		}
-		if p.PlanDigest != "" && !IsValidSHA256Digest(p.PlanDigest) {
+		if p.PlanDigest != "" && !IsValidPlanDigest(p.PlanDigest) {
 			return fmt.Errorf("bundle projects[%d] (%s): invalid plan_digest %q", i, p.Name, p.PlanDigest)
 		}
 		if p.DeferredChanges > 0 && !p.Incomplete {

@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -1077,15 +1078,382 @@ func TestRunRenderWhitespaceInvariantHashAndOptionalFields(t *testing.T) {
 	if bCompact.Projects[0].RawBytes == bPretty.Projects[0].RawBytes {
 		t.Errorf("expected distinct raw_bytes between compact and pretty inputs")
 	}
-	if bCompact.Projects[0].PlanDigest != bundle.DigestBytes(compactBuf.Bytes()) {
-		t.Errorf("compact plan_digest = %q, want %q", bCompact.Projects[0].PlanDigest, bundle.DigestBytes(compactBuf.Bytes()))
+	// Without a digest key configured, plan_digest is omitted by default.
+	if bCompact.Projects[0].PlanDigest != "" || strings.Contains(outCompact.String(), `"plan_digest"`) {
+		t.Errorf("expected default compact plan_digest omitted, got %q", bCompact.Projects[0].PlanDigest)
 	}
-	if bPretty.Projects[0].PlanDigest != bundle.DigestBytes(prettyBuf.Bytes()) {
-		t.Errorf("pretty plan_digest = %q, want %q", bPretty.Projects[0].PlanDigest, bundle.DigestBytes(prettyBuf.Bytes()))
+	if bPretty.Projects[0].PlanDigest != "" || strings.Contains(outPretty.String(), `"plan_digest"`) {
+		t.Errorf("expected default pretty plan_digest omitted, got %q", bPretty.Projects[0].PlanDigest)
 	}
 	if bCompact.Context.Author != "octocat" || !bCompact.Paranoid {
 		t.Errorf("expected author=octocat paranoid=true, got author=%q paranoid=%v", bCompact.Context.Author, bCompact.Paranoid)
 	}
+}
+
+func TestPlanDigestDefaultAndKeyedOptIn(t *testing.T) {
+	f1, f2 := fixturePaths(t)
+	raw1, err := os.ReadFile(f1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw2, err := os.ReadFile(f2)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var compactBuf, prettyBuf bytes.Buffer
+	if err := json.Compact(&compactBuf, raw1); err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Indent(&prettyBuf, raw1, "", "    "); err != nil {
+		t.Fatal(err)
+	}
+
+	tmpDir := t.TempDir()
+	compactPath := filepath.Join(tmpDir, "compact.json")
+	prettyPath := filepath.Join(tmpDir, "pretty.json")
+	if err := os.WriteFile(compactPath, compactBuf.Bytes(), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(prettyPath, prettyBuf.Bytes(), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	key1 := []byte("0123456789abcdef-runner-key-1")
+	key2 := []byte("fedcba9876543210-runner-key-2")
+	keyFileLF := filepath.Join(tmpDir, "digest.key")
+	keyFileCRLF := filepath.Join(tmpDir, "digest-crlf.key")
+	if err := os.WriteFile(keyFileLF, append(append([]byte(nil), key1...), '\n'), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(keyFileCRLF, append(append([]byte(nil), key1...), '\r', '\n'), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	wantCompactK1, err := bundle.KeyedDigestBytes(key1, compactBuf.Bytes())
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantPrettyK1, err := bundle.KeyedDigestBytes(key1, prettyBuf.Bytes())
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantCompactK2, err := bundle.KeyedDigestBytes(key2, compactBuf.Bytes())
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantRaw1K1, err := bundle.KeyedDigestBytes(key1, raw1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantRaw2K1, err := bundle.KeyedDigestBytes(key1, raw2)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("default render scrub and push omit plan_digest", func(t *testing.T) {
+		t.Setenv(planDigestKeyEnv, "")
+
+		var out, errBuf bytes.Buffer
+		if code := run([]string{"render", "--format", "json", f1}, strings.NewReader(""), &out, &errBuf); code != 0 {
+			t.Fatalf("render exited %d: %s", code, errBuf.String())
+		}
+		if strings.Contains(out.String(), `"plan_digest"`) {
+			t.Fatalf("default render JSON must omit plan_digest:\n%s", out.String())
+		}
+		b, err := bundle.Parse(out.Bytes())
+		if err != nil {
+			t.Fatalf("bundle.Parse: %v", err)
+		}
+		if b.Projects[0].PlanDigest != "" {
+			t.Errorf("default render PlanDigest = %q, want empty", b.Projects[0].PlanDigest)
+		}
+
+		out.Reset()
+		errBuf.Reset()
+		if code := run([]string{"scrub", f1}, strings.NewReader(""), &out, &errBuf); code != 0 {
+			t.Fatalf("scrub exited %d: %s", code, errBuf.String())
+		}
+		if strings.Contains(out.String(), `"plan_digest"`) {
+			t.Fatalf("default scrub JSON must omit plan_digest:\n%s", out.String())
+		}
+		art, ok, err := scrub.ParseArtifact(out.Bytes())
+		if err != nil || !ok || art.PlanDigest != "" {
+			t.Fatalf("default scrub ParseArtifact = (%v, %v, %v), want empty plan_digest", art, ok, err)
+		}
+
+		var pushedRaw []byte
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			pushedRaw, _ = io.ReadAll(r.Body)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"bundle_id":"bnd_default"}`))
+		}))
+		defer srv.Close()
+
+		out.Reset()
+		errBuf.Reset()
+		if code := run([]string{"push", "--server", srv.URL, f1}, strings.NewReader(""), &out, &errBuf); code != 0 {
+			t.Fatalf("push exited %d: %s", code, errBuf.String())
+		}
+		if strings.Contains(string(pushedRaw), `"plan_digest"`) {
+			t.Fatalf("default push payload must omit plan_digest:\n%s", string(pushedRaw))
+		}
+	})
+
+	t.Run("keyed plan_digest via env var and key file", func(t *testing.T) {
+		t.Setenv(planDigestKeyEnv, string(key1))
+
+		var outCompact, outPretty, errBuf bytes.Buffer
+		if code := run([]string{"render", "--format", "json", "--plan", "prod-eu-west-1=" + compactPath}, strings.NewReader(""), &outCompact, &errBuf); code != 0 {
+			t.Fatalf("env compact render exited %d: %s", code, errBuf.String())
+		}
+		errBuf.Reset()
+		if code := run([]string{"render", "--format", "json", "--plan", "prod-eu-west-1=" + prettyPath}, strings.NewReader(""), &outPretty, &errBuf); code != 0 {
+			t.Fatalf("env pretty render exited %d: %s", code, errBuf.String())
+		}
+
+		bCompact, err := bundle.Parse(outCompact.Bytes())
+		if err != nil {
+			t.Fatalf("bundle.Parse(compact): %v", err)
+		}
+		bPretty, err := bundle.Parse(outPretty.Bytes())
+		if err != nil {
+			t.Fatalf("bundle.Parse(pretty): %v", err)
+		}
+		if bCompact.PlanHash != bPretty.PlanHash {
+			t.Errorf("plan_hash changed between compact and pretty: %s vs %s", bCompact.PlanHash, bPretty.PlanHash)
+		}
+		if bCompact.Projects[0].PlanDigest != wantCompactK1 {
+			t.Errorf("env compact plan_digest = %q, want %q", bCompact.Projects[0].PlanDigest, wantCompactK1)
+		}
+		if bPretty.Projects[0].PlanDigest != wantPrettyK1 {
+			t.Errorf("env pretty plan_digest = %q, want %q", bPretty.Projects[0].PlanDigest, wantPrettyK1)
+		}
+		if bCompact.Projects[0].PlanDigest == bPretty.Projects[0].PlanDigest {
+			t.Errorf("expected compact and pretty keyed plan_digest to differ")
+		}
+
+		// Different key produces a different digest.
+		t.Setenv(planDigestKeyEnv, string(key2))
+		outCompact.Reset()
+		errBuf.Reset()
+		if code := run([]string{"render", "--format", "json", "--plan", "prod-eu-west-1=" + compactPath}, strings.NewReader(""), &outCompact, &errBuf); code != 0 {
+			t.Fatalf("env key2 render exited %d: %s", code, errBuf.String())
+		}
+		bKey2, err := bundle.Parse(outCompact.Bytes())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if bKey2.Projects[0].PlanDigest != wantCompactK2 || bKey2.Projects[0].PlanDigest == wantCompactK1 {
+			t.Errorf("key2 plan_digest = %q, want %q (distinct from %q)", bKey2.Projects[0].PlanDigest, wantCompactK2, wantCompactK1)
+		}
+
+		// Env var preserves trailing newline verbatim (unlike --plan-digest-key-file).
+		keyWithLF := append(append([]byte(nil), key1...), '\n')
+		wantKeyWithLF, err := bundle.KeyedDigestBytes(keyWithLF, compactBuf.Bytes())
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv(planDigestKeyEnv, string(keyWithLF))
+		outCompact.Reset()
+		errBuf.Reset()
+		if code := run([]string{"render", "--format", "json", "--plan", "prod-eu-west-1=" + compactPath}, strings.NewReader(""), &outCompact, &errBuf); code != 0 {
+			t.Fatalf("env key-with-lf render exited %d: %s", code, errBuf.String())
+		}
+		bEnvLF, err := bundle.Parse(outCompact.Bytes())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if bEnvLF.Projects[0].PlanDigest != wantKeyWithLF || bEnvLF.Projects[0].PlanDigest == wantCompactK1 {
+			t.Errorf("env key-with-lf plan_digest = %q, want %q (distinct from %q)", bEnvLF.Projects[0].PlanDigest, wantKeyWithLF, wantCompactK1)
+		}
+
+		// push with --plan-digest-key-file sends keyed hmac-sha256 plan_digest in payload.
+		var pushedBundle bundle.Bundle
+		pushSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_ = json.NewDecoder(r.Body).Decode(&pushedBundle)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"bundle_id":"bnd_keyed_push"}`))
+		}))
+		defer pushSrv.Close()
+		outCompact.Reset()
+		errBuf.Reset()
+		if code := run([]string{"push", "--server", pushSrv.URL, "--plan-digest-key-file", keyFileLF, "--plan", "prod-eu-west-1=" + compactPath}, strings.NewReader(""), &outCompact, &errBuf); code != 0 {
+			t.Fatalf("keyed push exited %d: %s", code, errBuf.String())
+		}
+		if len(pushedBundle.Projects) != 1 || pushedBundle.Projects[0].PlanDigest != wantCompactK1 {
+			t.Errorf("keyed push plan_digest = %+v, want %q", pushedBundle.Projects, wantCompactK1)
+		}
+
+		// --plan-digest-key-file strips a single trailing LF or CRLF and takes precedence over env var.
+		for _, kf := range []string{keyFileLF, keyFileCRLF} {
+			outCompact.Reset()
+			errBuf.Reset()
+			if code := run([]string{"render", "--format", "json", "--plan-digest-key-file", kf, "--plan", "prod-eu-west-1=" + compactPath}, strings.NewReader(""), &outCompact, &errBuf); code != 0 {
+				t.Fatalf("key file %s render exited %d: %s", kf, code, errBuf.String())
+			}
+			bFile, err := bundle.Parse(outCompact.Bytes())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if bFile.Projects[0].PlanDigest != wantCompactK1 {
+				t.Errorf("key file %s plan_digest = %q, want %q", kf, bFile.Projects[0].PlanDigest, wantCompactK1)
+			}
+		}
+
+		// Key file with 15 bytes + two LFs strips only one LF -> 16 bytes (valid, preserving inner LF).
+		doubleLFKey := filepath.Join(tmpDir, "double-lf.key")
+		if err := os.WriteFile(doubleLFKey, []byte("123456789012345\n\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		wantDoubleLF, err := bundle.KeyedDigestBytes([]byte("123456789012345\n"), compactBuf.Bytes())
+		if err != nil {
+			t.Fatal(err)
+		}
+		outCompact.Reset()
+		errBuf.Reset()
+		if code := run([]string{"render", "--format", "json", "--plan-digest-key-file", doubleLFKey, "--plan", "prod-eu-west-1=" + compactPath}, strings.NewReader(""), &outCompact, &errBuf); code != 0 {
+			t.Fatalf("double-lf key render exited %d: %s", code, errBuf.String())
+		}
+		bDoubleLF, err := bundle.Parse(outCompact.Bytes())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if bDoubleLF.Projects[0].PlanDigest != wantDoubleLF {
+			t.Errorf("double-lf plan_digest = %q, want %q", bDoubleLF.Projects[0].PlanDigest, wantDoubleLF)
+		}
+	})
+
+	t.Run("scrub with key preserves hmac-sha256 plan_digest through keyless render fan-in", func(t *testing.T) {
+		t.Setenv(planDigestKeyEnv, "")
+
+		scrub1 := filepath.Join(tmpDir, "eu.scrubbed.json")
+		scrub2 := filepath.Join(tmpDir, "us.scrubbed.json")
+		var out, errBuf bytes.Buffer
+		if code := run([]string{"scrub", "--plan-digest-key-file", keyFileLF, "--out", scrub1, f1}, strings.NewReader(""), &out, &errBuf); code != 0 {
+			t.Fatalf("scrub f1 exited %d: %s", code, errBuf.String())
+		}
+		errBuf.Reset()
+		if code := run([]string{"scrub", "--plan-digest-key-file", keyFileCRLF, "--out", scrub2, f2}, strings.NewReader(""), &out, &errBuf); code != 0 {
+			t.Fatalf("scrub f2 exited %d: %s", code, errBuf.String())
+		}
+
+		// Combiner runs with NO key configured and still preserves each worker's keyed plan_digest.
+		out.Reset()
+		errBuf.Reset()
+		if code := run([]string{"render", "--format", "json", scrub1, scrub2}, strings.NewReader(""), &out, &errBuf); code != 0 {
+			t.Fatalf("fan-in render exited %d: %s", code, errBuf.String())
+		}
+		b, err := bundle.Parse(out.Bytes())
+		if err != nil {
+			t.Fatalf("bundle.Parse(fan-in): %v", err)
+		}
+		gotByProj := map[string]string{}
+		for _, p := range b.Projects {
+			gotByProj[p.Name] = p.PlanDigest
+		}
+		if gotByProj["prod-eu-west-1"] != wantRaw1K1 {
+			t.Errorf("fan-in eu plan_digest = %q, want %q", gotByProj["prod-eu-west-1"], wantRaw1K1)
+		}
+		if gotByProj["prod-us-east-1"] != wantRaw2K1 {
+			t.Errorf("fan-in us plan_digest = %q, want %q", gotByProj["prod-us-east-1"], wantRaw2K1)
+		}
+	})
+
+	t.Run("rejects short keys via file or env var", func(t *testing.T) {
+		shortFile := filepath.Join(tmpDir, "short.key")
+		if err := os.WriteFile(shortFile, []byte("123456789012345\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		emptyFile := filepath.Join(tmpDir, "empty.key")
+		if err := os.WriteFile(emptyFile, []byte("\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		for _, tc := range []struct {
+			name string
+			args []string
+		}{
+			{"render short key file", []string{"render", "--plan-digest-key-file", shortFile, f1}},
+			{"render empty key file", []string{"render", "--plan-digest-key-file", emptyFile, f1}},
+			{"render missing key file", []string{"render", "--plan-digest-key-file", filepath.Join(tmpDir, "missing.key"), f1}},
+			{"scrub short key file", []string{"scrub", "--plan-digest-key-file", shortFile, f1}},
+			{"push short key file", []string{"push", "--server", "https://review.example.com", "--plan-digest-key-file", shortFile, f1}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				var out, errBuf bytes.Buffer
+				if code := run(tc.args, strings.NewReader(""), &out, &errBuf); code != 1 {
+					t.Fatalf("%s: expected exit 1, got %d (stderr: %s)", tc.name, code, errBuf.String())
+				}
+				if !strings.Contains(errBuf.String(), "plan-digest-key-file") {
+					t.Errorf("%s: unexpected stderr: %s", tc.name, errBuf.String())
+				}
+			})
+		}
+
+		for _, badEnv := range []string{"short-key", "   ", "123456789012345"} {
+			t.Run("short env "+badEnv, func(t *testing.T) {
+				t.Setenv(planDigestKeyEnv, badEnv)
+				for _, args := range [][]string{
+					{"render", f1},
+					{"scrub", f1},
+					{"push", "--server", "https://review.example.com", f1},
+				} {
+					var out, errBuf bytes.Buffer
+					if code := run(args, strings.NewReader(""), &out, &errBuf); code != 1 {
+						t.Fatalf("args=%v env=%q: expected exit 1, got %d (stderr: %s)", args, badEnv, code, errBuf.String())
+					}
+					if !strings.Contains(errBuf.String(), planDigestKeyEnv) {
+						t.Errorf("args=%v env=%q: unexpected stderr: %s", args, badEnv, errBuf.String())
+					}
+				}
+			})
+		}
+	})
+
+	t.Run("bundle mode ignores LUTINE_PLAN_DIGEST_KEY and rejects --plan-digest-key-file", func(t *testing.T) {
+		t.Setenv(planDigestKeyEnv, string(key1))
+		bundlePath := filepath.Join(tmpDir, "keyed-bundle.v1.json")
+		var out, errBuf bytes.Buffer
+		if code := run([]string{"render", "--format", "json", "--out", bundlePath, f1}, strings.NewReader(""), &out, &errBuf); code != 0 {
+			t.Fatalf("create keyed bundle exited %d: %s", code, errBuf.String())
+		}
+
+		// Even with a short/invalid LUTINE_PLAN_DIGEST_KEY in the env, --bundle ignores it.
+		t.Setenv(planDigestKeyEnv, "short")
+		out.Reset()
+		errBuf.Reset()
+		if code := run([]string{"render", "--bundle", bundlePath, "--format", "json"}, strings.NewReader(""), &out, &errBuf); code != 0 {
+			t.Fatalf("render --bundle with invalid env exited %d: %s", code, errBuf.String())
+		}
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"bundle_id":"bnd_keyed"}`))
+		}))
+		defer srv.Close()
+
+		out.Reset()
+		errBuf.Reset()
+		if code := run([]string{"push", "--server", srv.URL, "--bundle", bundlePath}, strings.NewReader(""), &out, &errBuf); code != 0 {
+			t.Fatalf("push --bundle with invalid env exited %d: %s", code, errBuf.String())
+		}
+
+		// Explicit --plan-digest-key-file is rejected alongside --bundle.
+		for _, args := range [][]string{
+			{"render", "--bundle", bundlePath, "--plan-digest-key-file", keyFileLF},
+			{"push", "--server", srv.URL, "--bundle", bundlePath, "--plan-digest-key-file", keyFileLF},
+		} {
+			out.Reset()
+			errBuf.Reset()
+			if code := run(args, strings.NewReader(""), &out, &errBuf); code != 1 {
+				t.Fatalf("args=%v: expected exit 1, got %d (stderr: %s)", args, code, errBuf.String())
+			}
+			if !strings.Contains(errBuf.String(), "--bundle cannot be combined with raw-plan flags") {
+				t.Errorf("args=%v: unexpected stderr: %s", args, errBuf.String())
+			}
+		}
+	})
 }
 
 func TestRunPushBundleValidationAndFlagConflicts(t *testing.T) {
@@ -1202,6 +1570,7 @@ func TestRunPushBundleValidationAndFlagConflicts(t *testing.T) {
 			{"push", "--server", srv.URL, "--bundle", validBundlePath, "--author", "octocat"},
 			{"push", "--server", srv.URL, "--bundle", validBundlePath, "--runner", "github-actions"},
 			{"push", "--server", srv.URL, "--bundle", validBundlePath, "--paranoid"},
+			{"push", "--server", srv.URL, "--bundle", validBundlePath, "--plan-digest-key-file", "/tmp/key"},
 		}
 		for _, args := range flagCases {
 			requests = 0
