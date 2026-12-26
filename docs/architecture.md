@@ -7,7 +7,7 @@ Solve **IaC plan review fatigue and blast-radius blindness** without forcing tea
 The core architectural split is a **Zero-Secret-Egress trust boundary**:
 
 1. **Local CLI (`Apache-2.0`, single static Go binary)** runs inside the user's CI/runner environment where raw plan JSON already exists. It scrubs secrets locally, parses embedded config blobs semantically, deduplicates identical diffs across projects/regions, evaluates deterministic risk rules, and emits a compact, scrubbed `bundle.v1.json`.
-2. **Review Server & Web UI (`ELv2`, self-hosted BYOC or Hosted SaaS)** never touches raw state, raw plan files, or cloud credentials. It ingests only scrubbed `bundle.v1.json` artifacts to render PR-centric interactive reviews, post GitHub Check Runs, and maintain immutable plan-hash approval audit trails.
+2. **Review Server & Web UI (commercial, self-hosted BYOC or Hosted SaaS)** never touches raw state, raw plan files, or cloud credentials. It ingests only scrubbed `bundle.v1.json` and `scrubbed-plan.v1` artifacts to aggregate multi-project PR reviews, post GitHub Check Runs, verify apply integrity, and maintain immutable plan-to-apply audit trails.
 
 ## Data Pipeline
 
@@ -30,12 +30,11 @@ The core architectural split is a **Zero-Secret-Egress trust boundary**:
    └── 7. pkg/render   Budget-capped (<55 KB) Markdown PR comment OR offline single-file HTML preview
    │
    ├──▶ Compact PR Comment (works 100% standalone, no server required)
-   └──▶ HTTPS POST /api/v1/bundles (Optional Lutine Review Server: Hosted or Self-Hosted)
-           ├── Unified multi-project PR diff viewer
-           ├── GitHub/GitLab Check Run risk gate
-           ├── Immutable plan_hash approval & compliance audit log
-           ├── Optional AI risk summary (grounded on compressed semantic diff)
-           └── Optional read-only runner adapters (e.g. Atlantis lock list & age view)
+   └──▶ HTTPS POST /api/v1/bundles or /api/v1/plans (Optional Lutine Review Server: Hosted or BYOC)
+           ├── Unified multi-project PR diff viewer & server-side aggregation
+           ├── GitHub Check Run risk & plan-approval gates
+           ├── Plan-to-apply verification & partial-failure recovery ledger
+           └── Immutable Plan → Approval → Policy → Apply compliance audit log
 ```
 
 ## Versioned Bundle Contract (`bundle.v1.json`)
@@ -84,7 +83,7 @@ Any runner capable of invoking `tofu show -json` or `terraform show -json` in a 
 
 ## Companion Review Server Architecture (In Development)
 
-- **Backend:** Single Go binary (`ELv2`), SQLite (zero-ops single-container self-host) or Postgres (multi-tenant SaaS / HA self-host).
-- **Auth:** GitHub OIDC token verification (zero static CI secrets for GitHub Actions) + scoped repo ingest tokens for Atlantis/other runners; GitHub/GitLab OAuth & SAML/OIDC SSO for browser users.
+- **Backend:** Single Go binary (proprietary commercial license, distributed as a signed container image for BYOC and operated as Hosted SaaS), using SQLite WAL for zero-ops single-container BYOC (and Postgres when multi-replica HA is required).
+- **Auth:** GitHub OIDC token verification (zero static CI secrets for GitHub Actions) + scoped repo ingest tokens for Atlantis/other runners; GitHub OAuth for browser users and SAML/OIDC SSO on Enterprise.
 - **UI:** SPA that reads `bundle.v1.json`. The CLI's HTML preview (`pkg/render/html.go`) reads the same format, but the two are separate front ends.
-- **Optional Read-Only Adapters:** Pull external operational metadata (such as Atlantis lock age/holder or scheduler plan summaries) without taking over execution or credentials.
+- **Deterministic & Runner-Agnostic:** The server evaluates deterministic rules and records plan, approval, policy-receipt, and apply-outcome metadata without taking over execution, locks, or cloud credentials.

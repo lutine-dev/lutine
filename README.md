@@ -278,4 +278,4 @@ Lutine runs next to your raw plan JSON, so pin it to something that cannot move:
 
 This CLI (`lutine-dev/lutine`) is licensed under the [Apache License 2.0](LICENSE).
 
-The companion review server (`lutine-dev/server`, in development) is distributed separately under Elastic License 2.0 (source-available, free to self-host internally).
+The companion review server (`lutine-dev/server`, in development) is distributed separately under a commercial license, with a free hosted tier for small teams and public repositories alongside commercial Hosted and self-hosted (BYOC) plans.
