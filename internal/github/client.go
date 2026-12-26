@@ -561,6 +561,7 @@ type ReportPolicyOptions struct {
 	CommitSHA   string
 	PlanDigest  string
 	ChangesHash string
+	HashVersion int
 	Owner       string
 	Tool        string
 	Summary     string
@@ -598,6 +599,7 @@ func ReportPolicy(ctx context.Context, opts ReportPolicyOptions) (*ReportPolicyR
 		CommitSHA   string          `json:"commit_sha,omitempty"`
 		PlanDigest  string          `json:"plan_digest,omitempty"`
 		ChangesHash string          `json:"changes_hash,omitempty"`
+		HashVersion int             `json:"hash_version,omitempty"`
 		Owner       string          `json:"owner,omitempty"`
 		Tool        string          `json:"tool,omitempty"`
 		Summary     string          `json:"summary,omitempty"`
@@ -611,6 +613,7 @@ func ReportPolicy(ctx context.Context, opts ReportPolicyOptions) (*ReportPolicyR
 		CommitSHA:   opts.CommitSHA,
 		PlanDigest:  opts.PlanDigest,
 		ChangesHash: opts.ChangesHash,
+		HashVersion: opts.HashVersion,
 		Owner:       opts.Owner,
 		Tool:        opts.Tool,
 		Summary:     opts.Summary,
@@ -673,6 +676,7 @@ type VerifyPlanOptions struct {
 	CommitSHA         string
 	ChangesHash       string
 	BundleChangesHash string
+	HashVersion       int
 	PlanDigest        string
 	TerraformVersion  string
 	CLIVersion        string
@@ -748,6 +752,7 @@ func VerifyPlan(ctx context.Context, opts VerifyPlanOptions) (*VerifyPlanResult,
 		CommitSHA         string `json:"commit_sha,omitempty"`
 		ChangesHash       string `json:"changes_hash,omitempty"`
 		BundleChangesHash string `json:"bundle_changes_hash,omitempty"`
+		HashVersion       int    `json:"hash_version,omitempty"`
 		PlanDigest        string `json:"plan_digest,omitempty"`
 		TerraformVersion  string `json:"terraform_version,omitempty"`
 		CLIVersion        string `json:"cli_version,omitempty"`
@@ -763,6 +768,7 @@ func VerifyPlan(ctx context.Context, opts VerifyPlanOptions) (*VerifyPlanResult,
 		CommitSHA:         opts.CommitSHA,
 		ChangesHash:       opts.ChangesHash,
 		BundleChangesHash: opts.BundleChangesHash,
+		HashVersion:       opts.HashVersion,
 		PlanDigest:        opts.PlanDigest,
 		TerraformVersion:  opts.TerraformVersion,
 		CLIVersion:        opts.CLIVersion,

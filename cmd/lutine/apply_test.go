@@ -8,7 +8,9 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 )
 
 type recordedApplyEvent struct {
@@ -269,7 +271,172 @@ func TestReportApplyExplicitRefusedAndServerOutageResilience(t *testing.T) {
 	if code != 42 {
 		t.Fatalf("expected wrapped exit code 42 despite server 500, got %d", code)
 	}
-	if !strings.Contains(stderr.String(), "warning") {
-		t.Fatalf("expected server warning on stderr, got %q", stderr.String())
+	if !strings.Contains(stderr.String(), "LUTINE APPLY REPORT UNDELIVERED") {
+		t.Fatalf("expected undelivered fallback report on stderr, got %q", stderr.String())
 	}
+}
+
+func TestReportApplyHardeningWave2(t *testing.T) {
+	origDelay := applyFinalRetryBaseDelay
+	origBackoff := applyProgressInitialBackoff
+	applyFinalRetryBaseDelay = 10 * time.Millisecond
+	applyProgressInitialBackoff = 100 * time.Millisecond
+	t.Cleanup(func() {
+		applyFinalRetryBaseDelay = origDelay
+		applyProgressInitialBackoff = origBackoff
+	})
+
+	t.Run("pipe mode blank EOF is classified as uncertain interrupted with nonzero exit", func(t *testing.T) {
+		srv, events, _, mu := newFakeApplyServer(t, http.StatusCreated)
+		var stdout, stderr bytes.Buffer
+		code := run([]string{
+			"report-apply",
+			"--server", srv.URL,
+			"--token", "lut_test",
+			"--repo", "acme/infra",
+			"--pr", "30",
+			"--project", "prod-eu",
+		}, strings.NewReader(""), &stdout, &stderr)
+		if code == 0 {
+			t.Fatalf("blank pipe EOF must not exit 0")
+		}
+		mu.Lock()
+		evCopy := append([]recordedApplyEvent(nil), (*events)...)
+		mu.Unlock()
+		last := evCopy[len(evCopy)-1]
+		if last.Status != "interrupted" || !strings.Contains(last.Summary, "uncertain") {
+			t.Fatalf("expected interrupted/uncertain on blank pipe EOF, got %+v", last)
+		}
+	})
+
+	t.Run("pipe mode truncated after completed resource is interrupted not succeeded", func(t *testing.T) {
+		srv, events, _, mu := newFakeApplyServer(t, http.StatusCreated)
+		stream := `{"type":"apply_complete","hook":{"resource":{"addr":"aws_instance.web"},"action":"create"}}` + "\n"
+		var stdout, stderr bytes.Buffer
+		code := run([]string{
+			"report-apply",
+			"--server", srv.URL,
+			"--token", "lut_test",
+			"--repo", "acme/infra",
+			"--pr", "31",
+			"--project", "prod-eu",
+		}, strings.NewReader(stream), &stdout, &stderr)
+		if code == 0 {
+			t.Fatalf("truncated pipe EOF after apply_complete must not exit 0")
+		}
+		mu.Lock()
+		evCopy := append([]recordedApplyEvent(nil), (*events)...)
+		mu.Unlock()
+		last := evCopy[len(evCopy)-1]
+		if last.Status != "interrupted" || len(last.CompletedResources) != 1 {
+			t.Fatalf("expected interrupted with 1 completed resource, got %+v", last)
+		}
+	})
+
+	t.Run("wrapped apply without -json does not claim no_changes", func(t *testing.T) {
+		srv, events, _, mu := newFakeApplyServer(t, http.StatusCreated)
+		var stdout, stderr bytes.Buffer
+		code := run([]string{
+			"report-apply",
+			"--server", srv.URL,
+			"--token", "lut_test",
+			"--repo", "acme/infra",
+			"--pr", "32",
+			"--project", "prod-eu",
+			"--", "/bin/sh", "-c", `echo "Apply complete! Resources: 1 added, 0 changed, 0 destroyed."`,
+		}, strings.NewReader(""), &stdout, &stderr)
+		if code != 0 {
+			t.Fatalf("exit code = %d, want 0", code)
+		}
+		mu.Lock()
+		evCopy := append([]recordedApplyEvent(nil), (*events)...)
+		mu.Unlock()
+		last := evCopy[len(evCopy)-1]
+		if last.Status != "succeeded" || last.NoChanges {
+			t.Fatalf("plain-text apply without -json must have no_changes=false, got %+v", last)
+		}
+		if !strings.Contains(last.Summary, "unknown") {
+			t.Fatalf("expected summary to flag unknown applied changes, got %q", last.Summary)
+		}
+	})
+
+	t.Run("final status retries transient 500s and succeeds", func(t *testing.T) {
+		var attempts atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var ev recordedApplyEvent
+			_ = json.NewDecoder(r.Body).Decode(&ev)
+			if ev.Status == "succeeded" {
+				if attempts.Add(1) < 3 {
+					w.WriteHeader(http.StatusInternalServerError)
+					return
+				}
+			}
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(map[string]any{"seq": 1, "status": ev.Status})
+		}))
+		defer srv.Close()
+
+		var stdout, stderr bytes.Buffer
+		code := run([]string{
+			"report-apply",
+			"--server", srv.URL,
+			"--token", "lut_test",
+			"--repo", "acme/infra",
+			"--pr", "33",
+			"--project", "prod-eu",
+			"--", "/bin/sh", "-c", `printf '%s\n' '{"type":"change_summary","changes":{"add":0,"change":0,"remove":0}}'`,
+		}, strings.NewReader(""), &stdout, &stderr)
+		if code != 0 {
+			t.Fatalf("exit code = %d, want 0", code)
+		}
+		if got := attempts.Load(); got != 3 {
+			t.Fatalf("expected 3 final-status attempts (2 transient 500s + 1 success), got %d", got)
+		}
+		if strings.Contains(stderr.String(), "UNDELIVERED") {
+			t.Fatalf("unexpected undelivered warning after retry succeeded: %s", stderr.String())
+		}
+	})
+
+	t.Run("slow server does not stall 50-resource wrapped apply", func(t *testing.T) {
+		unblock := make(chan struct{})
+		defer close(unblock)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var ev recordedApplyEvent
+			_ = json.NewDecoder(r.Body).Decode(&ev)
+			if ev.Status == "started" {
+				// Simulate a server that accepts connections and stalls on progress updates.
+				select {
+				case <-r.Context().Done():
+				case <-unblock:
+				}
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(map[string]any{"seq": 1, "status": ev.Status})
+		}))
+		defer srv.Close()
+
+		start := time.Now()
+		var stdout, stderr bytes.Buffer
+		code := run([]string{
+			"report-apply",
+			"--server", srv.URL,
+			"--token", "lut_test",
+			"--repo", "acme/infra",
+			"--pr", "34",
+			"--project", "prod-eu",
+			"--flush-interval", "0s",
+			"--", "/bin/sh", "-c", `i=1; while [ "$i" -le 50 ]; do printf '{"type":"apply_complete","hook":{"resource":{"addr":"null_resource.r%d"},"action":"create"}}\n' "$i"; i=$((i+1)); done; printf '{"type":"change_summary","changes":{"add":50,"change":0,"remove":0}}\n'`,
+		}, strings.NewReader(""), &stdout, &stderr)
+		elapsed := time.Since(start)
+		if code != 0 {
+			t.Fatalf("exit code = %d, want 0", code)
+		}
+		// Initial start times out in 3s; 50 resources must NOT add 50*5s or 50*10s!
+		if elapsed > 6*time.Second {
+			t.Fatalf("50-resource apply took %v under stalled progress server (expected < 6s)", elapsed)
+		}
+	})
 }

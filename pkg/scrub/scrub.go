@@ -255,14 +255,15 @@ var defaultSecretRules = []secretRule{
 // The original Plan is never mutated.
 func Plan(p *plan.Plan, opts Options) *ScrubbedPlan {
 	out := &plan.Plan{
-		FormatVersion:    p.FormatVersion,
-		TerraformVersion: p.TerraformVersion,
-		Errored:          p.Errored,
-		Complete:         copyBoolPtr(p.Complete),
-		DeferredChanges:  copyDeferredChanges(p.DeferredChanges),
-		ResourceChanges:  make([]plan.ResourceChange, 0, len(p.ResourceChanges)),
-		OutputChanges:    make(map[string]plan.Change, len(p.OutputChanges)),
-		ResourceDrift:    make([]plan.ResourceChange, 0, len(p.ResourceDrift)),
+		FormatVersion:     p.FormatVersion,
+		TerraformVersion:  p.TerraformVersion,
+		Errored:           p.Errored,
+		Complete:          copyBoolPtr(p.Complete),
+		DeferredChanges:   copyDeferredChanges(p.DeferredChanges),
+		ActionInvocations: copyActionInvocations(p.ActionInvocations),
+		ResourceChanges:   make([]plan.ResourceChange, 0, len(p.ResourceChanges)),
+		OutputChanges:     make(map[string]plan.Change, len(p.OutputChanges)),
+		ResourceDrift:     make([]plan.ResourceChange, 0, len(p.ResourceDrift)),
 	}
 	rep := Report{known: &knownSecrets{values: make(map[string]struct{})}}
 
@@ -313,6 +314,18 @@ func scrubChange(resource string, ch plan.Change, opts Options, rep *Report) pla
 		}
 	}
 
+	var importing *plan.Importing
+	if ch.Importing != nil {
+		imp := *ch.Importing
+		if imp.ID != "" {
+			_, scrubbedID := scrubPair(resource, "importing.id", nil, imp.ID, false, false, opts, rep)
+			if s, ok := scrubbedID.(string); ok {
+				imp.ID = s
+			}
+		}
+		importing = &imp
+	}
+
 	return plan.Change{
 		Actions:         actions,
 		Before:          bScrub,
@@ -321,6 +334,7 @@ func scrubChange(resource string, ch plan.Change, opts Options, rep *Report) pla
 		BeforeSensitive: deepCopyAny(ch.BeforeSensitive),
 		AfterSensitive:  deepCopyAny(ch.AfterSensitive),
 		ReplacePaths:    replacePaths,
+		Importing:       importing,
 	}
 }
 

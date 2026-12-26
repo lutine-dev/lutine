@@ -244,6 +244,22 @@ func EvaluateResourceActionsWithConfig(resourceType, action string, actions []st
 			level = Max(level, High)
 			reasons = append(reasons, fmt.Sprintf("forget (remove from state) of %s", resourceType))
 		}
+	case "import":
+		if stateful {
+			level = Max(level, High)
+			reasons = append(reasons, fmt.Sprintf("import existing stateful resource %s into state", resourceType))
+		} else {
+			level = Max(level, Medium)
+			reasons = append(reasons, fmt.Sprintf("import existing resource %s into state", resourceType))
+		}
+	case "move":
+		if stateful {
+			level = Max(level, High)
+			reasons = append(reasons, fmt.Sprintf("move stateful resource %s address in state", resourceType))
+		} else {
+			level = Max(level, Medium)
+			reasons = append(reasons, fmt.Sprintf("move resource %s address in state", resourceType))
+		}
 	case plan.ActionUnsupported:
 		seq := strings.Join(actions, ", ")
 		if stateful {

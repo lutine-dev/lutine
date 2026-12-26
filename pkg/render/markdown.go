@@ -133,6 +133,18 @@ func renderSummaryTable(b *bundle.Bundle) string {
 		fmt.Sprintf("±%d", b.Summary.Replace),
 		fmt.Sprintf("-%d", b.Summary.Destroy),
 	}
+	if b.Summary.Forget > 0 {
+		headers = append(headers, "Forget (stop managing)")
+		values = append(values, fmt.Sprintf("%d", b.Summary.Forget))
+	}
+	if b.Summary.Import > 0 {
+		headers = append(headers, "Import")
+		values = append(values, fmt.Sprintf("%d", b.Summary.Import))
+	}
+	if b.Summary.Move > 0 {
+		headers = append(headers, "Move")
+		values = append(values, fmt.Sprintf("%d", b.Summary.Move))
+	}
 	if n := driftCount(b); n > 0 {
 		headers = append(headers, "Drift")
 		values = append(values, fmt.Sprintf("%d", n))
@@ -144,6 +156,10 @@ func renderSummaryTable(b *bundle.Bundle) string {
 	if b.Summary.DeferredChanges > 0 {
 		headers = append(headers, "Deferred")
 		values = append(values, fmt.Sprintf("%d", b.Summary.DeferredChanges))
+	}
+	if b.Summary.ActionInvocations > 0 {
+		headers = append(headers, "Actions")
+		values = append(values, fmt.Sprintf("%d", b.Summary.ActionInvocations))
 	}
 	headers = append(headers, "Sensitive Changes", "Redactions")
 	values = append(values,
@@ -177,9 +193,14 @@ func renderMetadata(b *bundle.Bundle) string {
 		parts = append(parts, fmt.Sprintf("Outputs: %d", n))
 	}
 	if b.Summary.Incomplete {
-		if b.Summary.DeferredChanges > 0 {
+		switch {
+		case b.Summary.ActionInvocations > 0 && b.Summary.DeferredChanges > 0:
+			parts = append(parts, fmt.Sprintf("⚠️ **Review incomplete** (%d action invocation(s), %d deferred)", b.Summary.ActionInvocations, b.Summary.DeferredChanges))
+		case b.Summary.ActionInvocations > 0:
+			parts = append(parts, fmt.Sprintf("⚠️ **Review incomplete** (%d provider action invocation(s))", b.Summary.ActionInvocations))
+		case b.Summary.DeferredChanges > 0:
 			parts = append(parts, fmt.Sprintf("⚠️ **Incomplete plan** (%d deferred)", b.Summary.DeferredChanges))
-		} else {
+		default:
 			parts = append(parts, "⚠️ **Incomplete plan**")
 		}
 	}
@@ -202,6 +223,9 @@ func changesIntro(b *bundle.Bundle) string {
 	case outputs:
 		return "_No planned resource changes; output changes detected below._\n\n"
 	case b.Summary.Incomplete:
+		if b.Summary.ActionInvocations > 0 {
+			return "_Review incomplete: plan includes provider action invocation(s) that require manual review._\n"
+		}
 		return "_Plan is incomplete (deferred or partial changes reported); full impact cannot be verified._\n"
 	default:
 		return "_No infrastructure changes detected._\n"
@@ -401,6 +425,9 @@ func renderOutputChangeItemWithBudget(oc bundle.OutputChange, budget int) (strin
 const detailsCloseTag = "\n</details>\n\n"
 
 func formatGroupAction(g bundle.DiffGroup) string {
+	if g.Action == "forget" {
+		return "forget (stop managing)"
+	}
 	if (g.Action == "replace" || g.Action == "unsupported") && len(g.Actions) > 0 {
 		return g.Action + ": " + strings.Join(g.Actions, " → ")
 	}
