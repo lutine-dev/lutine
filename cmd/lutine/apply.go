@@ -24,9 +24,19 @@ import (
 )
 
 const (
-	maxApplyLineBytes      = 8 << 20
-	maxApplyDiagsCaptured  = 200
-	applyReportHTTPTimeout = 10 * time.Second
+	maxApplyLineBytes        = 8 << 20
+	maxApplyDiagsCaptured    = 200
+	applyReportHTTPTimeout   = 10 * time.Second
+	applyStartHTTPTimeout    = 3 * time.Second
+	applyProgressHTTPTimeout = 5 * time.Second
+	applyProgressMaxBackoff  = 30 * time.Second
+	applyFinalRetryAttempts  = 3
+)
+
+// Overridable in unit tests for fast deterministic retry/backoff tests.
+var (
+	applyProgressInitialBackoff = 2 * time.Second
+	applyFinalRetryBaseDelay    = 500 * time.Millisecond
 )
 
 func generateAttemptID() string {
@@ -54,6 +64,7 @@ type applyStreamState struct {
 	diagnostics      []github.ApplyDiagnostic
 	sawErrorDiag     bool
 	sawChangeSummary bool
+	sawJSONEvent     bool
 	summaryAdd       int
 	summaryChange    int
 	summaryRemove    int
@@ -110,6 +121,9 @@ func (s *applyStreamState) handleStdoutLine(rawLine []byte) streamLineResult {
 
 	var msg tfJSONMessage
 	if trimmed[0] == '{' && json.Unmarshal(trimmed, &msg) == nil && msg.Type != "" {
+		s.mu.Lock()
+		s.sawJSONEvent = true
+		s.mu.Unlock()
 		switch msg.Type {
 		case "version":
 			v := strings.TrimSpace(msg.Terraform)
@@ -272,6 +286,8 @@ func (s *applyStreamState) snapshot() (
 	errored []github.AppliedResource,
 	diags []github.ApplyDiagnostic,
 	sawErrorDiag bool,
+	sawChangeSummary bool,
+	sawJSONEvent bool,
 	noChanges bool,
 ) {
 	s.mu.Lock()
@@ -281,16 +297,24 @@ func (s *applyStreamState) snapshot() (
 	errored = append([]github.AppliedResource(nil), s.errored...)
 	diags = append([]github.ApplyDiagnostic(nil), s.diagnostics...)
 	sawErrorDiag = s.sawErrorDiag
-	noChanges = len(completed) == 0 && (!s.sawChangeSummary || (s.summaryAdd == 0 && s.summaryChange == 0 && s.summaryRemove == 0 && s.summaryImport == 0))
+	sawChangeSummary = s.sawChangeSummary
+	sawJSONEvent = s.sawJSONEvent
+	// Only report no_changes when positive structured change_summary evidence confirms 0 changes.
+	// An apply run without -json (zero parsed JSON events) has unknown live impact, NOT no_changes.
+	noChanges = len(completed) == 0 && s.sawChangeSummary &&
+		s.summaryAdd == 0 && s.summaryChange == 0 && s.summaryRemove == 0 && s.summaryImport == 0
 	return
 }
 
 func (s *applyStreamState) buildSummary(status string) string {
-	_, completed, errored, diags, _, noChanges := s.snapshot()
+	_, completed, errored, diags, _, _, sawJSONEvent, noChanges := s.snapshot()
 	switch status {
 	case "succeeded":
 		if noChanges {
 			return "apply succeeded (no resource changes)"
+		}
+		if !sawJSONEvent && len(completed) == 0 {
+			return "apply exited 0 with no structured -json events observed (applied changes unknown)"
 		}
 		return fmt.Sprintf("apply succeeded (%d resource(s) completed)", len(completed))
 	case "failed_partial":
@@ -503,11 +527,7 @@ func runReportApply(args []string, stdin io.Reader, stdout, stderr io.Writer) er
 	startedAt := time.Now().UTC()
 	state := newApplyStreamState()
 
-	var (
-		postMu    sync.Mutex
-		lastFlush time.Time
-		outMu     sync.Mutex
-	)
+	var outMu sync.Mutex
 	printOut := func(line string) {
 		if *quiet || line == "" {
 			return
@@ -517,11 +537,8 @@ func runReportApply(args []string, stdin io.Reader, stdout, stderr io.Writer) er
 		outMu.Unlock()
 	}
 
-	postEvent := func(status string, finishedAt *time.Time, exitCode *int, customSummary string) {
-		postMu.Lock()
-		defer postMu.Unlock()
-
-		streamTF, completed, errored, diags, _, noChanges := state.snapshot()
+	buildOpts := func(status string, finishedAt *time.Time, exitCode *int, customSummary string) github.ReportApplyOptions {
+		streamTF, completed, errored, diags, _, _, _, noChanges := state.snapshot()
 		opts := baseOpts
 		if opts.TerraformVersion == "" {
 			opts.TerraformVersion = streamTF
@@ -541,31 +558,132 @@ func runReportApply(args []string, stdin io.Reader, stdout, stderr io.Writer) er
 		} else if status != "started" {
 			opts.Summary = state.buildSummary(status)
 		}
-
-		ctx, cancel := context.WithTimeout(context.Background(), applyReportHTTPTimeout)
-		_, err := github.ReportApply(ctx, opts)
-		cancel()
-		if err != nil {
-			// Never abort an apply because the control server was unreachable.
-			fmt.Fprintf(stderr, "lutine report-apply warning (%s): %v\n", status, err)
-			return
-		}
-		lastFlush = time.Now()
+		return opts
 	}
 
-	maybeFlushProgress := func(urgent bool) {
-		postMu.Lock()
-		due := urgent || *flushInterval <= 0 || time.Since(lastFlush) >= *flushInterval
-		postMu.Unlock()
-		if due {
-			postEvent("started", nil, nil, "")
-		}
+	sendEvent := func(ctx context.Context, timeout time.Duration, status string, finishedAt *time.Time, exitCode *int, customSummary string) error {
+		opts := buildOpts(status, finishedAt, exitCode, customSummary)
+		reqCtx, cancel := context.WithTimeout(ctx, timeout)
+		_, err := github.ReportApply(reqCtx, opts)
+		cancel()
+		return err
 	}
 
 	// 1. Immediately report apply_started BEFORE running/reading apply output so crashes,
-	// OOMs, and runner timeouts are never silent.
-	postEvent("started", nil, nil, strings.TrimSpace(*summaryFlag))
+	// OOMs, and runner timeouts are never silent. Bound the start timeout so a hanging
+	// server does not stall apply startup.
+	var (
+		initBackoff   time.Duration
+		lastFlushInit time.Time
+	)
+	if err := sendEvent(context.Background(), applyStartHTTPTimeout, "started", nil, nil, strings.TrimSpace(*summaryFlag)); err != nil {
+		fmt.Fprintf(stderr, "lutine report-apply warning (started): %v\n", err)
+		initBackoff = applyProgressInitialBackoff
+	} else {
+		lastFlushInit = time.Now()
+	}
 	printOut(fmt.Sprintf("Lutine apply started: %s (attempt %s)", proj, shortAttempt(attemptID)))
+
+	// 2. Run intermediate progress POSTs on a dedicated goroutine with a bounded single-slot
+	// coalescing queue and exponential backoff on failures, so a slow or hanging server never
+	// slows down `tofu apply` or blocks the child stdout pipe.
+	progressCtx, cancelProgress := context.WithCancel(context.Background())
+	progressCh := make(chan bool, 1) // bool = urgent
+	progressDone := make(chan struct{})
+	go func() {
+		defer close(progressDone)
+		lastFlush := lastFlushInit
+		backoff := initBackoff
+		var nextAllowed time.Time
+		if backoff > 0 {
+			nextAllowed = time.Now().Add(backoff)
+		}
+		for urgent := range progressCh {
+			now := time.Now()
+			if !nextAllowed.IsZero() && now.Before(nextAllowed) {
+				continue
+			}
+			if !urgent && *flushInterval > 0 && !lastFlush.IsZero() && now.Sub(lastFlush) < *flushInterval {
+				continue
+			}
+			if err := sendEvent(progressCtx, applyProgressHTTPTimeout, "started", nil, nil, ""); err != nil {
+				if progressCtx.Err() != nil {
+					return
+				}
+				fmt.Fprintf(stderr, "lutine report-apply warning (started): %v\n", err)
+				if backoff == 0 {
+					backoff = applyProgressInitialBackoff
+				} else {
+					backoff = min(backoff*2, applyProgressMaxBackoff)
+				}
+				nextAllowed = time.Now().Add(backoff)
+				continue
+			}
+			backoff = 0
+			nextAllowed = time.Time{}
+			lastFlush = time.Now()
+		}
+	}()
+
+	enqueueProgress := func(urgent bool) {
+		select {
+		case progressCh <- urgent:
+		default:
+			if urgent {
+				// Replace a pending non-urgent notification with an urgent one without blocking.
+				select {
+				case <-progressCh:
+				default:
+				}
+				select {
+				case progressCh <- true:
+				default:
+				}
+			}
+		}
+	}
+
+	stopProgressWorker := func() {
+		close(progressCh)
+		// Allow a fast in-flight healthy progress POST a brief grace window to finish cleanly,
+		// then cancel so a hanging server never delays the final status retry loop.
+		select {
+		case <-progressDone:
+		case <-time.After(250 * time.Millisecond):
+			cancelProgress()
+			<-progressDone
+		}
+		cancelProgress()
+	}
+
+	postFinalWithRetry := func(status string, finishedAt *time.Time, exitCode *int, customSummary string) {
+		var lastErr error
+		delay := applyFinalRetryBaseDelay
+		for attempt := 1; attempt <= applyFinalRetryAttempts; attempt++ {
+			err := sendEvent(context.Background(), applyReportHTTPTimeout, status, finishedAt, exitCode, customSummary)
+			if err == nil {
+				return
+			}
+			lastErr = err
+			if attempt < applyFinalRetryAttempts && delay > 0 {
+				time.Sleep(delay)
+				delay *= 2
+			}
+		}
+		_, completed, errored, _, _, _, _, _ := state.snapshot()
+		var addrs []string
+		for _, c := range completed {
+			addrs = append(addrs, c.Address)
+		}
+		fallback := fmt.Sprintf("LUTINE APPLY REPORT UNDELIVERED (status=%s project=%s attempt=%s completed=%d errored=%d",
+			status, proj, attemptID, len(completed), len(errored))
+		if len(addrs) > 0 {
+			fallback += fmt.Sprintf(" live_resources=%s", strings.Join(addrs, ","))
+		}
+		fallback += fmt.Sprintf("): %v", lastErr)
+		fmt.Fprintln(stderr, fallback)
+		printOut(fallback)
+	}
 
 	// Listen for SIGINT/SIGTERM so we can report "interrupted" cleanly.
 	sigCh := make(chan os.Signal, 2)
@@ -577,6 +695,7 @@ func runReportApply(args []string, stdin io.Reader, stdout, stderr io.Writer) er
 		interruptedMu sync.Mutex
 		finalExitCode int
 		runErr        error
+		pipeUncertain bool
 	)
 	markInterrupted := func() {
 		interruptedMu.Lock()
@@ -592,19 +711,23 @@ func runReportApply(args []string, stdin io.Reader, stdout, stderr io.Writer) er
 	if len(cmdArgs) > 0 {
 		// Mode 2: Wrap child command (`lutine report-apply ... -- tofu apply -auto-approve -json plan.tfplan`).
 		cmd := exec.Command(cmdArgs[0], cmdArgs[1:]...)
+		isolateChildProcessGroup(cmd)
 		cmd.Stdin = stdin
 		cmdStdout, err := cmd.StdoutPipe()
 		if err != nil {
+			stopProgressWorker()
 			return fmt.Errorf("stdout pipe: %w", err)
 		}
 		cmdStderr, err := cmd.StderrPipe()
 		if err != nil {
+			stopProgressWorker()
 			return fmt.Errorf("stderr pipe: %w", err)
 		}
 		if err := cmd.Start(); err != nil {
+			stopProgressWorker()
 			fin := time.Now().UTC()
 			ec := 127
-			postEvent("failed_clean", &fin, &ec, fmt.Sprintf("failed to start %s: %v", cmdArgs[0], err))
+			postFinalWithRetry("failed_clean", &fin, &ec, fmt.Sprintf("failed to start %s: %v", cmdArgs[0], err))
 			return fmt.Errorf("start %s: %w", cmdArgs[0], err)
 		}
 
@@ -614,9 +737,7 @@ func runReportApply(args []string, stdin io.Reader, stdout, stderr io.Writer) er
 				select {
 				case sig := <-sigCh:
 					markInterrupted()
-					if cmd.Process != nil {
-						_ = cmd.Process.Signal(sig)
-					}
+					signalChildProcess(cmd, sig)
 				case <-stopSig:
 					return
 				}
@@ -633,7 +754,7 @@ func runReportApply(args []string, stdin io.Reader, stdout, stderr io.Writer) er
 					printOut(res.progressLine)
 				}
 				if res.shouldFlush {
-					maybeFlushProgress(res.urgentFlush)
+					enqueueProgress(res.urgentFlush)
 				}
 			})
 		}()
@@ -680,7 +801,7 @@ func runReportApply(args []string, stdin io.Reader, stdout, stderr io.Writer) er
 				printOut(res.progressLine)
 			}
 			if res.shouldFlush {
-				maybeFlushProgress(res.urgentFlush)
+				enqueueProgress(res.urgentFlush)
 			}
 		})
 		close(stopSig)
@@ -691,18 +812,35 @@ func runReportApply(args []string, stdin io.Reader, stdout, stderr io.Writer) er
 		if exitCodeExplicit {
 			finalExitCode = *exitCodeFlag
 		} else {
-			_, _, errored, _, sawErrDiag, _ := state.snapshot()
+			_, _, errored, _, sawErrDiag, sawChangeSummary, _, _ := state.snapshot()
 			if len(errored) > 0 || sawErrDiag {
+				finalExitCode = 1
+			} else if !sawChangeSummary && !wasInterrupted() && finalExitCode == 0 {
+				// Pipe hit EOF without explicit --exit-code and without positive terminal
+				// change_summary evidence (e.g. blank stream or producer died mid-apply).
+				pipeUncertain = true
 				finalExitCode = 1
 			}
 		}
 	}
 
-	_, completed, errored, _, _, _ := state.snapshot()
+	stopProgressWorker()
+
+	_, completed, errored, _, _, _, _, _ := state.snapshot()
+	finalSummary := strings.TrimSpace(*summaryFlag)
 	var finalStatus string
 	switch {
 	case wasInterrupted():
 		finalStatus = "interrupted"
+	case pipeUncertain:
+		finalStatus = "interrupted"
+		if finalSummary == "" {
+			if len(completed) > 0 {
+				finalSummary = fmt.Sprintf("apply stream ended after %d completed resource(s) without a terminal change_summary or exit code (outcome uncertain)", len(completed))
+			} else {
+				finalSummary = "apply stream ended without a terminal change_summary or exit code (outcome uncertain)"
+			}
+		}
 	case finalExitCode == 0:
 		finalStatus = "succeeded"
 	case len(completed) > 0:
@@ -713,7 +851,7 @@ func runReportApply(args []string, stdin io.Reader, stdout, stderr io.Writer) er
 
 	fin := time.Now().UTC()
 	ec := finalExitCode
-	postEvent(finalStatus, &fin, &ec, strings.TrimSpace(*summaryFlag))
+	postFinalWithRetry(finalStatus, &fin, &ec, finalSummary)
 	printOut(fmt.Sprintf("Lutine apply %s: %s (%d completed, %d errored)", finalStatus, proj, len(completed), len(errored)))
 
 	if finalExitCode != 0 {

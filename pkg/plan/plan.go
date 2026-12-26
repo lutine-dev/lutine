@@ -18,14 +18,29 @@ import (
 // Variables, prior_state, planned_values, and configuration are intentionally omitted
 // so raw state/inputs are never carried forward into review bundles.
 type Plan struct {
-	FormatVersion    string            `json:"format_version"`
-	TerraformVersion string            `json:"terraform_version"`
-	Errored          bool              `json:"errored,omitempty"`
-	Complete         *bool             `json:"complete,omitempty"`
-	DeferredChanges  []DeferredChange  `json:"deferred_changes,omitempty"`
-	ResourceChanges  []ResourceChange  `json:"resource_changes"`
-	OutputChanges    map[string]Change `json:"output_changes"`
-	ResourceDrift    []ResourceChange  `json:"resource_drift"`
+	FormatVersion     string             `json:"format_version"`
+	TerraformVersion  string             `json:"terraform_version"`
+	Errored           bool               `json:"errored,omitempty"`
+	Complete          *bool              `json:"complete,omitempty"`
+	DeferredChanges   []DeferredChange   `json:"deferred_changes,omitempty"`
+	ActionInvocations []ActionInvocation `json:"action_invocations,omitempty"`
+	ResourceChanges   []ResourceChange   `json:"resource_changes"`
+	OutputChanges     map[string]Change  `json:"output_changes"`
+	ResourceDrift     []ResourceChange   `json:"resource_drift"`
+}
+
+// ActionInvocation captures identifying metadata for a planned provider action invocation
+// (Terraform 1.14+ action_invocations). Raw config_values are intentionally omitted.
+type ActionInvocation struct {
+	Address      string `json:"address,omitempty"`
+	Type         string `json:"type,omitempty"`
+	Name         string `json:"name,omitempty"`
+	ProviderName string `json:"provider_name,omitempty"`
+}
+
+// HasActionInvocations reports whether the plan contains provider action invocations.
+func (p *Plan) HasActionInvocations() bool {
+	return p != nil && len(p.ActionInvocations) > 0
 }
 
 // DeferredChange captures a deferred resource action reported by Terraform/OpenTofu.
@@ -45,40 +60,60 @@ type DeferredResourceMeta struct {
 	ProviderName  string `json:"provider_name,omitempty"`
 }
 
-// IsIncomplete reports whether the plan indicates deferred or partial work
-// (either deferred_changes is non-empty or complete is explicitly false).
+// IsIncomplete reports whether the plan indicates deferred, partial, or unsupported action work
+// (deferred_changes is non-empty, complete is explicitly false, or action_invocations is non-empty).
 func (p *Plan) IsIncomplete() bool {
 	if p == nil {
 		return false
 	}
-	if len(p.DeferredChanges) > 0 {
+	if len(p.DeferredChanges) > 0 || len(p.ActionInvocations) > 0 {
 		return true
 	}
 	return p.Complete != nil && !*p.Complete
 }
 
+// Importing records a planned state import block on a resource change.
+type Importing struct {
+	ID      string `json:"id,omitempty"`
+	Unknown bool   `json:"unknown,omitempty"`
+}
+
 // ResourceChange captures a single planned change to a managed or data resource.
 type ResourceChange struct {
-	Address       string `json:"address"`
-	ModuleAddress string `json:"module_address,omitempty"`
-	Mode          string `json:"mode,omitempty"`
-	Type          string `json:"type"`
-	Name          string `json:"name"`
-	Index         any    `json:"index,omitempty"`
-	ProviderName  string `json:"provider_name,omitempty"`
-	ActionReason  string `json:"action_reason,omitempty"`
-	Change        Change `json:"change"`
+	Address         string `json:"address"`
+	PreviousAddress string `json:"previous_address,omitempty"`
+	ModuleAddress   string `json:"module_address,omitempty"`
+	Mode            string `json:"mode,omitempty"`
+	Type            string `json:"type"`
+	Name            string `json:"name"`
+	Index           any    `json:"index,omitempty"`
+	ProviderName    string `json:"provider_name,omitempty"`
+	ActionReason    string `json:"action_reason,omitempty"`
+	Change          Change `json:"change"`
+}
+
+// HasStateOperation reports whether rc carries an explicit state-only operation
+// (importing an existing resource or moving an address via previous_address).
+func (rc ResourceChange) HasStateOperation() bool {
+	return strings.TrimSpace(rc.PreviousAddress) != "" || rc.Change.Importing != nil
+}
+
+// IsEffectiveChange reports whether rc performs a mutating, unsupported, or state operation.
+func (rc ResourceChange) IsEffectiveChange() bool {
+	act := ActionKind(rc.Change.Actions)
+	return IsMutating(act) || act == ActionUnsupported || rc.HasStateOperation()
 }
 
 // Change captures the before/after values and sensitivity metadata for a resource or output.
 type Change struct {
-	Actions         []string `json:"actions"`
-	Before          any      `json:"before"`
-	After           any      `json:"after"`
-	AfterUnknown    any      `json:"after_unknown,omitempty"`
-	BeforeSensitive any      `json:"before_sensitive,omitempty"`
-	AfterSensitive  any      `json:"after_sensitive,omitempty"`
-	ReplacePaths    [][]any  `json:"replace_paths,omitempty"`
+	Actions         []string   `json:"actions"`
+	Before          any        `json:"before"`
+	After           any        `json:"after"`
+	AfterUnknown    any        `json:"after_unknown,omitempty"`
+	BeforeSensitive any        `json:"before_sensitive,omitempty"`
+	AfterSensitive  any        `json:"after_sensitive,omitempty"`
+	ReplacePaths    [][]any    `json:"replace_paths,omitempty"`
+	Importing       *Importing `json:"importing,omitempty"`
 }
 
 // UnmarshalJSON decodes a change with its numbers kept exact. A float64 cannot hold every integer
@@ -321,6 +356,7 @@ var planIndicatorKeys = []string{
 	"configuration",
 	"prior_state",
 	"deferred_changes",
+	"action_invocations",
 	"applyable",
 	"complete",
 	"errored",

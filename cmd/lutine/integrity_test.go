@@ -49,16 +49,42 @@ func TestParseConftestOutputFailClosedAndScrubsSecrets(t *testing.T) {
 		t.Fatalf("malformed: got (%q, %q)", st, sum)
 	}
 
-	// 3. Valid JSON with 0 failures but non-zero exit code reports error (crash).
+	// 3. Valid JSON with 0 failures and 0 successes with non-zero exit code reports error (crash).
 	st, _, _ = parseConftestOutput([]byte(`[{"filename":"plan.json","failures":[]}]`), 2, "@secops")
 	if st != "error" {
 		t.Fatalf("non-zero exit with 0 failures: got %q, want error", st)
 	}
 
-	// 4. Valid JSON with 0 failures and exit 0 reports pass.
-	st, _, _ = parseConftestOutput([]byte(`[{"filename":"plan.json","failures":[]}]`), 0, "@secops")
+	// 4. Valid JSON with 0 evaluated rules (wrong namespace / empty policy dir) and exit 0 must fail-closed as error.
+	st, sum, _ = parseConftestOutput([]byte(`[{"filename":"plan.json","successes":0,"failures":[]}]`), 0, "@secops")
+	if st != "error" || !strings.Contains(sum, "0 rules") {
+		t.Fatalf("zero evaluated rules: got (%q, %q), want error mentioning 0 rules", st, sum)
+	}
+
+	// 4b. Valid JSON with successes > 0 and exit 0 reports pass.
+	st, _, _ = parseConftestOutput([]byte(`[{"filename":"plan.json","successes":2,"failures":[]}]`), 0, "@secops")
 	if st != "pass" {
-		t.Fatalf("clean conftest: got %q, want pass", st)
+		t.Fatalf("clean conftest with successes: got %q, want pass", st)
+	}
+
+	// 4c. --all-namespaces emits multiple entries per filename; pass when aggregated rules > 0 per unique file.
+	multiNS := `[
+		{"filename":"plan.json","namespace":"other","successes":0,"failures":[]},
+		{"filename":"plan.json","namespace":"terraform","successes":3,"failures":[]}
+	]`
+	st, sum, _ = parseConftestOutput([]byte(multiNS), 0, "@secops")
+	if st != "pass" || !strings.Contains(sum, "1 file(s)") {
+		t.Fatalf("multi-namespace aggregate: got (%q, %q), want pass for 1 file", st, sum)
+	}
+
+	// 4d. Warn-only or exception-only policy sets count as evaluated rules and pass.
+	st, _, _ = parseConftestOutput([]byte(`[{"filename":"plan.json","successes":0,"warnings":[{"msg":"advisory"}]}]`), 0, "@secops")
+	if st != "pass" {
+		t.Fatalf("warn-only conftest: got %q, want pass", st)
+	}
+	st, _, _ = parseConftestOutput([]byte(`[{"filename":"plan.json","successes":0,"exceptions":[{"msg":"waived"}]}]`), 0, "@secops")
+	if st != "pass" {
+		t.Fatalf("exception-only conftest: got %q, want pass", st)
 	}
 
 	// 5. Valid JSON with failure extracts rule/file/owner and scrubs secret in message.

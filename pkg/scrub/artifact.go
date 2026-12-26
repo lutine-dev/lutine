@@ -16,11 +16,20 @@ import (
 // produced locally by `lutine scrub` and safely combinable by `lutine render` / `push`.
 const ArtifactSchemaVersion = "scrubbed-plan.v1"
 
+// PlanHashVersion identifies the canonical hashing algorithm used by ProjectChangesHash
+// and bundle.ComputeProjectSnapshots. Bump this whenever the set of hashed plan fields changes
+// so CLI and server can report an explicit version mismatch instead of a misleading diff error.
+const (
+	LegacyPlanHashVersion = 1 // pre-versioned v0.1.8 / server v0.1.2
+	PlanHashVersion       = 2 // includes importing, previous_address, action_invocations, and version domain separation
+)
+
 // Artifact is a self-contained, pre-scrubbed single-project plan artifact.
 // It carries the scrubbed plan diff surface, scrub counts/findings, raw byte metric,
 // and project identity so matrix CI workers never upload raw plan JSON.
 type Artifact struct {
 	SchemaVersion string     `json:"schema_version"`
+	HashVersion   int        `json:"hash_version,omitempty"`
 	Project       string     `json:"project,omitempty"`
 	Region        string     `json:"region,omitempty"`
 	Environment   string     `json:"environment,omitempty"`
@@ -31,10 +40,20 @@ type Artifact struct {
 	Report        Report     `json:"scrub_report"`
 }
 
+// EffectiveHashVersion returns the artifact's hash version, treating omitted/0
+// (emitted by legacy pre-v2 CLIs) as LegacyPlanHashVersion (1).
+func (a *Artifact) EffectiveHashVersion() int {
+	if a == nil || a.HashVersion <= 0 {
+		return LegacyPlanHashVersion
+	}
+	return a.HashVersion
+}
+
 // NewArtifact wraps a ScrubbedPlan and its project metadata into a versioned Artifact.
 func NewArtifact(project, region, environment string, rawBytes int, opts Options, scrubbed *ScrubbedPlan) *Artifact {
 	return &Artifact{
 		SchemaVersion: ArtifactSchemaVersion,
+		HashVersion:   PlanHashVersion,
 		Project:       strings.TrimSpace(project),
 		Region:        strings.TrimSpace(region),
 		Environment:   strings.TrimSpace(environment),
@@ -129,6 +148,15 @@ func copyDeferredChanges(in []plan.DeferredChange) []plan.DeferredChange {
 	return out
 }
 
+func copyActionInvocations(in []plan.ActionInvocation) []plan.ActionInvocation {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]plan.ActionInvocation, len(in))
+	copy(out, in)
+	return out
+}
+
 // ApplyParanoid upgrades a previously scrubbed (non-paranoid) ScrubbedPlan into paranoid
 // mode by replacing remaining non-sentinel scalar leaves with type/length placeholders
 // without clobbering existing [SENSITIVE*] / [REDACTED:*] markers or double-counting
@@ -139,14 +167,15 @@ func ApplyParanoid(sp *ScrubbedPlan) *ScrubbedPlan {
 	}
 	p := sp.Plan
 	out := &plan.Plan{
-		FormatVersion:    p.FormatVersion,
-		TerraformVersion: p.TerraformVersion,
-		Errored:          p.Errored,
-		Complete:         copyBoolPtr(p.Complete),
-		DeferredChanges:  copyDeferredChanges(p.DeferredChanges),
-		ResourceChanges:  make([]plan.ResourceChange, 0, len(p.ResourceChanges)),
-		OutputChanges:    make(map[string]plan.Change, len(p.OutputChanges)),
-		ResourceDrift:    make([]plan.ResourceChange, 0, len(p.ResourceDrift)),
+		FormatVersion:     p.FormatVersion,
+		TerraformVersion:  p.TerraformVersion,
+		Errored:           p.Errored,
+		Complete:          copyBoolPtr(p.Complete),
+		DeferredChanges:   copyDeferredChanges(p.DeferredChanges),
+		ActionInvocations: copyActionInvocations(p.ActionInvocations),
+		ResourceChanges:   make([]plan.ResourceChange, 0, len(p.ResourceChanges)),
+		OutputChanges:     make(map[string]plan.Change, len(p.OutputChanges)),
+		ResourceDrift:     make([]plan.ResourceChange, 0, len(p.ResourceDrift)),
 	}
 	for _, rc := range p.ResourceChanges {
 		sc := rc
@@ -191,6 +220,18 @@ func paranoidChange(ch plan.Change) plan.Change {
 		}
 	}
 
+	var importing *plan.Importing
+	if ch.Importing != nil {
+		imp := *ch.Importing
+		if imp.ID != "" {
+			_, pID := paranoidPair(nil, imp.ID)
+			if s, ok := pID.(string); ok {
+				imp.ID = s
+			}
+		}
+		importing = &imp
+	}
+
 	return plan.Change{
 		Actions:         actions,
 		Before:          bOut,
@@ -199,6 +240,7 @@ func paranoidChange(ch plan.Change) plan.Change {
 		BeforeSensitive: deepCopyAny(ch.BeforeSensitive),
 		AfterSensitive:  deepCopyAny(ch.AfterSensitive),
 		ReplacePaths:    replacePaths,
+		Importing:       importing,
 	}
 }
 
@@ -354,24 +396,27 @@ func Text(s string) string {
 }
 
 // ProjectChangesHash returns a deterministic SHA-256 digest ("sha256:<hex>") of
-// a single project's planned mutations (excluding resource_drift, raw_bytes, and
-// plan_digest), matching the review server's per-project approval snapshot hash.
+// a single project's planned mutations, state operations, and action invocations
+// (excluding resource_drift, raw_bytes, and plan_digest). This is the single shared
+// implementation used by both the CLI and Lutine Server.
 func ProjectChangesHash(art *Artifact) string {
 	type payload struct {
-		SchemaVersion    string                 `json:"schema_version"`
-		Project          string                 `json:"project"`
-		Region           string                 `json:"region,omitempty"`
-		Environment      string                 `json:"environment,omitempty"`
-		Paranoid         bool                   `json:"paranoid,omitempty"`
-		FormatVersion    string                 `json:"format_version,omitempty"`
-		TerraformVersion string                 `json:"terraform_version,omitempty"`
-		Complete         *bool                  `json:"complete,omitempty"`
-		DeferredChanges  []plan.DeferredChange  `json:"deferred_changes,omitempty"`
-		ResourceChanges  []plan.ResourceChange  `json:"resource_changes,omitempty"`
-		OutputChanges    map[string]plan.Change `json:"output_changes,omitempty"`
+		HashVersion       int                     `json:"hash_version"`
+		SchemaVersion     string                  `json:"schema_version"`
+		Project           string                  `json:"project"`
+		Region            string                  `json:"region,omitempty"`
+		Environment       string                  `json:"environment,omitempty"`
+		Paranoid          bool                    `json:"paranoid,omitempty"`
+		FormatVersion     string                  `json:"format_version,omitempty"`
+		TerraformVersion  string                  `json:"terraform_version,omitempty"`
+		Complete          *bool                   `json:"complete,omitempty"`
+		DeferredChanges   []plan.DeferredChange   `json:"deferred_changes,omitempty"`
+		ActionInvocations []plan.ActionInvocation `json:"action_invocations,omitempty"`
+		ResourceChanges   []plan.ResourceChange   `json:"resource_changes,omitempty"`
+		OutputChanges     map[string]plan.Change  `json:"output_changes,omitempty"`
 	}
 
-	var p payload
+	p := payload{HashVersion: PlanHashVersion}
 	if art != nil {
 		p.SchemaVersion = art.SchemaVersion
 		p.Project = strings.TrimSpace(art.Project)
@@ -383,9 +428,20 @@ func ProjectChangesHash(art *Artifact) string {
 			p.TerraformVersion = art.Plan.TerraformVersion
 			p.Complete = art.Plan.Complete
 			p.DeferredChanges = art.Plan.DeferredChanges
+			if len(art.Plan.ActionInvocations) > 0 {
+				p.ActionInvocations = copyActionInvocations(art.Plan.ActionInvocations)
+				sort.SliceStable(p.ActionInvocations, func(i, j int) bool {
+					if p.ActionInvocations[i].Address != p.ActionInvocations[j].Address {
+						return p.ActionInvocations[i].Address < p.ActionInvocations[j].Address
+					}
+					if p.ActionInvocations[i].Type != p.ActionInvocations[j].Type {
+						return p.ActionInvocations[i].Type < p.ActionInvocations[j].Type
+					}
+					return p.ActionInvocations[i].Name < p.ActionInvocations[j].Name
+				})
+			}
 			for _, rc := range art.Plan.ResourceChanges {
-				act := plan.ActionKind(rc.Change.Actions)
-				if plan.IsMutating(act) || act == plan.ActionUnsupported {
+				if rc.IsEffectiveChange() {
 					p.ResourceChanges = append(p.ResourceChanges, rc)
 				}
 			}

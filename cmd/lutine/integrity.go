@@ -3,20 +3,15 @@ package main
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"flag"
 	"fmt"
 	"io"
 	"os"
-	"slices"
-	"sort"
 	"strings"
 
 	"github.com/lutine-dev/lutine/internal/github"
 	"github.com/lutine-dev/lutine/pkg/bundle"
-	"github.com/lutine-dev/lutine/pkg/config"
 	"github.com/lutine-dev/lutine/pkg/dedup"
 	"github.com/lutine-dev/lutine/pkg/plan"
 	"github.com/lutine-dev/lutine/pkg/scrub"
@@ -125,7 +120,8 @@ func loadSinglePlanArtifact(
 
 // singleProjectBundleChangesHash computes the same per-project bundle snapshot hash used
 // by Lutine Server when a review was pushed via POST /api/v1/bundles instead of /api/v1/plans.
-func singleProjectBundleChangesHash(art *scrub.Artifact, cfg *config.Config) string {
+// It intentionally passes nil config so an untrusted local .lutine.yaml cannot alter the hash.
+func singleProjectBundleChangesHash(art *scrub.Artifact) string {
 	b := dedup.BuildWithConfig([]dedup.ProjectInput{{
 		Name:        art.Project,
 		Region:      art.Region,
@@ -134,94 +130,23 @@ func singleProjectBundleChangesHash(art *scrub.Artifact, cfg *config.Config) str
 		RawBytes:    art.RawBytes,
 		PlanDigest:  art.PlanDigest,
 		Paranoid:    art.Paranoid,
-	}}, bundle.Context{}, cfg)
-	if len(b.Projects) == 0 {
+	}}, bundle.Context{}, nil)
+	snaps := bundle.ComputeProjectSnapshots(b)
+	if len(snaps) == 0 {
 		return ""
 	}
-	type projGroup struct {
-		ResourceType string   `json:"resource_type"`
-		Action       string   `json:"action"`
-		Actions      []string `json:"actions,omitempty"`
-		ReplacePaths []string `json:"replace_paths,omitempty"`
-		AttrDiffs    any      `json:"attr_diffs,omitempty"`
-		Addresses    []string `json:"addresses"`
-	}
-	type projPayload struct {
-		Name             string                `json:"name"`
-		Region           string                `json:"region,omitempty"`
-		Environment      string                `json:"environment,omitempty"`
-		TerraformVersion string                `json:"terraform_version,omitempty"`
-		Paranoid         bool                  `json:"paranoid,omitempty"`
-		Add              int                   `json:"add"`
-		Change           int                   `json:"change"`
-		Destroy          int                   `json:"destroy"`
-		Replace          int                   `json:"replace"`
-		OutputsChanged   int                   `json:"outputs_changed,omitempty"`
-		Incomplete       bool                  `json:"incomplete,omitempty"`
-		DeferredChanges  int                   `json:"deferred_changes,omitempty"`
-		Groups           []projGroup           `json:"groups,omitempty"`
-		Outputs          []bundle.OutputChange `json:"outputs,omitempty"`
-	}
-	p := b.Projects[0]
-	var gs []projGroup
-	for _, g := range b.DiffGroups {
-		var addrs []string
-		for _, m := range g.Members {
-			if m.Project == p.Name {
-				addrs = append(addrs, m.Address)
-			}
-		}
-		if len(addrs) == 0 {
-			continue
-		}
-		sort.Strings(addrs)
-		gs = append(gs, projGroup{
-			ResourceType: g.ResourceType,
-			Action:       g.Action,
-			Actions:      g.Actions,
-			ReplacePaths: g.ReplacePaths,
-			AttrDiffs:    g.AttrDiffs,
-			Addresses:    addrs,
-		})
-	}
-	sort.SliceStable(gs, func(i, j int) bool {
-		if gs[i].ResourceType != gs[j].ResourceType {
-			return gs[i].ResourceType < gs[j].ResourceType
-		}
-		if gs[i].Action != gs[j].Action {
-			return gs[i].Action < gs[j].Action
-		}
-		return slices.Compare(gs[i].Addresses, gs[j].Addresses) < 0
-	})
-	outs := slices.Clone(b.OutputChanges)
-	sort.SliceStable(outs, func(i, j int) bool { return outs[i].Name < outs[j].Name })
-	raw, _ := json.Marshal(projPayload{
-		Name:             p.Name,
-		Region:           p.Region,
-		Environment:      p.Environment,
-		TerraformVersion: p.TerraformVersion,
-		Paranoid:         b.Paranoid,
-		Add:              p.Add,
-		Change:           p.Change,
-		Destroy:          p.Destroy,
-		Replace:          p.Replace,
-		OutputsChanged:   p.OutputsChanged,
-		Incomplete:       p.Incomplete,
-		DeferredChanges:  p.DeferredChanges,
-		Groups:           gs,
-		Outputs:          outs,
-	})
-	sum := sha256.Sum256(raw)
-	return "sha256:" + hex.EncodeToString(sum[:])
+	return snaps[0].ChangesHash
 }
 
 func planHasMutatingChanges(p *plan.Plan) bool {
 	if p == nil {
 		return false
 	}
+	if p.HasActionInvocations() {
+		return true
+	}
 	for _, rc := range p.ResourceChanges {
-		act := plan.ActionKind(rc.Change.Actions)
-		if plan.IsMutating(act) || act == plan.ActionUnsupported {
+		if rc.IsEffectiveChange() {
 			return true
 		}
 	}
@@ -235,8 +160,9 @@ func planHasMutatingChanges(p *plan.Plan) bool {
 }
 
 // parseConftestOutput decodes standard `conftest test -o json` output fail-closed.
-// Malformed JSON, empty output, or a non-zero exit code without recorded denials
-// maps to status "error" so a broken policy checker never looks like a pass.
+// Malformed JSON, empty output, zero evaluated rules for a file, or a non-zero exit
+// code without recorded denials maps to status "error" so a broken or misconfigured
+// policy checker never looks like a pass.
 func parseConftestOutput(raw []byte, exitCode int, defaultOwner string) (status, summary string, findings []github.PolicyFinding) {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 {
@@ -251,9 +177,12 @@ func parseConftestOutput(raw []byte, exitCode int, defaultOwner string) (status,
 		Metadata map[string]any `json:"metadata"`
 	}
 	type conftestFile struct {
-		Filename string          `json:"filename"`
-		Failures []conftestEntry `json:"failures"`
-		Warnings []conftestEntry `json:"warnings"`
+		Filename   string          `json:"filename"`
+		Successes  int             `json:"successes"`
+		Failures   []conftestEntry `json:"failures"`
+		Warnings   []conftestEntry `json:"warnings"`
+		Exceptions []conftestEntry `json:"exceptions"`
+		Skipped    []conftestEntry `json:"skipped"`
 	}
 
 	var files []conftestFile
@@ -278,8 +207,23 @@ func parseConftestOutput(raw []byte, exitCode int, defaultOwner string) (status,
 		return ""
 	}
 
+	// Under `--all-namespaces`, Conftest emits one entry per (filename, namespace) pair.
+	// Aggregate evaluated rules per unique filename so multi-namespace and warn/exception-only
+	// policy suites pass while a file with zero evaluated rules across all namespaces fails closed.
+	var fileOrder []string
+	evaluatedByFile := make(map[string]int)
+
 	denyCount := 0
 	for _, f := range files {
+		fname := strings.TrimSpace(f.Filename)
+		if fname == "" {
+			fname = "<unnamed>"
+		}
+		if _, seen := evaluatedByFile[fname]; !seen {
+			fileOrder = append(fileOrder, fname)
+		}
+		evaluatedByFile[fname] += f.Successes + len(f.Failures) + len(f.Warnings) + len(f.Exceptions)
+
 		for _, fail := range f.Failures {
 			denyCount++
 			owner := metaString(fail.Metadata, "owner", "team", "responsible_team")
@@ -315,7 +259,16 @@ func parseConftestOutput(raw []byte, exitCode int, defaultOwner string) (status,
 	if exitCode != 0 {
 		return "error", fmt.Sprintf("conftest exited %d without reporting policy violations", exitCode), findings
 	}
-	return "pass", fmt.Sprintf("conftest passed (%d file(s) checked)", len(files)), findings
+	var zeroRuleFiles []string
+	for _, fname := range fileOrder {
+		if evaluatedByFile[fname] <= 0 {
+			zeroRuleFiles = append(zeroRuleFiles, fname)
+		}
+	}
+	if len(zeroRuleFiles) > 0 {
+		return "error", scrub.Text(fmt.Sprintf("conftest evaluated 0 rules for %s (check policy path and namespaces; fail-closed)", strings.Join(zeroRuleFiles, ", "))), findings
+	}
+	return "pass", fmt.Sprintf("conftest passed (%d file(s) checked)", len(fileOrder)), findings
 }
 
 func runReportPolicy(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
@@ -469,6 +422,7 @@ func runReportPolicy(args []string, stdin io.Reader, stdout, stderr io.Writer) e
 		CommitSHA:   strings.TrimSpace(*commitSHA),
 		PlanDigest:  planDigest,
 		ChangesHash: changesHash,
+		HashVersion: scrub.PlanHashVersion,
 		Owner:       strings.TrimSpace(*owner),
 		Tool:        effectiveTool,
 		Summary:     effectiveSummary,
@@ -508,7 +462,7 @@ func runVerify(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	commitSHA := fs.String("commit", "", "Commit SHA")
 	region := fs.String("region", "", "Optional region override (must match pushed plan)")
 	environment := fs.String("env", "", "Optional environment override (must match pushed plan)")
-	configPath := fs.String("config", "", "Path to .lutine.yaml config file (auto-discovered if present)")
+	_ = fs.String("config", "", "Deprecated/ignored: verify hashes do not depend on local .lutine.yaml")
 	paranoid := fs.Bool("paranoid", false, "Use paranoid mode matching the pushed plan")
 	planPath := fs.String("plan", "", "Path to saved Terraform/OpenTofu JSON plan or scrubbed-plan.v1 artifact (default: positional arg or stdin)")
 	planDigestKeyFile := fs.String("plan-digest-key-file", "", "Path to key file (>=16 bytes) for keyed HMAC-SHA256 plan_digest (or set LUTINE_PLAN_DIGEST_KEY)")
@@ -544,10 +498,6 @@ func runVerify(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 		return fmt.Errorf("cannot combine --plan with positional plan arguments")
 	}
 
-	cfg, err := config.LoadOptional(*configPath)
-	if err != nil {
-		return err
-	}
 	planDigestKey, err := loadPlanDigestKey(*planDigestKeyFile)
 	if err != nil {
 		return err
@@ -573,7 +523,8 @@ func runVerify(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 		Project:           art.Project,
 		CommitSHA:         strings.TrimSpace(*commitSHA),
 		ChangesHash:       scrub.ProjectChangesHash(art),
-		BundleChangesHash: singleProjectBundleChangesHash(art, cfg),
+		BundleChangesHash: singleProjectBundleChangesHash(art),
+		HashVersion:       scrub.PlanHashVersion,
 		PlanDigest:        art.PlanDigest,
 		TerraformVersion:  strings.TrimSpace(art.Plan.TerraformVersion),
 		CLIVersion:        strings.TrimSpace(*cliVersion),

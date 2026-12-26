@@ -52,10 +52,14 @@ type Summary struct {
 	Change              int    `json:"change"`
 	Destroy             int    `json:"destroy"`
 	Replace             int    `json:"replace"`
+	Forget              int    `json:"forget,omitempty"`
+	Import              int    `json:"import,omitempty"`
+	Move                int    `json:"move,omitempty"`
 	Drift               int    `json:"drift,omitempty"`
 	OutputsChanged      int    `json:"outputs_changed,omitempty"`
 	Incomplete          bool   `json:"incomplete,omitempty"`
 	DeferredChanges     int    `json:"deferred_changes,omitempty"`
+	ActionInvocations   int    `json:"action_invocations,omitempty"`
 	MaxRisk             string `json:"max_risk"`
 	SensitiveChanges    int    `json:"sensitive_changes"`
 	SecondaryRedactions int    `json:"secondary_redactions"`
@@ -109,20 +113,24 @@ type Member struct {
 
 // ProjectSummary summarizes counts for each input plan file / project.
 type ProjectSummary struct {
-	Name             string `json:"name"`
-	Region           string `json:"region,omitempty"`
-	Environment      string `json:"environment,omitempty"`
-	TerraformVersion string `json:"terraform_version,omitempty"`
-	PlanDigest       string `json:"plan_digest,omitempty"`
-	Add              int    `json:"add"`
-	Change           int    `json:"change"`
-	Destroy          int    `json:"destroy"`
-	Replace          int    `json:"replace"`
-	Drift            int    `json:"drift,omitempty"`
-	OutputsChanged   int    `json:"outputs_changed,omitempty"`
-	Incomplete       bool   `json:"incomplete,omitempty"`
-	DeferredChanges  int    `json:"deferred_changes,omitempty"`
-	RawBytes         int    `json:"raw_bytes"`
+	Name              string `json:"name"`
+	Region            string `json:"region,omitempty"`
+	Environment       string `json:"environment,omitempty"`
+	TerraformVersion  string `json:"terraform_version,omitempty"`
+	PlanDigest        string `json:"plan_digest,omitempty"`
+	Add               int    `json:"add"`
+	Change            int    `json:"change"`
+	Destroy           int    `json:"destroy"`
+	Replace           int    `json:"replace"`
+	Forget            int    `json:"forget,omitempty"`
+	Import            int    `json:"import,omitempty"`
+	Move              int    `json:"move,omitempty"`
+	Drift             int    `json:"drift,omitempty"`
+	OutputsChanged    int    `json:"outputs_changed,omitempty"`
+	Incomplete        bool   `json:"incomplete,omitempty"`
+	DeferredChanges   int    `json:"deferred_changes,omitempty"`
+	ActionInvocations int    `json:"action_invocations,omitempty"`
+	RawBytes          int    `json:"raw_bytes"`
 }
 
 // MinPlanDigestKeyBytes is the minimum key length (128 bits) required for
@@ -291,9 +299,10 @@ func (b *Bundle) Validate() error {
 
 	seenProjects := make(map[string]struct{}, len(b.Projects))
 	var (
-		sumAdd, sumChange, sumDestroy, sumReplace int
-		sumDrift, sumOutputs, sumDeferred         int
-		anyIncomplete                             bool
+		sumAdd, sumChange, sumDestroy, sumReplace  int
+		sumForget, sumImport, sumMove              int
+		sumDrift, sumOutputs, sumDeferred, sumActs int
+		anyIncomplete                              bool
 	)
 	for i, p := range b.Projects {
 		if strings.TrimSpace(p.Name) == "" {
@@ -304,35 +313,45 @@ func (b *Bundle) Validate() error {
 		}
 		seenProjects[p.Name] = struct{}{}
 		if p.Add < 0 || p.Change < 0 || p.Destroy < 0 || p.Replace < 0 ||
-			p.Drift < 0 || p.OutputsChanged < 0 || p.DeferredChanges < 0 || p.RawBytes < 0 {
+			p.Forget < 0 || p.Import < 0 || p.Move < 0 ||
+			p.Drift < 0 || p.OutputsChanged < 0 || p.DeferredChanges < 0 ||
+			p.ActionInvocations < 0 || p.RawBytes < 0 {
 			return fmt.Errorf("bundle projects[%d] (%s): negative counts are not allowed", i, p.Name)
 		}
 		if p.PlanDigest != "" && !IsValidPlanDigest(p.PlanDigest) {
 			return fmt.Errorf("bundle projects[%d] (%s): invalid plan_digest %q", i, p.Name, p.PlanDigest)
 		}
-		if p.DeferredChanges > 0 && !p.Incomplete {
-			return fmt.Errorf("bundle projects[%d] (%s): deferred_changes=%d requires incomplete=true", i, p.Name, p.DeferredChanges)
+		if (p.DeferredChanges > 0 || p.ActionInvocations > 0) && !p.Incomplete {
+			return fmt.Errorf("bundle projects[%d] (%s): deferred_changes=%d action_invocations=%d requires incomplete=true", i, p.Name, p.DeferredChanges, p.ActionInvocations)
 		}
 		sumAdd += p.Add
 		sumChange += p.Change
 		sumDestroy += p.Destroy
 		sumReplace += p.Replace
+		sumForget += p.Forget
+		sumImport += p.Import
+		sumMove += p.Move
 		sumDrift += p.Drift
 		sumOutputs += p.OutputsChanged
 		sumDeferred += p.DeferredChanges
+		sumActs += p.ActionInvocations
 		if p.Incomplete {
 			anyIncomplete = true
 		}
 	}
 
+	if b.Summary.Forget < 0 || b.Summary.Import < 0 || b.Summary.Move < 0 || b.Summary.ActionInvocations < 0 {
+		return errors.New("bundle summary counts must be >= 0")
+	}
 	if b.Summary.Add != sumAdd || b.Summary.Change != sumChange ||
 		b.Summary.Destroy != sumDestroy || b.Summary.Replace != sumReplace ||
+		b.Summary.Forget != sumForget || b.Summary.Import != sumImport || b.Summary.Move != sumMove ||
 		b.Summary.Drift != sumDrift || b.Summary.OutputsChanged != sumOutputs ||
-		b.Summary.DeferredChanges != sumDeferred {
+		b.Summary.DeferredChanges != sumDeferred || b.Summary.ActionInvocations != sumActs {
 		return errors.New("bundle summary counts do not match project totals")
 	}
-	if b.Summary.DeferredChanges > 0 && !b.Summary.Incomplete {
-		return fmt.Errorf("bundle summary: deferred_changes=%d requires incomplete=true", b.Summary.DeferredChanges)
+	if (b.Summary.DeferredChanges > 0 || b.Summary.ActionInvocations > 0) && !b.Summary.Incomplete {
+		return fmt.Errorf("bundle summary: deferred_changes=%d action_invocations=%d requires incomplete=true", b.Summary.DeferredChanges, b.Summary.ActionInvocations)
 	}
 	if b.Summary.Incomplete != anyIncomplete {
 		return fmt.Errorf("bundle summary.incomplete (%v) does not match project incomplete flags (%v)", b.Summary.Incomplete, anyIncomplete)
@@ -347,12 +366,18 @@ func (b *Bundle) Validate() error {
 		expectedMaxRisk = maxRisk(expectedMaxRisk, g.Risk)
 		members[g.Action] += len(g.Members)
 	}
-	// The summary has no counter for unsupported actions.
-	if destroyed := members["delete"] + members["forget"]; b.Summary.Add != members["create"] ||
-		b.Summary.Change != members["update"] || b.Summary.Replace != members["replace"] || b.Summary.Destroy != destroyed {
-		return fmt.Errorf("bundle summary counts (add %d, change %d, replace %d, destroy %d) do not match diff_groups members (%d, %d, %d, %d)",
-			b.Summary.Add, b.Summary.Change, b.Summary.Replace, b.Summary.Destroy,
-			members["create"], members["update"], members["replace"], destroyed)
+	// Accept separated Forget counter (current) as well as legacy bundles that folded forget into Destroy.
+	destroyAndForgetOK := (b.Summary.Destroy == members["delete"] && b.Summary.Forget == members["forget"]) ||
+		(b.Summary.Forget == 0 && b.Summary.Destroy == members["delete"]+members["forget"])
+	if b.Summary.Add != members["create"] ||
+		b.Summary.Change != members["update"] ||
+		b.Summary.Replace != members["replace"] ||
+		!destroyAndForgetOK ||
+		b.Summary.Import != members["import"] ||
+		b.Summary.Move != members["move"] {
+		return fmt.Errorf("bundle summary counts (add %d, change %d, replace %d, destroy %d, forget %d, import %d, move %d) do not match diff_groups members (%d, %d, %d, %d, %d, %d, %d)",
+			b.Summary.Add, b.Summary.Change, b.Summary.Replace, b.Summary.Destroy, b.Summary.Forget, b.Summary.Import, b.Summary.Move,
+			members["create"], members["update"], members["replace"], members["delete"], members["forget"], members["import"], members["move"])
 	}
 	driftMembers := 0
 	for i, g := range b.DriftGroups {
@@ -417,7 +442,7 @@ func validateGroup(field string, idx int, g DiffGroup) error {
 
 func isValidAction(action string) bool {
 	switch action {
-	case "create", "update", "delete", "replace", "forget", "unsupported":
+	case "create", "update", "delete", "replace", "forget", "import", "move", "unsupported":
 		return true
 	default:
 		return false

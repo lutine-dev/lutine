@@ -292,21 +292,35 @@ func BuildWithConfig(inputs []ProjectInput, ctx bundle.Context, cfg *config.Conf
 		if in.Scrubbed.Plan.IsIncomplete() {
 			ps.Incomplete = true
 			ps.DeferredChanges = len(in.Scrubbed.Plan.DeferredChanges)
+			ps.ActionInvocations = len(in.Scrubbed.Plan.ActionInvocations)
 			b.Summary.Incomplete = true
 			b.Summary.DeferredChanges += ps.DeferredChanges
+			b.Summary.ActionInvocations += ps.ActionInvocations
 			incompleteProjects++
-			if len(in.Scrubbed.Plan.DeferredChanges) > 0 {
-				for _, dc := range in.Scrubbed.Plan.DeferredChanges {
-					t := in.Name
-					if dc.ResourceChange.Address != "" {
-						t += ":" + dc.ResourceChange.Address
-					}
-					if dc.Reason != "" {
-						t += " (" + dc.Reason + ")"
-					}
-					incompleteTargets = append(incompleteTargets, t)
+			for _, dc := range in.Scrubbed.Plan.DeferredChanges {
+				t := in.Name
+				if dc.ResourceChange.Address != "" {
+					t += ":" + dc.ResourceChange.Address
 				}
-			} else {
+				if dc.Reason != "" {
+					t += " (" + dc.Reason + ")"
+				}
+				incompleteTargets = append(incompleteTargets, t)
+			}
+			for _, ai := range in.Scrubbed.Plan.ActionInvocations {
+				t := in.Name
+				ref := ai.Address
+				if ref == "" {
+					ref = strings.Trim(ai.Type+"."+ai.Name, ".")
+				}
+				if ref != "" {
+					t += ":action:" + ref
+				} else {
+					t += ":action_invocation"
+				}
+				incompleteTargets = append(incompleteTargets, t)
+			}
+			if len(in.Scrubbed.Plan.DeferredChanges) == 0 && len(in.Scrubbed.Plan.ActionInvocations) == 0 {
 				incompleteTargets = append(incompleteTargets, in.Name+" (complete: false)")
 			}
 		}
@@ -320,11 +334,18 @@ func BuildWithConfig(inputs []ProjectInput, ctx bundle.Context, cfg *config.Conf
 		b.ScrubReport.FailClosedRedactions += in.Scrubbed.Report.FailClosedRedactions
 		b.ScrubReport.Findings = append(b.ScrubReport.Findings, in.Scrubbed.Report.Findings...)
 
-		projectMutated := false
+		projectMutated := len(in.Scrubbed.Plan.ActionInvocations) > 0
 		for _, rc := range in.Scrubbed.Plan.ResourceChanges {
+			if !rc.IsEffectiveChange() {
+				continue
+			}
 			act := plan.ActionKind(rc.Change.Actions)
 			if !plan.IsMutating(act) && act != plan.ActionUnsupported {
-				continue
+				if rc.Change.Importing != nil {
+					act = "import"
+				} else if strings.TrimSpace(rc.PreviousAddress) != "" {
+					act = "move"
+				}
 			}
 			projectMutated = true
 
@@ -335,15 +356,50 @@ func BuildWithConfig(inputs []ProjectInput, ctx bundle.Context, cfg *config.Conf
 			case "update":
 				ps.Change++
 				b.Summary.Change++
-			case "delete", "forget":
+			case "delete":
 				ps.Destroy++
 				b.Summary.Destroy++
+			case "forget":
+				ps.Forget++
+				b.Summary.Forget++
 			case "replace":
 				ps.Replace++
 				b.Summary.Replace++
+			case "import":
+				ps.Import++
+				b.Summary.Import++
+			case "move":
+				ps.Move++
+				b.Summary.Move++
 			}
 
-			rLevel := addResourceToGroupMap(groupMap, rc, semantic.DiffChange(rc.Change), act, in.Name, reg, env, cfg)
+			diffs := semantic.DiffChange(rc.Change)
+			if rc.Change.Importing != nil {
+				afterID := rc.Change.Importing.ID
+				if afterID == "" && rc.Change.Importing.Unknown {
+					afterID = semantic.KnownAfterApply
+				}
+				if afterID == "" {
+					afterID = "(imported)"
+				}
+				diffs = append([]semantic.AttrDiff{{
+					Path:   "@import",
+					Action: "add",
+					Format: "scalar",
+					After:  afterID,
+				}}, diffs...)
+			}
+			if prev := strings.TrimSpace(rc.PreviousAddress); prev != "" {
+				diffs = append([]semantic.AttrDiff{{
+					Path:   "@moved_from",
+					Action: "update",
+					Format: "scalar",
+					Before: prev,
+					After:  rc.Address,
+				}}, diffs...)
+			}
+
+			rLevel := addResourceToGroupMap(groupMap, rc, diffs, act, in.Name, reg, env, cfg)
 			b.Summary.MaxRisk = risk.Max(b.Summary.MaxRisk, rLevel)
 		}
 
@@ -464,13 +520,21 @@ func BuildWithConfig(inputs []ProjectInput, ctx bundle.Context, cfg *config.Conf
 		}
 	}
 	if incompleteProjects > 0 {
+		sev := risk.Medium
 		msg := "Incomplete plan (complete: false) across " + strconv.Itoa(incompleteProjects) + " project(s); full impact cannot be verified"
-		if b.Summary.DeferredChanges > 0 {
+		switch {
+		case b.Summary.ActionInvocations > 0 && b.Summary.DeferredChanges > 0:
+			sev = risk.High
+			msg = "Review incomplete: " + strconv.Itoa(b.Summary.ActionInvocations) + " provider action invocation(s) and " + strconv.Itoa(b.Summary.DeferredChanges) + " deferred change(s) across " + strconv.Itoa(incompleteProjects) + " project(s) require manual review"
+		case b.Summary.ActionInvocations > 0:
+			sev = risk.High
+			msg = "Review incomplete: " + strconv.Itoa(b.Summary.ActionInvocations) + " provider action invocation(s) across " + strconv.Itoa(incompleteProjects) + " project(s) cannot be semantically verified and require manual review"
+		case b.Summary.DeferredChanges > 0:
 			msg = "Incomplete plan: " + strconv.Itoa(b.Summary.DeferredChanges) + " deferred change(s) across " + strconv.Itoa(incompleteProjects) + " project(s); full impact cannot be verified until a follow-up plan/apply"
 		}
 		b.RiskFindings = append(b.RiskFindings, bundle.RiskFinding{
 			RuleID:   "incomplete-plan",
-			Severity: risk.Medium,
+			Severity: sev,
 			Message:  msg,
 			Targets:  mergeUniqueSorted(nil, incompleteTargets),
 		})
@@ -726,16 +790,78 @@ func mapOutputAction(act string) string {
 }
 
 func formatOutputBlob(v, unknown any) string {
+	merged := applyAfterUnknown(v, unknown)
+	if merged == nil {
+		return ""
+	}
+	if s, ok := merged.(string); ok {
+		return s
+	}
+	return marshalForDisplay(merged, "  ")
+}
+
+// applyAfterUnknown merges nested after_unknown markers into v so unknown keys
+// render as "(known after apply)" rather than appearing deleted in JSON diffs.
+func applyAfterUnknown(v, unknown any) any {
 	if isTrueBool(unknown) {
 		return semantic.KnownAfterApply
 	}
-	if v == nil {
-		return ""
+	switch u := unknown.(type) {
+	case map[string]any:
+		if len(u) == 0 {
+			return v
+		}
+		base, _ := v.(map[string]any)
+		out := make(map[string]any, len(base)+len(u))
+		for k, val := range base {
+			out[k] = val
+		}
+		for k, uk := range u {
+			if !hasAnyUnknown(uk) {
+				continue
+			}
+			out[k] = applyAfterUnknown(out[k], uk)
+		}
+		return out
+	case []any:
+		if len(u) == 0 {
+			return v
+		}
+		base, _ := v.([]any)
+		n := max(len(base), len(u))
+		out := make([]any, n)
+		copy(out, base)
+		for i, uk := range u {
+			if !hasAnyUnknown(uk) {
+				continue
+			}
+			out[i] = applyAfterUnknown(out[i], uk)
+		}
+		return out
+	default:
+		return v
 	}
-	if s, ok := v.(string); ok {
-		return s
+}
+
+func hasAnyUnknown(u any) bool {
+	if isTrueBool(u) {
+		return true
 	}
-	return marshalForDisplay(v, "  ")
+	switch x := u.(type) {
+	case map[string]any:
+		for _, v := range x {
+			if hasAnyUnknown(v) {
+				return true
+			}
+		}
+	case []any:
+		for _, v := range x {
+			if hasAnyUnknown(v) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func formatOutputScalar(v any) string {
