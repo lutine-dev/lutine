@@ -19,7 +19,7 @@ import (
 const SchemaVersion = "1"
 
 // Bundle is the versioned, scrubbed artifact exchanged between the Apache-2.0 CLI
-// and the ELv2 review server / UI.
+// and the Lutine review server / UI.
 type Bundle struct {
 	SchemaVersion string           `json:"schema_version"`
 	PlanHash      string           `json:"plan_hash"`

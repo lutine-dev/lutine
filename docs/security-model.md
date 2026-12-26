@@ -11,7 +11,7 @@ Any hosted or shared review UI therefore faces an immediate adoption blocker unl
 | Boundary | Runs Where | Sees Raw Plan JSON? | Sees Cloud Credentials? |
 |---|---|---|---|
 | **CLI (`Apache-2.0`)** | User's existing CI / runner | Yes (in memory only) | No (only reads plan file/stdin) |
-| **Review Server (`ELv2`)** | Self-hosted BYOC or Hosted SaaS | **Never** | **Never** |
+| **Review Server (Commercial)** | Self-hosted BYOC or Hosted SaaS | **Never** | **Never** |
 
 ## Scrubbing Invariants (`pkg/scrub`)
 
