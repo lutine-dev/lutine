@@ -10,6 +10,8 @@ import (
 	"testing"
 
 	"github.com/lutine-dev/lutine/pkg/bundle"
+	"github.com/lutine-dev/lutine/pkg/plan"
+	"github.com/lutine-dev/lutine/pkg/scrub"
 )
 
 func TestCommentMarker(t *testing.T) {
@@ -497,5 +499,60 @@ func TestPushBundle_Empty202AndErrors(t *testing.T) {
 	})
 	if err == nil || !strings.Contains(err.Error(), "401") || !strings.Contains(err.Error(), "invalid token") {
 		t.Fatalf("expected 401 error with body, got %v", err)
+	}
+}
+
+func TestPushPlan_SuccessAndErrors(t *testing.T) {
+	if _, err := PushPlan(context.Background(), PushPlanOptions{Artifact: &scrub.Artifact{}}); err == nil {
+		t.Fatal("expected error for empty ServerURL")
+	}
+	if _, err := PushPlan(context.Background(), PushPlanOptions{ServerURL: "https://review.example.com"}); err == nil {
+		t.Fatal("expected error for nil Artifact")
+	}
+
+	art := &scrub.Artifact{
+		SchemaVersion: scrub.ArtifactSchemaVersion,
+		Project:       "prod-eu",
+		Region:        "eu-west-1",
+		Plan:          &plan.Plan{FormatVersion: "1.2", TerraformVersion: "1.13.12"},
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != "/api/v1/plans" {
+			t.Errorf("unexpected request: %s %s", r.Method, r.URL.Path)
+		}
+		if got := r.Header.Get("Authorization"); got != "Bearer lut_secret" {
+			t.Errorf("Authorization = %q", got)
+		}
+		var payload struct {
+			Context          bundle.Context `json:"context"`
+			ExpectedProjects []string       `json:"expected_projects"`
+			Artifact         scrub.Artifact `json:"artifact"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+			t.Fatalf("decode body: %v", err)
+		}
+		if payload.Context.Repo != "acme/infra" || payload.Context.PRNumber != 42 || payload.Artifact.Project != "prod-eu" || len(payload.ExpectedProjects) != 2 {
+			t.Errorf("unexpected payload: %+v", payload)
+		}
+		w.WriteHeader(http.StatusAccepted)
+		_, _ = w.Write([]byte(`{"status":"accepted","repo":"acme/infra","pr_number":42,"project":"prod-eu","view_url":"https://review.example.com/r/acme/infra/pull/42","reports_to_github":true}`))
+	}))
+	defer srv.Close()
+
+	res, err := PushPlan(context.Background(), PushPlanOptions{
+		ServerURL:        srv.URL + "/",
+		BearerToken:      "lut_secret",
+		AuthType:         "token",
+		Context:          bundle.Context{Repo: "acme/infra", PRNumber: 42, CommitSHA: "abc1234", Runner: "atlantis"},
+		ExpectedProjects: []string{"prod-eu", "prod-us"},
+		Artifact:         art,
+		HTTPClient:       srv.Client(),
+	})
+	if err != nil {
+		t.Fatalf("PushPlan error: %v", err)
+	}
+	if res.Status != "accepted" || res.Project != "prod-eu" || !res.ReportsToGitHub {
+		t.Fatalf("unexpected PushPlanResult: %+v", res)
 	}
 }

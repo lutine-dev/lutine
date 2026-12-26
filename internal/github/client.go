@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/lutine-dev/lutine/pkg/bundle"
+	"github.com/lutine-dev/lutine/pkg/scrub"
 )
 
 const (
@@ -431,6 +432,103 @@ func PushBundle(ctx context.Context, opts PushOptions) (*PushResult, error) {
 	if len(trimmed) > 0 {
 		if err := json.Unmarshal(trimmed, res); err != nil {
 			return nil, fmt.Errorf("decode push bundle response: %w", err)
+		}
+	}
+	if res.Status == "" {
+		res.Status = strings.ToLower(http.StatusText(resp.StatusCode))
+	}
+	return res, nil
+}
+
+// PushPlanOptions configures uploading a single scrubbed-plan.v1 artifact to
+// POST /api/v1/plans for server-side multi-project PR aggregation.
+type PushPlanOptions struct {
+	ServerURL        string
+	BearerToken      string
+	AuthType         string // "oidc" or "token"
+	Context          bundle.Context
+	ExpectedProjects []string
+	Artifact         *scrub.Artifact
+	HTTPClient       *http.Client
+}
+
+// PushPlanResult holds the review server response from POST /api/v1/plans.
+type PushPlanResult struct {
+	Status           string `json:"status"`
+	Repo             string `json:"repo,omitempty"`
+	PRNumber         int    `json:"pr_number,omitempty"`
+	Project          string `json:"project,omitempty"`
+	CommitSHA        string `json:"commit_sha,omitempty"`
+	TerraformVersion string `json:"terraform_version,omitempty"`
+	ChangesHash      string `json:"changes_hash,omitempty"`
+	ViewURL          string `json:"view_url,omitempty"`
+	ReportsToGitHub  bool   `json:"reports_to_github,omitempty"`
+}
+
+// PushPlan uploads a single scrubbed-plan.v1 artifact to POST {ServerURL}/api/v1/plans.
+func PushPlan(ctx context.Context, opts PushPlanOptions) (*PushPlanResult, error) {
+	serverURL := strings.TrimRight(strings.TrimSpace(opts.ServerURL), "/")
+	if serverURL == "" {
+		return nil, errors.New("server URL is required")
+	}
+	if opts.Artifact == nil {
+		return nil, errors.New("artifact is required")
+	}
+
+	body := struct {
+		Context          bundle.Context  `json:"context"`
+		ExpectedProjects []string        `json:"expected_projects,omitempty"`
+		Artifact         *scrub.Artifact `json:"artifact"`
+	}{
+		Context:          opts.Context,
+		ExpectedProjects: opts.ExpectedProjects,
+		Artifact:         opts.Artifact,
+	}
+	payload, err := json.Marshal(body)
+	if err != nil {
+		return nil, fmt.Errorf("marshal plan upload: %w", err)
+	}
+
+	endpoint := serverURL + "/api/v1/plans"
+	client := opts.HTTPClient
+	if client == nil {
+		client = &http.Client{Timeout: defaultHTTPTimeout}
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(payload))
+	if err != nil {
+		return nil, fmt.Errorf("build push plan request: %w", err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set("User-Agent", userAgent)
+	if strings.TrimSpace(opts.BearerToken) != "" {
+		req.Header.Set("Authorization", "Bearer "+opts.BearerToken)
+	}
+	if strings.TrimSpace(opts.AuthType) != "" {
+		req.Header.Set("X-Lutine-Auth-Type", opts.AuthType)
+	}
+
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("POST %s: %w", endpoint, err)
+	}
+	defer resp.Body.Close()
+
+	respBody, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return nil, fmt.Errorf("read push plan response: %w", err)
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, fmt.Errorf("push plan to %s failed with status %d: %s",
+			endpoint, resp.StatusCode, truncateErrorBody(respBody))
+	}
+
+	res := &PushPlanResult{}
+	trimmed := bytes.TrimSpace(respBody)
+	if len(trimmed) > 0 {
+		if err := json.Unmarshal(trimmed, res); err != nil {
+			return nil, fmt.Errorf("decode push plan response: %w", err)
 		}
 	}
 	if res.Status == "" {

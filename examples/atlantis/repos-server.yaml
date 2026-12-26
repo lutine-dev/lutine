@@ -1,0 +1,47 @@
+# Atlantis server-side repository configuration (`--repo-config=/etc/atlantis/repos.yaml`)
+# Multi-project aggregation with Lutine Server: each Atlantis project scrubs its plan locally
+# and uploads a scrubbed-plan.v1 artifact via `lutine push --aggregate`. The review server
+# debounces parallel Atlantis plan bursts, deduplicates diffs across sibling projects/regions,
+# flags commit skew and OpenTofu/Terraform version mismatches, and posts ONE sticky PR comment
+# and Check Run per pull request.
+#
+# Required environment variables on the Atlantis container:
+#   LUTINE_SERVER_URL      e.g. https://lutine.internal.example.com
+#   LUTINE_TOKEN           repository-scoped ingest token (`lutine-server token create --repo owner/name`)
+# Optional:
+#   LUTINE_PLAN_DIGEST_KEY >=16-byte secret key for keyed HMAC-SHA256 plan_digest binding
+
+repos:
+  - id: /.*/
+    workflow: lutine-server
+    allowed_overrides:
+      - workflow
+      - apply_requirements
+    apply_requirements:
+      - approved
+      - mergeable
+
+workflows:
+  lutine-server:
+    plan:
+      steps:
+        - init
+        - plan
+        # Convert the binary plan file to JSON in memory, scrub locally inside the Atlantis pod,
+        # and upload only the scrubbed-plan.v1 artifact to Lutine Server.
+        # Replace `tofu` with `terraform` unless Atlantis plans with OpenTofu (`--tf-distribution=opentofu`).
+        - run: |
+            set -euo pipefail
+            project="${PROJECT_NAME:-${REPO_REL_DIR}/${WORKSPACE}}"
+            tofu show -json "$PLANFILE" | lutine push \
+              --aggregate \
+              --server "${LUTINE_SERVER_URL}" \
+              --project "${project}" \
+              --repo "${BASE_REPO_OWNER}/${BASE_REPO_NAME}" \
+              --pr "${PULL_NUM}" \
+              --commit "${HEAD_COMMIT}" \
+              --author "${USER_NAME}" \
+              --runner atlantis
+    apply:
+      steps:
+        - apply

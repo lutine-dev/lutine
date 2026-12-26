@@ -1777,3 +1777,78 @@ func TestExampleAtlantisTemplateShowsOnlyTheReview(t *testing.T) {
 		}
 	}
 }
+
+func TestPushAggregateUploadsScrubbedArtifact(t *testing.T) {
+	f1, _ := fixturePaths(t)
+
+	var gotPayload struct {
+		Context          bundle.Context  `json:"context"`
+		ExpectedProjects []string        `json:"expected_projects"`
+		Artifact         json.RawMessage `json:"artifact"`
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != "/api/v1/plans" {
+			t.Errorf("unexpected request: %s %s", r.Method, r.URL.Path)
+		}
+		if r.Header.Get("Authorization") != "Bearer lut_test" {
+			t.Errorf("Authorization = %q", r.Header.Get("Authorization"))
+		}
+		if err := json.NewDecoder(r.Body).Decode(&gotPayload); err != nil {
+			t.Fatalf("decode payload: %v", err)
+		}
+		w.WriteHeader(http.StatusAccepted)
+		_, _ = w.Write([]byte(`{"status":"accepted","repo":"acme/infra","pr_number":42,"project":"prod-eu-west-1","view_url":"https://review.example.com/r/acme/infra/pull/42","reports_to_github":true}`))
+	}))
+	defer srv.Close()
+
+	var outBuf, errBuf bytes.Buffer
+	code := run([]string{
+		"push", "--aggregate",
+		"--server", srv.URL,
+		"--token", "lut_test",
+		"--repo", "acme/infra",
+		"--pr", "42",
+		"--commit", "abc1234",
+		"--author", "alice",
+		"--runner", "atlantis",
+		"--project", "prod-eu-west-1",
+		"--region", "eu-west-1",
+		"--env", "production",
+		"--expected-projects", "prod-eu-west-1,prod-us-east-1",
+		f1,
+	}, strings.NewReader(""), &outBuf, &errBuf)
+	if code != 0 {
+		t.Fatalf("push --aggregate exited %d: %s", code, errBuf.String())
+	}
+
+	art, isArt, err := scrub.ParseArtifact(gotPayload.Artifact)
+	if err != nil || !isArt {
+		t.Fatalf("uploaded payload is not valid scrubbed-plan.v1: isArt=%v err=%v", isArt, err)
+	}
+	if art.Project != "prod-eu-west-1" || art.Region != "eu-west-1" || art.Environment != "production" {
+		t.Errorf("artifact metadata: %+v", art)
+	}
+	if gotPayload.Context.Repo != "acme/infra" || gotPayload.Context.PRNumber != 42 || gotPayload.Context.CommitSHA != "abc1234" || gotPayload.Context.Runner != "atlantis" {
+		t.Errorf("context: %+v", gotPayload.Context)
+	}
+	if strings.Join(gotPayload.ExpectedProjects, ",") != "prod-eu-west-1,prod-us-east-1" {
+		t.Errorf("expected_projects: %v", gotPayload.ExpectedProjects)
+	}
+	if !strings.Contains(outBuf.String(), `"reports_to_github": true`) {
+		t.Errorf("stdout: %s", outBuf.String())
+	}
+
+	// Flag validation errors.
+	for name, args := range map[string][]string{
+		"missing pr":            {"push", "--aggregate", "--server", srv.URL, "--project", "p", f1},
+		"stdin without project": {"push", "--aggregate", "--server", srv.URL, "--pr", "42"},
+		"bundle with aggregate": {"push", "--aggregate", "--server", srv.URL, "--pr", "42", "--bundle", f1},
+		"multiple plans":        {"push", "--aggregate", "--server", srv.URL, "--pr", "42", f1, f1},
+		"expected without aggr": {"push", "--server", srv.URL, "--expected-projects", "p", f1},
+	} {
+		var o, e bytes.Buffer
+		if c := run(args, strings.NewReader(`{"format_version":"1.2"}`), &o, &e); c == 0 {
+			t.Errorf("%s: expected non-zero exit", name)
+		}
+	}
+}
