@@ -1,6 +1,8 @@
 package scrub
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"reflect"
@@ -327,4 +329,84 @@ func paranoidLeaf(val any) any {
 func isPreservedSentinel(s string) bool {
 	loc := markerRe.FindStringIndex(s)
 	return loc != nil && loc[0] == 0 && loc[1] == len(s)
+}
+
+// Text runs Lutine's secondary secret scanner over an arbitrary text string
+// (such as a policy check finding or diagnostic summary) so unmarked secrets
+// are redacted locally before upload.
+func Text(s string) string {
+	if s == "" {
+		return ""
+	}
+	sp := Plan(&plan.Plan{
+		FormatVersion: "1.2",
+		OutputChanges: map[string]plan.Change{
+			"text": {Actions: []string{"create"}, After: s},
+		},
+	}, Options{})
+	if sp == nil || sp.Plan == nil {
+		return s
+	}
+	if out, ok := sp.Plan.OutputChanges["text"].After.(string); ok {
+		return out
+	}
+	return s
+}
+
+// ProjectChangesHash returns a deterministic SHA-256 digest ("sha256:<hex>") of
+// a single project's planned mutations (excluding resource_drift, raw_bytes, and
+// plan_digest), matching the review server's per-project approval snapshot hash.
+func ProjectChangesHash(art *Artifact) string {
+	type payload struct {
+		SchemaVersion    string                 `json:"schema_version"`
+		Project          string                 `json:"project"`
+		Region           string                 `json:"region,omitempty"`
+		Environment      string                 `json:"environment,omitempty"`
+		Paranoid         bool                   `json:"paranoid,omitempty"`
+		FormatVersion    string                 `json:"format_version,omitempty"`
+		TerraformVersion string                 `json:"terraform_version,omitempty"`
+		Complete         *bool                  `json:"complete,omitempty"`
+		DeferredChanges  []plan.DeferredChange  `json:"deferred_changes,omitempty"`
+		ResourceChanges  []plan.ResourceChange  `json:"resource_changes,omitempty"`
+		OutputChanges    map[string]plan.Change `json:"output_changes,omitempty"`
+	}
+
+	var p payload
+	if art != nil {
+		p.SchemaVersion = art.SchemaVersion
+		p.Project = strings.TrimSpace(art.Project)
+		p.Region = strings.TrimSpace(art.Region)
+		p.Environment = strings.TrimSpace(art.Environment)
+		p.Paranoid = art.Paranoid
+		if art.Plan != nil {
+			p.FormatVersion = art.Plan.FormatVersion
+			p.TerraformVersion = art.Plan.TerraformVersion
+			p.Complete = art.Plan.Complete
+			p.DeferredChanges = art.Plan.DeferredChanges
+			for _, rc := range art.Plan.ResourceChanges {
+				act := plan.ActionKind(rc.Change.Actions)
+				if plan.IsMutating(act) || act == plan.ActionUnsupported {
+					p.ResourceChanges = append(p.ResourceChanges, rc)
+				}
+			}
+			sort.SliceStable(p.ResourceChanges, func(i, j int) bool {
+				return p.ResourceChanges[i].Address < p.ResourceChanges[j].Address
+			})
+			if len(art.Plan.OutputChanges) > 0 {
+				outs := make(map[string]plan.Change)
+				for k, ch := range art.Plan.OutputChanges {
+					act := plan.ActionKind(ch.Actions)
+					if plan.IsMutating(act) || act == plan.ActionUnsupported {
+						outs[k] = ch
+					}
+				}
+				if len(outs) > 0 {
+					p.OutputChanges = outs
+				}
+			}
+		}
+	}
+	raw, _ := json.Marshal(p)
+	sum := sha256.Sum256(raw)
+	return "sha256:" + hex.EncodeToString(sum[:])
 }

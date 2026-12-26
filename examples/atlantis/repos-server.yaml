@@ -42,6 +42,43 @@ workflows:
               --commit "${HEAD_COMMIT}" \
               --author "${USER_NAME}" \
               --runner atlantis
+        # Optional: run Conftest fail-closed and upload the scrubbed policy receipt.
+        # Even if Conftest crashes or produces empty/malformed JSON, `lutine report-policy`
+        # records an explicit `error` receipt so `lutine verify` blocks apply.
+        # - run: |
+        #     set -euo pipefail
+        #     project="${PROJECT_NAME:-${REPO_REL_DIR}/${WORKSPACE}}"
+        #     tofu show -json "$PLANFILE" > /tmp/plan.json
+        #     set +e
+        #     conftest test -o json -p /etc/atlantis/policies /tmp/plan.json > /tmp/conftest.json
+        #     rc=$?
+        #     set -e
+        #     lutine report-policy \
+        #       --server "${LUTINE_SERVER_URL}" \
+        #       --project "${project}" \
+        #       --repo "${BASE_REPO_OWNER}/${BASE_REPO_NAME}" \
+        #       --pr "${PULL_NUM}" \
+        #       --commit "${HEAD_COMMIT}" \
+        #       --policy-set conftest-plan \
+        #       --owner "@platform-security" \
+        #       --plan /tmp/plan.json \
+        #       --conftest-json /tmp/conftest.json \
+        #       --exit-code "${rc}"
+        #     rm -f /tmp/plan.json /tmp/conftest.json
     apply:
       steps:
+        # Pre-apply integrity check: verifies the exact saved plan matches the approved
+        # changes_hash / keyed plan_digest, running OpenTofu version, passing policy receipts,
+        # and checks for competing unmerged PRs touching the same project.
+        - run: |
+            set -euo pipefail
+            project="${PROJECT_NAME:-${REPO_REL_DIR}/${WORKSPACE}}"
+            cli_version="$(tofu version -json | sed -n 's/.*"terraform_version":[[:space:]]*"\([^"]*\)".*/\1/p')"
+            tofu show -json "$PLANFILE" | lutine verify \
+              --server "${LUTINE_SERVER_URL}" \
+              --project "${project}" \
+              --repo "${BASE_REPO_OWNER}/${BASE_REPO_NAME}" \
+              --pr "${PULL_NUM}" \
+              --commit "${HEAD_COMMIT}" \
+              --cli-version "${cli_version}"
         - apply

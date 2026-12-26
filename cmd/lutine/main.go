@@ -60,6 +60,10 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		err = runScrub(args[1:], stdin, stdout, stderr)
 	case "push":
 		err = runPush(args[1:], stdin, stdout, stderr)
+	case "report-policy":
+		err = runReportPolicy(args[1:], stdin, stdout, stderr)
+	case "verify":
+		err = runVerify(args[1:], stdin, stdout, stderr)
 	case "version", "-v", "--version":
 		fmt.Fprintln(stdout, "lutine", version)
 		return 0
@@ -95,9 +99,11 @@ func usage(w io.Writer) {
 Usage:
   lutine render [flags] [plan.json ...]   Scrub, semantically diff, deduplicate, and render plans (or scrubbed-plan.v1 artifacts)
   lutine render --bundle bundle.v1.json   Validate and render a prebuilt bundle without loading any plan
-  lutine scrub  [flags] [plan.json]       Emit a scrubbed-plan.v1 artifact for safe matrix fan-in or local inspection
-  lutine push   [flags] [plan.json ...]   Build and upload a scrubbed bundle.v1.json to a review server
-  lutine version                          Print version
+  lutine scrub         [flags] [plan.json]       Emit a scrubbed-plan.v1 artifact for safe matrix fan-in or local inspection
+  lutine push          [flags] [plan.json ...]   Build and upload a scrubbed bundle.v1.json (or --aggregate plan) to a review server
+  lutine report-policy [flags]                   Upload a scrubbed, fail-closed policy check receipt (pass|deny|error)
+  lutine verify        [flags] [plan.json]       Verify a saved plan matches approval, CLI version, and policy gates before apply
+  lutine version                                 Print version
 
 Examples:
   tofu show -json plan.tfplan | lutine render --project prod/eu-west-1 --atlantis-markers

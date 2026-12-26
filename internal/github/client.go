@@ -537,6 +537,280 @@ func PushPlan(ctx context.Context, opts PushPlanOptions) (*PushPlanResult, error
 	return res, nil
 }
 
+// PolicyFinding is one scrubbed rule denial or checker error inside a policy receipt.
+type PolicyFinding struct {
+	Rule     string `json:"rule,omitempty"`
+	File     string `json:"file,omitempty"`
+	Line     int    `json:"line,omitempty"`
+	Severity string `json:"severity,omitempty"`
+	Message  string `json:"message"`
+	Owner    string `json:"owner,omitempty"`
+}
+
+// ReportPolicyOptions configures uploading a fail-closed policy receipt to
+// POST {ServerURL}/api/v1/policy-results.
+type ReportPolicyOptions struct {
+	ServerURL   string
+	BearerToken string
+	AuthType    string // "oidc" or "token"
+	Repo        string
+	PRNumber    int
+	Project     string
+	PolicySet   string
+	Status      string // "pass", "deny", or "error"
+	CommitSHA   string
+	PlanDigest  string
+	ChangesHash string
+	Owner       string
+	Tool        string
+	Summary     string
+	Findings    []PolicyFinding
+	HTTPClient  *http.Client
+}
+
+// ReportPolicyResult holds the server response from POST /api/v1/policy-results.
+type ReportPolicyResult struct {
+	Seq        int64           `json:"seq"`
+	Repo       string          `json:"repo"`
+	PRNumber   int             `json:"pr_number"`
+	Project    string          `json:"project"`
+	PolicySet  string          `json:"policy_set"`
+	Status     string          `json:"status"`
+	Owner      string          `json:"owner,omitempty"`
+	Tool       string          `json:"tool,omitempty"`
+	Summary    string          `json:"summary,omitempty"`
+	Findings   []PolicyFinding `json:"findings,omitempty"`
+	ReceivedAt string          `json:"received_at,omitempty"`
+}
+
+// ReportPolicy uploads a scrubbed policy check receipt to POST {ServerURL}/api/v1/policy-results.
+func ReportPolicy(ctx context.Context, opts ReportPolicyOptions) (*ReportPolicyResult, error) {
+	serverURL := strings.TrimRight(strings.TrimSpace(opts.ServerURL), "/")
+	if serverURL == "" {
+		return nil, errors.New("server URL is required")
+	}
+	body := struct {
+		Repo        string          `json:"repo,omitempty"`
+		PRNumber    int             `json:"pr_number"`
+		Project     string          `json:"project"`
+		PolicySet   string          `json:"policy_set"`
+		Status      string          `json:"status"`
+		CommitSHA   string          `json:"commit_sha,omitempty"`
+		PlanDigest  string          `json:"plan_digest,omitempty"`
+		ChangesHash string          `json:"changes_hash,omitempty"`
+		Owner       string          `json:"owner,omitempty"`
+		Tool        string          `json:"tool,omitempty"`
+		Summary     string          `json:"summary,omitempty"`
+		Findings    []PolicyFinding `json:"findings,omitempty"`
+	}{
+		Repo:        opts.Repo,
+		PRNumber:    opts.PRNumber,
+		Project:     opts.Project,
+		PolicySet:   opts.PolicySet,
+		Status:      opts.Status,
+		CommitSHA:   opts.CommitSHA,
+		PlanDigest:  opts.PlanDigest,
+		ChangesHash: opts.ChangesHash,
+		Owner:       opts.Owner,
+		Tool:        opts.Tool,
+		Summary:     opts.Summary,
+		Findings:    opts.Findings,
+	}
+	payload, err := json.Marshal(body)
+	if err != nil {
+		return nil, fmt.Errorf("marshal policy result: %w", err)
+	}
+
+	endpoint := serverURL + "/api/v1/policy-results"
+	client := opts.HTTPClient
+	if client == nil {
+		client = &http.Client{Timeout: defaultHTTPTimeout}
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(payload))
+	if err != nil {
+		return nil, fmt.Errorf("build policy result request: %w", err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set("User-Agent", userAgent)
+	if strings.TrimSpace(opts.BearerToken) != "" {
+		req.Header.Set("Authorization", "Bearer "+opts.BearerToken)
+	}
+	if strings.TrimSpace(opts.AuthType) != "" {
+		req.Header.Set("X-Lutine-Auth-Type", opts.AuthType)
+	}
+
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("POST %s: %w", endpoint, err)
+	}
+	defer resp.Body.Close()
+	respBody, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return nil, fmt.Errorf("read policy result response: %w", err)
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, fmt.Errorf("report policy to %s failed with status %d: %s",
+			endpoint, resp.StatusCode, truncateErrorBody(respBody))
+	}
+	res := &ReportPolicyResult{}
+	if trimmed := bytes.TrimSpace(respBody); len(trimmed) > 0 {
+		if err := json.Unmarshal(trimmed, res); err != nil {
+			return nil, fmt.Errorf("decode policy result response: %w", err)
+		}
+	}
+	return res, nil
+}
+
+// VerifyPlanOptions configures a pre-apply plan verification check against POST /api/v1/verify.
+type VerifyPlanOptions struct {
+	ServerURL         string
+	BearerToken       string
+	AuthType          string
+	Repo              string
+	PRNumber          int
+	Project           string
+	CommitSHA         string
+	ChangesHash       string
+	BundleChangesHash string
+	PlanDigest        string
+	TerraformVersion  string
+	CLIVersion        string
+	HasChanges        bool
+	Incomplete        bool
+	RequireDigest     bool
+	StrictConflicts   bool
+	AllowConflicts    bool
+	HTTPClient        *http.Client
+}
+
+// VerifyCheck records one gate evaluated by POST /api/v1/verify.
+type VerifyCheck struct {
+	Name    string `json:"name"`
+	Status  string `json:"status"`
+	Message string `json:"message"`
+}
+
+// PolicyCheckStatus describes one evaluated policy set returned by POST /api/v1/verify.
+type PolicyCheckStatus struct {
+	Project   string          `json:"project"`
+	PolicySet string          `json:"policy_set"`
+	Status    string          `json:"status"`
+	Mandatory bool            `json:"mandatory"`
+	Owner     string          `json:"owner,omitempty"`
+	Summary   string          `json:"summary,omitempty"`
+	Findings  []PolicyFinding `json:"findings,omitempty"`
+}
+
+// ProjectConflict describes a competing unmerged PR touching the same project.
+type ProjectConflict struct {
+	Repo       string `json:"repo"`
+	PRNumber   int    `json:"pr_number"`
+	Project    string `json:"project"`
+	State      string `json:"state"`
+	Merged     bool   `json:"merged"`
+	Author     string `json:"author,omitempty"`
+	CommitSHA  string `json:"commit_sha,omitempty"`
+	Approved   bool   `json:"approved,omitempty"`
+	HasChanges bool   `json:"has_changes,omitempty"`
+}
+
+// VerifyPlanResult holds the structured verdict from POST /api/v1/verify.
+type VerifyPlanResult struct {
+	Allowed      bool                `json:"allowed"`
+	Repo         string              `json:"repo"`
+	PRNumber     int                 `json:"pr_number"`
+	Project      string              `json:"project"`
+	ReviewID     string              `json:"review_id,omitempty"`
+	ApprovedBy   []string            `json:"approved_by,omitempty"`
+	Checks       []VerifyCheck       `json:"checks"`
+	Reasons      []string            `json:"reasons,omitempty"`
+	Warnings     []string            `json:"warnings,omitempty"`
+	PolicyChecks []PolicyCheckStatus `json:"policy_checks,omitempty"`
+	Conflicts    []ProjectConflict   `json:"conflicts,omitempty"`
+}
+
+// VerifyPlan posts a scrubbed plan fingerprint to POST {ServerURL}/api/v1/verify.
+func VerifyPlan(ctx context.Context, opts VerifyPlanOptions) (*VerifyPlanResult, error) {
+	serverURL := strings.TrimRight(strings.TrimSpace(opts.ServerURL), "/")
+	if serverURL == "" {
+		return nil, errors.New("server URL is required")
+	}
+	body := struct {
+		Repo              string `json:"repo,omitempty"`
+		PRNumber          int    `json:"pr_number"`
+		Project           string `json:"project"`
+		CommitSHA         string `json:"commit_sha,omitempty"`
+		ChangesHash       string `json:"changes_hash,omitempty"`
+		BundleChangesHash string `json:"bundle_changes_hash,omitempty"`
+		PlanDigest        string `json:"plan_digest,omitempty"`
+		TerraformVersion  string `json:"terraform_version,omitempty"`
+		CLIVersion        string `json:"cli_version,omitempty"`
+		HasChanges        bool   `json:"has_changes"`
+		Incomplete        bool   `json:"incomplete,omitempty"`
+		RequireDigest     bool   `json:"require_digest,omitempty"`
+		StrictConflicts   bool   `json:"strict_conflicts,omitempty"`
+		AllowConflicts    bool   `json:"allow_conflicts,omitempty"`
+	}{
+		Repo:              opts.Repo,
+		PRNumber:          opts.PRNumber,
+		Project:           opts.Project,
+		CommitSHA:         opts.CommitSHA,
+		ChangesHash:       opts.ChangesHash,
+		BundleChangesHash: opts.BundleChangesHash,
+		PlanDigest:        opts.PlanDigest,
+		TerraformVersion:  opts.TerraformVersion,
+		CLIVersion:        opts.CLIVersion,
+		HasChanges:        opts.HasChanges,
+		Incomplete:        opts.Incomplete,
+		RequireDigest:     opts.RequireDigest,
+		StrictConflicts:   opts.StrictConflicts,
+		AllowConflicts:    opts.AllowConflicts,
+	}
+	payload, err := json.Marshal(body)
+	if err != nil {
+		return nil, fmt.Errorf("marshal verify request: %w", err)
+	}
+
+	endpoint := serverURL + "/api/v1/verify"
+	client := opts.HTTPClient
+	if client == nil {
+		client = &http.Client{Timeout: defaultHTTPTimeout}
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(payload))
+	if err != nil {
+		return nil, fmt.Errorf("build verify request: %w", err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set("User-Agent", userAgent)
+	if strings.TrimSpace(opts.BearerToken) != "" {
+		req.Header.Set("Authorization", "Bearer "+opts.BearerToken)
+	}
+	if strings.TrimSpace(opts.AuthType) != "" {
+		req.Header.Set("X-Lutine-Auth-Type", opts.AuthType)
+	}
+
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("POST %s: %w", endpoint, err)
+	}
+	defer resp.Body.Close()
+	respBody, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return nil, fmt.Errorf("read verify response: %w", err)
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, fmt.Errorf("verify plan at %s failed with status %d: %s",
+			endpoint, resp.StatusCode, truncateErrorBody(respBody))
+	}
+	res := &VerifyPlanResult{}
+	if err := json.Unmarshal(bytes.TrimSpace(respBody), res); err != nil {
+		return nil, fmt.Errorf("decode verify response: %w", err)
+	}
+	return res, nil
+}
+
 func setGitHubHeaders(req *http.Request, token string) {
 	req.Header.Set("Accept", "application/vnd.github+json")
 	req.Header.Set("Authorization", "Bearer "+token)
