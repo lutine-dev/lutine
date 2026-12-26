@@ -5,6 +5,9 @@
 # flags commit skew and OpenTofu/Terraform version mismatches, and posts ONE sticky PR comment
 # and Check Run per pull request.
 #
+# Atlantis still posts its own comment with the apply commands. Install `lutine.tmpl` (step 3 of the
+# README), so that the last plan step below replaces the raw plan in that comment with a link.
+#
 # Required environment variables on the Atlantis container:
 #   LUTINE_SERVER_URL      e.g. https://lutine.internal.example.com
 #   LUTINE_TOKEN           repository-scoped ingest token (`lutine-server token create --repo owner/name`)
@@ -65,6 +68,12 @@ workflows:
         #       --conftest-json /tmp/conftest.json \
         #       --exit-code "${rc}"
         #     rm -f /tmp/plan.json /tmp/conftest.json
+        # Keep this step last. With `lutine.tmpl` installed, the Atlantis comment shows this link
+        # instead of the raw plan, where secrets that are not marked as sensitive are readable.
+        - run: |
+            printf '%s\n' '<!-- LUTINE_START -->' \
+              "[Open the review](${LUTINE_SERVER_URL}/r/${BASE_REPO_OWNER}/${BASE_REPO_NAME}/pull/${PULL_NUM})" \
+              '<!-- LUTINE_END -->'
     apply:
       steps:
         # Pre-apply integrity check: verifies the exact saved plan matches the approved

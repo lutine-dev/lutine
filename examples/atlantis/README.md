@@ -74,6 +74,7 @@ When a PR changes 10–50 Atlantis projects at once, standalone Atlantis comment
 1. Create a repository-scoped ingest token on your Lutine server (`lutine-server token create --repo owner/name --name atlantis`) and set `LUTINE_SERVER_URL` and `LUTINE_TOKEN` in the Atlantis pod environment.
 2. Optionally set `LUTINE_PLAN_DIGEST_KEY` (at least 16 bytes) so each uploaded `scrubbed-plan.v1` artifact carries a keyed `hmac-sha256:` plan digest.
 3. Mount [repos-server.yaml](repos-server.yaml) as `--repo-config=/etc/atlantis/repos.yaml`.
+4. Install `lutine.tmpl` as in [step 3](#3-show-only-the-review-in-plan-comments). Atlantis still posts its own comment with the apply commands, and the last plan step of the workflow puts a link to the review there in place of each plan. Without the template or that step, the comment contains the raw plan. [What still shows raw plan text](#what-still-shows-raw-plan-text) applies here too.
 
 Each Atlantis project scrubs its own plan locally inside the pod and calls `lutine push --aggregate --project "${PROJECT_NAME:-${REPO_REL_DIR}/${WORKSPACE}}"`. The server stores each project row immediately, debounces parallel plan bursts, merges all sibling projects into one deduplicated review, flags commit-SHA skew (after targeted re-plans) and OpenTofu/Terraform version mismatches, and posts a single GitHub comment and Check Run.
 
