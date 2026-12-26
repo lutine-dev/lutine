@@ -12,7 +12,7 @@ Add two `COPY` lines to your custom Atlantis `Dockerfile`, with [lutine.tmpl](lu
 FROM ghcr.io/runatlantis/atlantis:v0.31.0@sha256:f9e0b6ff14b1313b169e4ca128a578fc719745f61114e468afab0d4cbcda575e
 
 # Copy the static lutine binary into PATH
-COPY --from=ghcr.io/lutine-dev/lutine:0.1.7@sha256:abec7393cc0c1a1f9cdef552b49f89f82dbc0df0b5e93dbce3d15c4ebe47a4be /lutine /usr/local/bin/lutine
+COPY --from=ghcr.io/lutine-dev/lutine:0.1.8@sha256:69ff0bd8485b937cdfc52ef852624c258b2aee52597b6011f182ccef785b305e /lutine /usr/local/bin/lutine
 
 # Show the review instead of the raw plan in PR comments (step 3)
 COPY lutine.tmpl /etc/atlantis/templates/lutine.tmpl
