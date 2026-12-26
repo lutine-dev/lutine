@@ -530,6 +530,7 @@ func runPush(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	registerBuildFlags(fs, &bf)
 
 	serverURL := fs.String("server", "", "Lutine review server base URL (default: LUTINE_SERVER_URL env)")
+	allowInsecureHTTP := fs.Bool("allow-insecure-http", false, "Allow plain http:// for non-loopback --server URLs (or set LUTINE_ALLOW_INSECURE_HTTP=1)")
 	token := fs.String("token", "", "Static bearer token for server auth (default: LUTINE_TOKEN env)")
 	useOIDC := fs.Bool("oidc", false, "Authenticate via GitHub Actions OIDC (ACTIONS_ID_TOKEN_REQUEST_URL/TOKEN)")
 	oidcAudience := fs.String("oidc-audience", "", "OIDC token audience (defaults to --server)")
@@ -544,12 +545,9 @@ func runPush(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 		return err
 	}
 
-	srv := strings.TrimSpace(*serverURL)
-	if srv == "" {
-		srv = strings.TrimSpace(os.Getenv("LUTINE_SERVER_URL"))
-	}
-	if srv == "" {
-		return fmt.Errorf("--server (or LUTINE_SERVER_URL) is required")
+	srv, err := resolveServerURL(*serverURL, *allowInsecureHTTP)
+	if err != nil {
+		return err
 	}
 
 	if !*aggregate {

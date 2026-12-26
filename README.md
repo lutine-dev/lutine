@@ -254,17 +254,17 @@ plans: |
 
 | Value | Comment |
 | --- | --- |
-| `auto` (default) | Posted, unless this run pushed to a review server (`push-url`) that posts its own comment for the review |
+| `auto` (default) | Posted, unless this run pushed to a review server (`push-url`) that confirms `reports_to_github: true` |
 | `true` | Always posted, so with such a server the pull request has two comments |
-| `false` | Never posted |
+| `false` | Never posted (recommended with `push-url` when you want only the review server to post comments, even if the server's GitHub check times out) |
 
-Any other value fails the step. The log says why a comment was skipped. A comment that the action posted earlier stays on the pull request and is no longer updated, so delete it once the server has taken over.
+Any other value fails the step. The log says why a comment was skipped. Note that the Action still writes Markdown output to `$GITHUB_STEP_SUMMARY` and stdout unless `format` is changed. A comment that the action posted earlier stays on the pull request and is no longer updated, so delete it once the server has taken over.
 
 ### Pinning and verifying
 
 Lutine runs next to your raw plan JSON, so pin it to something that cannot move:
 
-- **GitHub Action:** use the full commit SHA, `uses: lutine-dev/lutine@<sha> # vX.Y.Z`. Pinned this way, the action builds `lutine` from that exact commit. If you also set `version:`, it downloads that release instead and checks it against the release's own `checksums.txt`. That release must be at least as new as the pinned action.
+- **GitHub Action:** use the full commit SHA, `uses: lutine-dev/lutine@<sha> # vX.Y.Z`. Pinned this way, the action builds `lutine` from that exact commit and ignores any preinstalled `lutine` binary on `PATH`. If you also set `version:` (or pin a semver tag `@vX.Y.Z`), it downloads that release instead and verifies it against the release's `checksums.txt` (reusing a preinstalled `lutine` on `PATH` only if its version matches exactly). That release must be at least as new as the pinned action.
 - **Release archives and container image:** releases after `v0.1.0` carry signed build provenance. Verify it with `gh attestation verify <archive> --repo lutine-dev/lutine`, or `gh attestation verify oci://ghcr.io/lutine-dev/lutine:<version> --repo lutine-dev/lutine`.
 
 ## Documentation & Community
@@ -278,4 +278,4 @@ Lutine runs next to your raw plan JSON, so pin it to something that cannot move:
 
 This CLI (`lutine-dev/lutine`) is licensed under the [Apache License 2.0](LICENSE).
 
-The companion review server (`lutine-dev/server`, in development) is distributed separately under a commercial license, with a free hosted tier for small teams and public repositories alongside commercial Hosted and self-hosted (BYOC) plans.
+The companion review server (`lutine-dev/server`) is distributed separately under a commercial license for self-hosted (BYOC) deployments (free for up to 3 active human PR authors, with a 30-day evaluation for larger teams; a hosted version is planned).

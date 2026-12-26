@@ -966,4 +966,67 @@ func TestCompositeActionDetectReleaseBinaryDownload(t *testing.T) {
 			t.Fatalf("expected need_build=true for untagged ref, got %+v", outputs)
 		}
 	})
+
+	t.Run("commit SHA ref ignores preinstalled lutine on PATH and builds from source", func(t *testing.T) {
+		serveTampered = false
+		fakeDir := t.TempDir()
+		fakeBin := filepath.Join(fakeDir, "lutine")
+		if err := os.WriteFile(fakeBin, []byte("#!/usr/bin/env bash\necho 'lutine 0.0.1'\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		code, outputs, stdout, stderr := runActionDetectStep(t, script, map[string]string{
+			"ACTION_REF": "d6366ac0123456789abcdef0123456789abcdef0",
+			"PATH":       fakeDir + ":" + os.Getenv("PATH"),
+		})
+		if code != 0 {
+			t.Fatalf("detect exited %d (stderr: %s)", code, stderr)
+		}
+		if outputs["need_build"] != "true" || outputs["bin"] != "" {
+			t.Fatalf("SHA pin must build from source and ignore PATH binary, got %+v (stdout=%s)", outputs, stdout)
+		}
+	})
+
+	t.Run("version pin ignores older preinstalled lutine on PATH and downloads verified release", func(t *testing.T) {
+		serveTampered = false
+		fakeDir := t.TempDir()
+		fakeBin := filepath.Join(fakeDir, "lutine")
+		if err := os.WriteFile(fakeBin, []byte("#!/usr/bin/env bash\necho 'lutine 0.0.9'\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		code, outputs, stdout, stderr := runActionDetectStep(t, script, map[string]string{
+			"ACTION_REF":              "d6366ac0123456789abcdef0123456789abcdef0",
+			"INPUT_VERSION":           "0.1.0",
+			"LUTINE_RELEASE_BASE_URL": srv.URL,
+			"PATH":                    fakeDir + ":" + os.Getenv("PATH"),
+		})
+		if code != 0 {
+			t.Fatalf("detect exited %d (stderr: %s)", code, stderr)
+		}
+		if outputs["need_build"] != "false" || outputs["bin"] == "" || outputs["bin"] == fakeBin {
+			t.Fatalf("expected freshly downloaded binary instead of older PATH binary, got %+v (stdout=%s)", outputs, stdout)
+		}
+		if !strings.Contains(stdout, "Ignoring preinstalled lutine") {
+			t.Errorf("expected explicit log about ignoring mismatched PATH binary, got:\n%s", stdout)
+		}
+	})
+
+	t.Run("version pin reuses matching preinstalled lutine on PATH", func(t *testing.T) {
+		serveTampered = false
+		fakeDir := t.TempDir()
+		fakeBin := filepath.Join(fakeDir, "lutine")
+		if err := os.WriteFile(fakeBin, []byte("#!/usr/bin/env bash\necho 'lutine 0.1.0'\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		code, outputs, stdout, stderr := runActionDetectStep(t, script, map[string]string{
+			"ACTION_REF":    "v0.1.0",
+			"INPUT_VERSION": "0.1.0",
+			"PATH":          fakeDir + ":" + os.Getenv("PATH"),
+		})
+		if code != 0 {
+			t.Fatalf("detect exited %d (stderr: %s)", code, stderr)
+		}
+		if outputs["need_build"] != "false" || outputs["bin"] != fakeBin {
+			t.Fatalf("expected matching PATH binary %q to be reused, got %+v (stdout=%s)", fakeBin, outputs, stdout)
+		}
+	})
 }

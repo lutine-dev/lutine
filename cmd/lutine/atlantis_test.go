@@ -69,6 +69,14 @@ type atlantisServer struct {
 	allowed  bool
 }
 
+func (s *atlantisServer) snapshot() []map[string]any {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]map[string]any, len(s.requests))
+	copy(out, s.requests)
+	return out
+}
+
 func newAtlantisServer(t *testing.T, meet map[string]int) *atlantisServer {
 	s := &atlantisServer{verify: 200, allowed: true}
 	arrived := map[string]*sync.WaitGroup{}
@@ -190,7 +198,7 @@ func TestAtlantisJobsDoNotShareFiles(t *testing.T) {
 				t.Errorf("%s applied %q", j.project, got)
 			}
 			seen := map[string]int{}
-			for _, r := range srv.requests {
+			for _, r := range srv.snapshot() {
 				if r["project"] == j.project {
 					seen[fmt.Sprint(r["path"])]++
 					if r["changes_hash"] != j.hash {
@@ -218,7 +226,7 @@ func TestAtlantisJobsDoNotShareFiles(t *testing.T) {
 		}
 		for _, j := range jobs {
 			found := false
-			for _, r := range srv.requests {
+			for _, r := range srv.snapshot() {
 				if r["project"] == j.project {
 					found = true
 					if raw, _ := json.Marshal(r["findings"]); r["changes_hash"] != j.hash || !strings.Contains(string(raw), "saw app-"+j.project) {
@@ -234,21 +242,50 @@ func TestAtlantisJobsDoNotShareFiles(t *testing.T) {
 	})
 }
 
+func TestAtlantisExamplesLockOverridesAndConfig(t *testing.T) {
+	for _, name := range []string{"repos.yaml", "repos-server.yaml"} {
+		raw, err := os.ReadFile(filepath.Join("..", "..", "examples", "atlantis", name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var doc struct {
+			Repos []struct {
+				AllowedOverrides []string `yaml:"allowed_overrides"`
+			} `yaml:"repos"`
+		}
+		if err := yaml.Unmarshal(raw, &doc); err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if len(doc.Repos) == 0 {
+			t.Fatalf("%s: expected at least one repo rule", name)
+		}
+		for _, r := range doc.Repos {
+			if len(r.AllowedOverrides) != 0 {
+				t.Errorf("%s: allowed_overrides must be empty, got %v", name, r.AllowedOverrides)
+			}
+		}
+		if name == "repos.yaml" && !strings.Contains(string(raw), "--config /etc/atlantis/.lutine.yaml") {
+			t.Errorf("%s: expected external --config path outside PR checkout", name)
+		}
+	}
+}
+
 func TestAtlantisApplyEndsWithTheRightExitCode(t *testing.T) {
 	_, apply := atlantisSteps(t)
 	for name, c := range map[string]struct {
-		verify  int
-		allowed bool
-		env     []string
-		exit    int
-		applied bool
-		status  string // of the last event
+		verify      int
+		allowed     bool
+		env         []string
+		exit        int
+		applied     bool
+		status      string // of the last event
+		wantSummary string
 	}{
-		"blocked":           {200, false, nil, 2, false, "refused"},
-		"server error":      {500, false, nil, 1, false, "refused"},
-		"unreadable plan":   {200, true, []string{"SHOW_EXIT=4"}, 4, false, ""},
-		"apply fails":       {200, true, []string{"APPLY_EXIT=3"}, 3, true, "failed_clean"},
-		"apply is canceled": {200, true, []string{"APPLY_SLEEP=2"}, 143, true, "succeeded"},
+		"blocked":           {200, false, nil, 2, false, "refused", "no approval"},
+		"server error":      {500, false, nil, 1, false, "", ""},
+		"unreadable plan":   {200, true, []string{"SHOW_EXIT=4"}, 4, false, "", ""},
+		"apply fails":       {200, true, []string{"APPLY_EXIT=3"}, 3, true, "failed_clean", ""},
+		"apply is canceled": {200, true, []string{"APPLY_SLEEP=2"}, 143, true, "succeeded", ""},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -272,13 +309,18 @@ func TestAtlantisApplyEndsWithTheRightExitCode(t *testing.T) {
 				t.Errorf("applied: %t", got)
 			}
 			status := ""
-			for _, r := range srv.requests {
+			summary := ""
+			for _, r := range srv.snapshot() {
 				if r["path"] == "apply-events" {
 					status = fmt.Sprint(r["status"])
+					summary = fmt.Sprint(r["summary"])
 				}
 			}
 			if status != c.status {
 				t.Errorf("last event %q, want %q\n%s", status, c.status, j.out.String())
+			}
+			if c.wantSummary != "" && !strings.Contains(summary, c.wantSummary) {
+				t.Errorf("refusal summary %q does not contain %q", summary, c.wantSummary)
 			}
 			wantEmpty(t, tmp)
 		})
