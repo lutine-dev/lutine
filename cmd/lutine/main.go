@@ -107,6 +107,7 @@ Examples:
   lutine render --github-comment --repo org/infra --pr 42 --fail-on high scrubbed-plans/*.scrubbed.json
   lutine render --bundle bundle.v1.json --format html --out preview.html
   lutine push --server https://review.example.com --oidc --repo org/infra --pr 42 testdata/*.json
+  tofu show -json plan.tfplan | lutine push --aggregate --server https://review.example.com --project prod-eu --repo org/infra --pr 42 --commit "$HEAD_COMMIT"
 `)
 }
 
@@ -524,6 +525,11 @@ func runPush(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	useOIDC := fs.Bool("oidc", false, "Authenticate via GitHub Actions OIDC (ACTIONS_ID_TOKEN_REQUEST_URL/TOKEN)")
 	oidcAudience := fs.String("oidc-audience", "", "OIDC token audience (defaults to --server)")
 	bundlePath := fs.String("bundle", "", "Push a prebuilt, trusted scrubbed bundle.v1.json (validated before upload; incompatible with raw-plan flags)")
+	aggregate := fs.Bool("aggregate", false, "Upload a single scrubbed-plan.v1 project artifact to POST /api/v1/plans for server-side multi-project PR aggregation")
+	region := fs.String("region", "", "Optional region override (requires --aggregate)")
+	environment := fs.String("env", "", "Optional environment override (requires --aggregate)")
+	var expectedProjects stringSlice
+	fs.Var(&expectedProjects, "expected-projects", "Optional comma-separated or repeatable full PR project list for server-side pruning (requires --aggregate)")
 
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -537,6 +543,41 @@ func runPush(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 		return fmt.Errorf("--server (or LUTINE_SERVER_URL) is required")
 	}
 
+	if !*aggregate {
+		if strings.TrimSpace(*region) != "" || strings.TrimSpace(*environment) != "" || len(expectedProjects) > 0 {
+			return fmt.Errorf("--region, --env, and --expected-projects require --aggregate")
+		}
+	}
+
+	ctx := context.Background()
+	resolveAuth := func() (string, string, error) {
+		bearer := strings.TrimSpace(*token)
+		if *useOIDC {
+			reqURL := strings.TrimSpace(os.Getenv("ACTIONS_ID_TOKEN_REQUEST_URL"))
+			reqToken := strings.TrimSpace(os.Getenv("ACTIONS_ID_TOKEN_REQUEST_TOKEN"))
+			aud := strings.TrimSpace(*oidcAudience)
+			if aud == "" {
+				aud = srv
+			}
+			jwt, err := github.FetchGitHubOIDCToken(ctx, reqURL, reqToken, aud, nil)
+			if err != nil {
+				return "", "", fmt.Errorf("fetch OIDC token: %w", err)
+			}
+			return jwt, "oidc", nil
+		}
+		if bearer == "" {
+			bearer = strings.TrimSpace(os.Getenv("LUTINE_TOKEN"))
+		}
+		if bearer != "" {
+			return bearer, "token", nil
+		}
+		return "", "", nil
+	}
+
+	if *aggregate {
+		return runPushAggregate(ctx, fs, &bf, srv, *bundlePath, *region, *environment, expectedProjects, *useOIDC, resolveAuth, stdin, stdout)
+	}
+
 	b, cfg, err := loadBundle(fs, &bf, *bundlePath, stdin)
 	if err != nil {
 		return err
@@ -547,29 +588,9 @@ func runPush(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 		return err
 	}
 
-	ctx := context.Background()
-	bearer := strings.TrimSpace(*token)
-	authType := ""
-	if *useOIDC {
-		reqURL := strings.TrimSpace(os.Getenv("ACTIONS_ID_TOKEN_REQUEST_URL"))
-		reqToken := strings.TrimSpace(os.Getenv("ACTIONS_ID_TOKEN_REQUEST_TOKEN"))
-		aud := strings.TrimSpace(*oidcAudience)
-		if aud == "" {
-			aud = srv
-		}
-		jwt, err := github.FetchGitHubOIDCToken(ctx, reqURL, reqToken, aud, nil)
-		if err != nil {
-			return fmt.Errorf("fetch OIDC token: %w", err)
-		}
-		bearer = jwt
-		authType = "oidc"
-	} else {
-		if bearer == "" {
-			bearer = strings.TrimSpace(os.Getenv("LUTINE_TOKEN"))
-		}
-		if bearer != "" {
-			authType = "token"
-		}
+	bearer, authType, err := resolveAuth()
+	if err != nil {
+		return err
 	}
 
 	res, err := github.PushBundle(ctx, github.PushOptions{
@@ -592,6 +613,189 @@ func runPush(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 		return &exitError{
 			code: 2,
 			msg:  fmt.Sprintf("risk gate triggered: max_risk=%s >= fail_on=%s", b.Summary.MaxRisk, failThreshold),
+		}
+	}
+	return nil
+}
+
+func runPushAggregate(
+	ctx context.Context,
+	fs *flag.FlagSet,
+	bf *buildPlanFlags,
+	srv, bundlePath, region, environment string,
+	expectedRaw stringSlice,
+	useOIDC bool,
+	resolveAuth func() (string, string, error),
+	stdin io.Reader,
+	stdout io.Writer,
+) error {
+	if bundlePath != "" {
+		return fmt.Errorf("--aggregate cannot be combined with --bundle")
+	}
+	if bf.prNum < 0 {
+		return fmt.Errorf("--pr must not be negative")
+	}
+	if bf.prNum == 0 && !useOIDC {
+		return fmt.Errorf("--aggregate requires --pr > 0 (or --oidc on a pull_request workflow)")
+	}
+
+	cfg, err := config.LoadOptional(bf.configPath)
+	if err != nil {
+		return err
+	}
+	failThreshold, err := resolveFailOn(bf.failOn, cfg)
+	if err != nil {
+		return err
+	}
+	planDigestKey, err := loadPlanDigestKey(bf.planDigestKeyFile)
+	if err != nil {
+		return err
+	}
+
+	specs := make([]planSpec, 0, len(bf.planFlags)+fs.NArg())
+	for _, rawSpec := range bf.planFlags {
+		sp, err := parsePlanFlag(rawSpec)
+		if err != nil {
+			return err
+		}
+		specs = append(specs, sp)
+	}
+	for _, pth := range fs.Args() {
+		specs = append(specs, planSpec{path: pth})
+	}
+	if len(specs) == 0 {
+		specs = []planSpec{{path: "-"}}
+	}
+	if len(specs) > 1 {
+		return fmt.Errorf("--aggregate accepts a single plan input (%d given)", len(specs))
+	}
+
+	sp := specs[0]
+	projectFlag := strings.TrimSpace(bf.projectName)
+	if projectFlag != "" && sp.explicitName != "" {
+		return fmt.Errorf("--project cannot be combined with explicit --plan name=path (%q)", sp.explicitName+"="+sp.path)
+	}
+
+	var raw []byte
+	if sp.path == "-" {
+		raw, err = io.ReadAll(stdin)
+		if err != nil {
+			return fmt.Errorf("read stdin: %w", err)
+		}
+	} else {
+		raw, err = os.ReadFile(sp.path)
+		if err != nil {
+			return fmt.Errorf("open plan %s: %w", sp.path, err)
+		}
+	}
+
+	var art *scrub.Artifact
+	parsedArt, isArtifact, err := scrub.ParseArtifact(raw)
+	if err != nil {
+		return fmt.Errorf("load %s: %w", sp.path, err)
+	}
+	if isArtifact {
+		art = parsedArt
+		if bf.paranoid && !art.Paranoid {
+			upgraded := scrub.ApplyParanoid(&scrub.ScrubbedPlan{Plan: art.Plan, Report: art.Report})
+			art.Plan = upgraded.Plan
+			art.Report = upgraded.Report
+			art.Paranoid = true
+		}
+		if art.RawBytes == 0 {
+			art.RawBytes = len(raw)
+		}
+	} else {
+		p, rawBytes, err := plan.LoadReader(bytes.NewReader(raw))
+		if err != nil {
+			return err
+		}
+		opts := scrub.Options{Paranoid: bf.paranoid}
+		scrubbed := scrub.Plan(p, opts)
+		art = scrub.NewArtifact("", "", "", rawBytes, opts, scrubbed)
+		if len(planDigestKey) > 0 {
+			art.PlanDigest, err = bundle.KeyedDigestBytes(planDigestKey, raw)
+			if err != nil {
+				return err
+			}
+		}
+	}
+
+	name := sp.explicitName
+	if name == "" && projectFlag != "" {
+		name = projectFlag
+	}
+	if name == "" {
+		name = strings.TrimSpace(art.Project)
+	}
+	if name == "" && sp.path != "-" {
+		name = projectNameFromPath(sp.path)
+	}
+	if name == "" {
+		return fmt.Errorf("--project is required when reading a raw plan from stdin with --aggregate")
+	}
+	art.Project = name
+	if r := strings.TrimSpace(region); r != "" {
+		art.Region = r
+	}
+	if e := strings.TrimSpace(environment); e != "" {
+		art.Environment = e
+	}
+
+	var expected []string
+	for _, item := range expectedRaw {
+		for _, part := range strings.Split(item, ",") {
+			if trimmed := strings.TrimSpace(part); trimmed != "" {
+				expected = append(expected, trimmed)
+			}
+		}
+	}
+
+	bearer, authType, err := resolveAuth()
+	if err != nil {
+		return err
+	}
+
+	prCtx := bundle.Context{
+		Repo:      strings.TrimSpace(bf.repo),
+		PRNumber:  bf.prNum,
+		CommitSHA: strings.TrimSpace(bf.commitSHA),
+		Author:    strings.TrimSpace(bf.author),
+		Runner:    strings.TrimSpace(bf.runner),
+	}
+	res, err := github.PushPlan(ctx, github.PushPlanOptions{
+		ServerURL:        srv,
+		BearerToken:      bearer,
+		AuthType:         authType,
+		Context:          prCtx,
+		ExpectedProjects: expected,
+		Artifact:         art,
+	})
+	if err != nil {
+		return err
+	}
+
+	outBytes, err := json.MarshalIndent(res, "", "  ")
+	if err != nil {
+		return err
+	}
+	_, _ = io.WriteString(stdout, string(outBytes)+"\n")
+
+	if failThreshold != "" {
+		b := dedup.BuildWithConfig([]dedup.ProjectInput{{
+			Name:        art.Project,
+			Region:      art.Region,
+			Environment: art.Environment,
+			Scrubbed:    &scrub.ScrubbedPlan{Plan: art.Plan, Report: art.Report},
+			RawBytes:    art.RawBytes,
+			PlanDigest:  art.PlanDigest,
+			Paranoid:    art.Paranoid,
+		}}, prCtx, cfg)
+		if risk.Rank(b.Summary.MaxRisk) >= risk.Rank(failThreshold) {
+			return &exitError{
+				code: 2,
+				msg:  fmt.Sprintf("risk gate triggered: max_risk=%s >= fail_on=%s", b.Summary.MaxRisk, failThreshold),
+			}
 		}
 	}
 	return nil

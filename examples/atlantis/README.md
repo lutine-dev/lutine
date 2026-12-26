@@ -2,7 +2,7 @@
 
 `lutine` works alongside your existing Atlantis deployment with **zero fork** and **zero runner migration**. Atlantis continues to own locking, credentials, `init`/`plan`, and `apply`, while `lutine` runs locally inside the Atlantis pod to scrub secrets, semantically diff embedded JSON/HCL/YAML blobs, score risk, and emit a compact Markdown review block.
 
-Atlantis runs the workflow once per project, so each review covers one project. Grouping the same change across projects and the `multi-region-prod-change` rule need every plan in one `lutine render` run, so neither can fire in this flow. If you need them, collect the plans in CI as in the [GitHub Actions example](../github-actions/terraform-plan-review.yml).
+Atlantis runs the workflow once per project, so standalone `lutine render` reviews one project at a time. To aggregate all projects of a pull request into **one** deduplicated review (cross-project/multi-region grouping, `multi-region-prod-change`, commit-skew & CLI version mismatch warnings, and one GitHub comment + Check Run), use the Lutine Server workflow in [repos-server.yaml](repos-server.yaml) below. For CI fan-in without a server, see the [GitHub Actions example](../github-actions/terraform-plan-review.yml).
 
 ## 1. Bundle `lutine` into your Atlantis Image
 
@@ -67,7 +67,17 @@ This gives up what the built-in step does: selecting the workspace, passing on a
 
 To customize environment/region matching, resource risk overrides and the `fail_on` threshold, mount a [`.lutine.yaml`](../.lutine.yaml) file next to `repos.yaml` and add `--config /etc/atlantis/.lutine.yaml` to the `lutine render` step. Pull requests cannot change that copy. Without `--config`, `lutine` only looks in the directory it runs in, which in Atlantis is the project directory and not the repository root.
 
-## 5. Test Locally
+## 5. Multi-Project PR Aggregation with Lutine Server
+
+When a PR changes 10–50 Atlantis projects at once, standalone Atlantis comments still post per project. Use [repos-server.yaml](repos-server.yaml) instead to aggregate sibling projects into one PR review:
+
+1. Create a repository-scoped ingest token on your Lutine server (`lutine-server token create --repo owner/name --name atlantis`) and set `LUTINE_SERVER_URL` and `LUTINE_TOKEN` in the Atlantis pod environment.
+2. Optionally set `LUTINE_PLAN_DIGEST_KEY` (at least 16 bytes) so each uploaded `scrubbed-plan.v1` artifact carries a keyed `hmac-sha256:` plan digest.
+3. Mount [repos-server.yaml](repos-server.yaml) as `--repo-config=/etc/atlantis/repos.yaml`.
+
+Each Atlantis project scrubs its own plan locally inside the pod and calls `lutine push --aggregate --project "${PROJECT_NAME:-${REPO_REL_DIR}/${WORKSPACE}}"`. The server stores each project row immediately, debounces parallel plan bursts, merges all sibling projects into one deduplicated review, flags commit-SHA skew (after targeted re-plans) and OpenTofu/Terraform version mismatches, and posts a single GitHub comment and Check Run.
+
+## 6. Test Locally
 
 Verify the exact Atlantis-marked output on sample plans before rolling out:
 
