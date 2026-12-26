@@ -355,6 +355,7 @@ func runReportApply(args []string, stdin io.Reader, stdout, stderr io.Writer) er
 	fs.SetOutput(stderr)
 
 	serverURL := fs.String("server", "", "Lutine review server base URL (default: LUTINE_SERVER_URL env)")
+	allowInsecureHTTP := fs.Bool("allow-insecure-http", false, "Allow plain http:// for non-loopback --server URLs (or set LUTINE_ALLOW_INSECURE_HTTP=1)")
 	token := fs.String("token", "", "Static bearer token for server auth (default: LUTINE_TOKEN env)")
 	useOIDC := fs.Bool("oidc", false, "Authenticate via GitHub Actions OIDC")
 	oidcAudience := fs.String("oidc-audience", "", "OIDC token audience (defaults to --server)")
@@ -391,12 +392,9 @@ func runReportApply(args []string, stdin io.Reader, stdout, stderr io.Writer) er
 		}
 	})
 
-	srv := strings.TrimSpace(*serverURL)
-	if srv == "" {
-		srv = strings.TrimSpace(os.Getenv("LUTINE_SERVER_URL"))
-	}
-	if srv == "" {
-		return fmt.Errorf("--server (or LUTINE_SERVER_URL) is required")
+	srv, err := resolveServerURL(*serverURL, *allowInsecureHTTP)
+	if err != nil {
+		return err
 	}
 	if *prNum <= 0 && !*useOIDC {
 		return fmt.Errorf("--pr > 0 is required (or use --oidc on a pull_request workflow)")

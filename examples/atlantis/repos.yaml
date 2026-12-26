@@ -1,13 +1,16 @@
 # Atlantis server-side repository configuration (`--repo-config=/etc/atlantis/repos.yaml`)
 # Zero-fork integration: runs `lutine` as the last plan step. It prints a compact, scrubbed, semantically diffed
 # review between `<!-- LUTINE_START -->` and `<!-- LUTINE_END -->`.
+#
+# Mount a trusted config file at `/etc/atlantis/.lutine.yaml` (start from `examples/.lutine.yaml`) so PR branches
+# cannot drop a `.lutine.yaml` in the project directory to downgrade risk scoring.
 
 repos:
   - id: /.*/
     workflow: lutine
-    allowed_overrides:
-      - workflow
-      - apply_requirements
+    # Keep workflow and apply_requirements locked so PR branches cannot commit an `atlantis.yaml`
+    # that switches workflows or clears apply requirements.
+    allowed_overrides: []
     apply_requirements:
       - approved
       - mergeable
@@ -21,8 +24,10 @@ workflows:
         # Convert the binary plan file to JSON in memory and pipe directly to lutine.
         # Raw plan JSON never leaves the Atlantis runner; secrets are masked before printing.
         # Replace `tofu` with `terraform` unless Atlantis itself plans with OpenTofu (`--tf-distribution=opentofu`).
+        # Passing `--config` outside the PR checkout prevents PR-branch `.lutine.yaml` overrides.
         - run: |
             tofu show -json "$PLANFILE" | lutine render \
+              --config /etc/atlantis/.lutine.yaml \
               --project "${PROJECT_NAME:-$REPO_REL_DIR}" \
               --repo "${BASE_REPO_OWNER}/${BASE_REPO_NAME}" \
               --pr "${PULL_NUM}" \

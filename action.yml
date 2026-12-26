@@ -33,8 +33,9 @@ inputs:
   github-comment:
     description: |
       Post or update a sticky pull request comment with the Markdown review: 'auto', 'true' or 'false'.
-      'auto' posts it unless this run pushed to a review server (push-url) that posts its own comment for the review.
-      'true' always posts it and 'false' never does. A comment the action posted earlier stays on the pull request.
+      'auto' posts it unless this run pushed to a review server (push-url) that confirms reports_to_github=true.
+      Set 'false' for server-only comments (prevents an 'auto' fallback from posting a fuller CLI comment if the
+      server's GitHub check times out). 'true' always posts it. A comment the action posted earlier stays on the PR.
     required: false
     default: "auto"
   github-token:
@@ -70,7 +71,7 @@ inputs:
     required: false
     default: ""
   version:
-    description: "Optional release version to download (e.g. '0.1.0' or 'v0.1.0'). When empty, downloads the verified release binary for a tagged action ref (e.g. @v0.1.0), uses a preinstalled lutine binary, or builds from the action repository. The binary must be at least as new as the action."
+    description: "Optional release version to download (e.g. '0.1.0' or 'v0.1.0'). When empty, downloads the verified release binary for a tagged action ref (e.g. @v0.1.0), or builds from the action repository on a commit SHA or branch ref (ignoring any preinstalled lutine on PATH). A preinstalled binary is reused only when its version exactly matches the requested tag or version input."
     required: false
     default: ""
 
@@ -117,22 +118,20 @@ runs:
           TARGET_VERSION="${BASH_REMATCH[1]}"
         fi
 
-        # 1. Reuse a preinstalled lutine binary when untagged or already matching the target version.
-        if command -v lutine >/dev/null 2>&1; then
+        # 1. Reuse a preinstalled lutine binary ONLY when a target release version is resolved and matches exactly.
+        # On commit-SHA or branch pins (TARGET_VERSION empty), always build from ACTION_PATH so a stale binary on a
+        # self-hosted runner's PATH cannot silently replace the pinned action commit.
+        if [[ -n "${TARGET_VERSION}" ]] && command -v lutine >/dev/null 2>&1; then
           EXISTING_BIN="$(command -v lutine)"
-          if [[ -z "${TARGET_VERSION}" ]]; then
-            echo "bin=${EXISTING_BIN}" >> "$GITHUB_OUTPUT"
-            echo "need_build=false" >> "$GITHUB_OUTPUT"
-            echo "need_go=false" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
           EXISTING_VER="$("${EXISTING_BIN}" version 2>/dev/null | awk '{print $2}' | sed 's/^v//' || true)"
           if [[ "${EXISTING_VER}" == "${TARGET_VERSION}" ]]; then
+            echo "Using preinstalled lutine v${EXISTING_VER} at ${EXISTING_BIN}."
             echo "bin=${EXISTING_BIN}" >> "$GITHUB_OUTPUT"
             echo "need_build=false" >> "$GITHUB_OUTPUT"
             echo "need_go=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
+          echo "Ignoring preinstalled lutine (${EXISTING_VER:-unknown}) at ${EXISTING_BIN}; target version is v${TARGET_VERSION}."
         fi
 
         # 2. Download and SHA-256 verify the release binary when tagged or version-pinned.
@@ -192,6 +191,7 @@ runs:
           mv "${DL_DIR}/lutine" "${BIN_PATH}"
           chmod +x "${BIN_PATH}"
 
+          echo "Using verified release lutine v${TARGET_VERSION} (${BIN_PATH})."
           echo "${BIN_DIR}" >> "$GITHUB_PATH"
           echo "bin=${BIN_PATH}" >> "$GITHUB_OUTPUT"
           echo "need_build=false" >> "$GITHUB_OUTPUT"
@@ -200,6 +200,7 @@ runs:
         fi
 
         # 3. Untagged ref (e.g. @main, commit SHA, or local ./): build from the action repository.
+        echo "Building lutine from action source (ref=${ACTION_REF:-local})."
         echo "need_build=true" >> "$GITHUB_OUTPUT"
         if command -v go >/dev/null 2>&1; then
           echo "need_go=false" >> "$GITHUB_OUTPUT"

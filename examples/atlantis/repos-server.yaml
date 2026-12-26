@@ -9,17 +9,25 @@
 # README), so that the last plan step below replaces the raw plan in that comment with a link.
 #
 # Required environment variables on the Atlantis container:
-#   LUTINE_SERVER_URL      e.g. https://lutine.internal.example.com
+#   LUTINE_SERVER_URL      e.g. https://lutine.internal.example.com (or an in-cluster Service URL)
 #   LUTINE_TOKEN           repository-scoped ingest token (`lutine-server token create --repo owner/name`)
 # Optional:
-#   LUTINE_PLAN_DIGEST_KEY >=16-byte secret key for keyed HMAC-SHA256 plan_digest binding
+#   LUTINE_PUBLIC_URL          browser-reachable base URL for PR links when LUTINE_SERVER_URL is cluster-internal
+#   LUTINE_PLAN_DIGEST_KEY     >=16-byte secret key for keyed HMAC-SHA256 plan_digest binding
+#   LUTINE_ALLOW_INSECURE_HTTP set to 1 only if LUTINE_SERVER_URL uses plain http:// inside a private cluster
+#   LUTINE_PUSH_FAIL_OPEN      set to 1 to warn instead of failing `plan` when Lutine Server is unreachable
+#
+# Runner trust boundary: `LUTINE_TOKEN` and `LUTINE_PLAN_DIGEST_KEY` sit in the Atlantis process
+# environment where PR-controlled Terraform/OpenTofu code runs during `plan`. `lutine verify` catches
+# stale, replaced, and unapproved plans from authors acting in good faith; it does not stop a hostile
+# author who can execute arbitrary code inside the Atlantis pod.
 
 repos:
   - id: /.*/
     workflow: lutine-server
-    allowed_overrides:
-      - workflow
-      - apply_requirements
+    # Keep `workflow` and `apply_requirements` locked so PR branches cannot commit an `atlantis.yaml`
+    # that switches workflows or bypasses `lutine verify`, Conftest, or `lutine report-apply`.
+    allowed_overrides: []
     apply_requirements:
       - approved
       - mergeable
@@ -33,10 +41,12 @@ workflows:
         # Convert the binary plan file to JSON in memory, scrub locally inside the Atlantis pod,
         # and upload only the scrubbed-plan.v1 artifact to Lutine Server.
         # Replace `tofu` with `terraform` unless Atlantis plans with OpenTofu (`--tf-distribution=opentofu`).
+        # By default, an unreachable Lutine Server fails `plan`. Set LUTINE_PUSH_FAIL_OPEN=1 to log a
+        # visible warning and let `plan` finish instead (`apply` remains fail-closed either way).
         - run: |
             set -euo pipefail
             project="${PROJECT_NAME:-${REPO_REL_DIR}/${WORKSPACE}}"
-            tofu show -json "$PLANFILE" | lutine push \
+            if ! tofu show -json "$PLANFILE" | lutine push \
               --aggregate \
               --server "${LUTINE_SERVER_URL}" \
               --project "${project}" \
@@ -44,10 +54,16 @@ workflows:
               --pr "${PULL_NUM}" \
               --commit "${HEAD_COMMIT}" \
               --author "${USER_NAME}" \
-              --runner atlantis
+              --runner atlantis; then
+              if [ "${LUTINE_PUSH_FAIL_OPEN:-0}" = "1" ]; then
+                echo "Warning: Lutine review upload failed (server unreachable); continuing plan because LUTINE_PUSH_FAIL_OPEN=1." >&2
+              else
+                exit 1
+              fi
+            fi
         # Optional: run Conftest fail-closed and upload the scrubbed policy receipt.
-        # Even if Conftest crashes or produces empty/malformed JSON, `lutine report-policy`
-        # records an explicit `error` receipt so `lutine verify` blocks apply.
+        # Register this policy set on the server first (`lutine-server policy set --scope owner/name --name conftest-plan --mandatory=true`)
+        # so a missing, stale, or errored receipt blocks `lutine verify`.
         # - run: |
         #     set -euo pipefail
         #     # Projects run in parallel, so this job gets a directory that no other job can read.
@@ -73,15 +89,19 @@ workflows:
         # Keep this step last. With `lutine.tmpl` installed, the Atlantis comment shows this link
         # instead of the raw plan, where secrets that are not marked as sensitive are readable.
         - run: |
+            review_base="${LUTINE_PUBLIC_URL:-${LUTINE_SERVER_URL}}"
+            review_base="${review_base%/}"
             printf '%s\n' '<!-- LUTINE_START -->' \
-              "[Open the review](${LUTINE_SERVER_URL}/r/${BASE_REPO_OWNER}/${BASE_REPO_NAME}/pull/${PULL_NUM})" \
+              "[Open the review](${review_base}/r/${BASE_REPO_OWNER}/${BASE_REPO_NAME}/pull/${PULL_NUM})" \
               '<!-- LUTINE_END -->'
     apply:
       steps:
         # Pre-apply integrity check: verifies the exact saved plan matches the approved
         # changes_hash / keyed plan_digest, running OpenTofu version, passing policy receipts,
         # and hard-blocks when another unmerged PR holds confirmed live changes on this project.
-        # On refusal, records an explicit `refused` event in the Control Tower ledger.
+        # Exit 2 = explicit server refusal (recorded as `refused` with the refusal reason).
+        # Any other non-zero exit (e.g. exit 1 server/transport outage) stops apply fail-closed
+        # without recording a misleading `refused` ledger entry.
         - run: |
             set -euo pipefail
             # Projects run in parallel, so this job gets a directory that no other job can read.
@@ -102,8 +122,16 @@ workflows:
               --pr "${PULL_NUM}" \
               --commit "${HEAD_COMMIT}" \
               --cli-version "${cli_version}" \
-              "$dir/plan.json" || rc=$?
-            if [ "${rc}" -ne 0 ]; then
+              "$dir/plan.json" > "$dir/verify.out" 2>&1 || rc=$?
+            cat "$dir/verify.out"
+            if [ "${rc}" -eq 2 ]; then
+              summary="$(grep -E '^apply verification blocked' "$dir/verify.out" | head -1 || true)"
+              if [ -z "${summary}" ]; then
+                summary="$(grep -E '^[[:space:]]*✗' "$dir/verify.out" | tr '\n' ';' | sed 's/;$//; s/;/; /g' || true)"
+              fi
+              if [ -z "${summary}" ]; then
+                summary="Pre-apply verification refused"
+              fi
               lutine report-apply \
                 --server "${LUTINE_SERVER_URL}" \
                 --project "${project}" \
@@ -114,7 +142,10 @@ workflows:
                 --runner atlantis \
                 --plan "$dir/plan.json" \
                 --status refused \
-                --summary "Pre-apply verification did not pass" || true
+                --summary "${summary}" || true
+              exit "${rc}"
+            elif [ "${rc}" -ne 0 ]; then
+              echo "Lutine verify failed due to a server or CLI error (exit ${rc}); apply stopped (fail-closed)." >&2
               exit "${rc}"
             fi
             # Stream apply progress to the Control Tower ledger, scrub diagnostics locally,
@@ -130,3 +161,18 @@ workflows:
               --runner atlantis \
               --plan "$dir/plan.json" \
               -- tofu apply -input=false -no-color -json "$PLANFILE"
+
+# Emergency break-glass workflow (server-side only; never allow PR branches to select it via `allowed_overrides`):
+# If Lutine Server is down during an urgent fix, a platform operator with access to server-side `repos.yaml`
+# can temporarily switch a repo to `workflow: lutine-break-glass` after a second reviewer verifies the plan
+# and confirms no competing PR holds live unmerged changes, then record the incident ticket and switch back.
+#   lutine-break-glass:
+#     plan:
+#       steps:
+#         - init
+#         - plan
+#     apply:
+#       steps:
+#         - run: |
+#             echo "BREAK-GLASS APPLY: Lutine verify bypassed by server-side repos.yaml (${LUTINE_BREAK_GLASS_REASON:-incident})"
+#             tofu apply -input=false -no-color "$PLANFILE"

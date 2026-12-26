@@ -16,6 +16,9 @@ COPY --from=ghcr.io/lutine-dev/lutine:0.1.8@sha256:69ff0bd8485b937cdfc52ef852624
 
 # Show the review instead of the raw plan in PR comments (step 3)
 COPY lutine.tmpl /etc/atlantis/templates/lutine.tmpl
+
+# Mount a trusted config outside PR checkouts (used by repos.yaml `--config /etc/atlantis/.lutine.yaml`)
+COPY .lutine.yaml /etc/atlantis/.lutine.yaml
 ```
 
 Keep `lutine` pinned by digest, since this image sees raw plan JSON. For another version, `docker buildx imagetools inspect ghcr.io/lutine-dev/lutine:<version>` prints the digest.
@@ -63,18 +66,21 @@ To keep the plan out of failed plan comments as well, replace the `plan` step in
 
 This gives up what the built-in step does: selecting the workspace, passing on arguments from `atlantis plan -- ...`, loading `env/<workspace>.tfvars`, and the plan totals and "no changes" detection that Atlantis reads from the output. If the plan command itself fails, its output is still posted.
 
-## 4. Optional: Custom Risk Rules & Thresholds
+## 4. Custom Risk Rules & Config Trust Boundary
 
-To customize environment/region matching, resource risk overrides and the `fail_on` threshold, mount a [`.lutine.yaml`](../.lutine.yaml) file next to `repos.yaml` and add `--config /etc/atlantis/.lutine.yaml` to the `lutine render` step. Pull requests cannot change that copy. Without `--config`, `lutine` only looks in the directory it runs in, which in Atlantis is the project directory and not the repository root.
+[repos.yaml](repos.yaml) passes `--config /etc/atlantis/.lutine.yaml` (outside the PR checkout) and keeps `allowed_overrides: []` locked. Mount [examples/.lutine.yaml](../.lutine.yaml) (or your customized copy) at `/etc/atlantis/.lutine.yaml`. Without an external `--config`, `lutine` looks in the project directory inside the PR checkout, where a pull request could commit its own `.lutine.yaml` to weaken risk scoring.
 
 ## 5. Multi-Project PR Aggregation with Lutine Server
 
 When a PR changes 10–50 Atlantis projects at once, standalone Atlantis comments still post per project. Use [repos-server.yaml](repos-server.yaml) instead to aggregate sibling projects into one PR review:
 
 1. Create a repository-scoped ingest token on your Lutine server (`lutine-server token create --repo owner/name --name atlantis`) and set `LUTINE_SERVER_URL` and `LUTINE_TOKEN` in the Atlantis pod environment.
+   - If `LUTINE_SERVER_URL` is an in-cluster Kubernetes Service URL (such as `http://lutine-lutine-server.lutine.svc.cluster.local:8080`), also set `LUTINE_PUBLIC_URL` to the browser-reachable HTTPS URL for PR links and set `LUTINE_ALLOW_INSECURE_HTTP=1` for the in-cluster plain-HTTP hop.
 2. Optionally set `LUTINE_PLAN_DIGEST_KEY` (at least 16 bytes) so each uploaded `scrubbed-plan.v1` artifact carries a keyed `hmac-sha256:` plan digest.
-3. Mount [repos-server.yaml](repos-server.yaml) as `--repo-config=/etc/atlantis/repos.yaml`.
+3. Mount [repos-server.yaml](repos-server.yaml) as `--repo-config=/etc/atlantis/repos.yaml`. Keep `allowed_overrides: []` locked so PR branches cannot commit an `atlantis.yaml` that switches workflows or clears `apply_requirements`.
 4. Install `lutine.tmpl` as in [step 3](#3-show-only-the-review-in-plan-comments). Atlantis still posts its own comment with the apply commands, and the last plan step of the workflow puts a link to the review there in place of each plan. Without the template or that step, the comment contains the raw plan. [What still shows raw plan text](#what-still-shows-raw-plan-text) applies here too.
+5. **Server-down and break-glass behavior:** By default, an unreachable Lutine Server fails both `plan` (set `LUTINE_PUSH_FAIL_OPEN=1` to warn and continue `plan` instead) and `apply` (`lutine verify` exits `1` and stops without recording a fake `refused` event; explicit server refusals exit `2` and record `refused` with the reason). For urgent outages, only a platform operator editing server-side `repos.yaml` should temporarily switch a repository to the commented `lutine-break-glass` workflow after a second reviewer checks the plan.
+6. **Runner trust boundary:** Because `LUTINE_TOKEN` and `LUTINE_PLAN_DIGEST_KEY` are present in the Atlantis process environment where PR-controlled Terraform/OpenTofu code executes during `plan`, `lutine verify` guards against stale, replaced, and unapproved plans from authors acting in good faith—not against a hostile author executing arbitrary code on the runner.
 
 Each Atlantis project scrubs its own plan locally inside the pod and calls `lutine push --aggregate --project "${PROJECT_NAME:-${REPO_REL_DIR}/${WORKSPACE}}"`. The server stores each project row immediately, debounces parallel plan bursts, merges all sibling projects into one deduplicated review, flags commit-SHA skew (after targeted re-plans) and OpenTofu/Terraform version mismatches, and posts a single GitHub comment and Check Run.
 

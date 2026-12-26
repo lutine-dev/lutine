@@ -37,6 +37,7 @@ archives:
       - LICENSE
       - README.md
       - examples/**/*
+      - testdata/*.json
 
 checksum:
   name_template: "checksums.txt"
