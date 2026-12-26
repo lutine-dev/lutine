@@ -50,12 +50,15 @@ workflows:
         # records an explicit `error` receipt so `lutine verify` blocks apply.
         # - run: |
         #     set -euo pipefail
+        #     # Projects run in parallel, so this job gets a directory that no other job can read.
+        #     dir="$(mktemp -d)"
+        #     trap 'rm -rf "$dir"' EXIT
+        #     trap 'exit 130' INT
+        #     trap 'exit 143' TERM
         #     project="${PROJECT_NAME:-${REPO_REL_DIR}/${WORKSPACE}}"
-        #     tofu show -json "$PLANFILE" > /tmp/plan.json
-        #     set +e
-        #     conftest test -o json -p /etc/atlantis/policies /tmp/plan.json > /tmp/conftest.json
-        #     rc=$?
-        #     set -e
+        #     tofu show -json "$PLANFILE" > "$dir/plan.json"
+        #     rc=0
+        #     conftest test -o json -p /etc/atlantis/policies "$dir/plan.json" > "$dir/conftest.json" || rc=$?
         #     lutine report-policy \
         #       --server "${LUTINE_SERVER_URL}" \
         #       --project "${project}" \
@@ -64,10 +67,9 @@ workflows:
         #       --commit "${HEAD_COMMIT}" \
         #       --policy-set conftest-plan \
         #       --owner "@platform-security" \
-        #       --plan /tmp/plan.json \
-        #       --conftest-json /tmp/conftest.json \
+        #       --plan "$dir/plan.json" \
+        #       --conftest-json "$dir/conftest.json" \
         #       --exit-code "${rc}"
-        #     rm -f /tmp/plan.json /tmp/conftest.json
         # Keep this step last. With `lutine.tmpl` installed, the Atlantis comment shows this link
         # instead of the raw plan, where secrets that are not marked as sensitive are readable.
         - run: |
@@ -82,17 +84,26 @@ workflows:
         # On refusal, records an explicit `refused` event in the Control Tower ledger.
         - run: |
             set -euo pipefail
+            # Projects run in parallel, so this job gets a directory that no other job can read.
+            # It is removed however the job ends.
+            dir="$(mktemp -d)"
+            trap 'rm -rf "$dir"' EXIT
+            trap 'exit 130' INT
+            trap 'exit 143' TERM
             project="${PROJECT_NAME:-${REPO_REL_DIR}/${WORKSPACE}}"
             cli_version="$(tofu version -json | sed -n 's/.*"terraform_version":[[:space:]]*"\([^"]*\)".*/\1/p')"
-            tofu show -json "$PLANFILE" > /tmp/plan.json
-            if ! lutine verify \
+            # The JSON comes from the plan file that is applied below, so both are the same plan.
+            tofu show -json "$PLANFILE" > "$dir/plan.json"
+            rc=0
+            lutine verify \
               --server "${LUTINE_SERVER_URL}" \
               --project "${project}" \
               --repo "${BASE_REPO_OWNER}/${BASE_REPO_NAME}" \
               --pr "${PULL_NUM}" \
               --commit "${HEAD_COMMIT}" \
               --cli-version "${cli_version}" \
-              /tmp/plan.json; then
+              "$dir/plan.json" || rc=$?
+            if [ "${rc}" -ne 0 ]; then
               lutine report-apply \
                 --server "${LUTINE_SERVER_URL}" \
                 --project "${project}" \
@@ -101,15 +112,14 @@ workflows:
                 --commit "${HEAD_COMMIT}" \
                 --actor "${USER_NAME}" \
                 --runner atlantis \
-                --plan /tmp/plan.json \
+                --plan "$dir/plan.json" \
                 --status refused \
-                --summary "Pre-apply verification blocked apply" || true
-              rm -f /tmp/plan.json
-              exit 1
+                --summary "Pre-apply verification did not pass" || true
+              exit "${rc}"
             fi
             # Stream apply progress to the Control Tower ledger, scrub diagnostics locally,
-            # echo concise human-readable progress to Atlantis, and preserve the exact exit code.
-            set +e
+            # and echo concise human-readable progress to Atlantis. Keep this command last: the
+            # step ends with its exit code, which is the one of `tofu apply`.
             lutine report-apply \
               --server "${LUTINE_SERVER_URL}" \
               --project "${project}" \
@@ -118,8 +128,5 @@ workflows:
               --commit "${HEAD_COMMIT}" \
               --actor "${USER_NAME}" \
               --runner atlantis \
-              --plan /tmp/plan.json \
+              --plan "$dir/plan.json" \
               -- tofu apply -input=false -no-color -json "$PLANFILE"
-            rc=$?
-            rm -f /tmp/plan.json
-            exit "${rc}"
