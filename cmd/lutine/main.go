@@ -62,6 +62,8 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		err = runPush(args[1:], stdin, stdout, stderr)
 	case "report-policy":
 		err = runReportPolicy(args[1:], stdin, stdout, stderr)
+	case "report-apply":
+		err = runReportApply(args[1:], stdin, stdout, stderr)
 	case "verify":
 		err = runVerify(args[1:], stdin, stdout, stderr)
 	case "version", "-v", "--version":
@@ -102,6 +104,7 @@ Usage:
   lutine scrub         [flags] [plan.json]       Emit a scrubbed-plan.v1 artifact for safe matrix fan-in or local inspection
   lutine push          [flags] [plan.json ...]   Build and upload a scrubbed bundle.v1.json (or --aggregate plan) to a review server
   lutine report-policy [flags]                   Upload a scrubbed, fail-closed policy check receipt (pass|deny|error)
+  lutine report-apply  [flags] [-- cmd args...]  Wrap or pipe tofu/terraform apply -json, stream live resources, scrub diagnostics, preserve exit code
   lutine verify        [flags] [plan.json]       Verify a saved plan matches approval, CLI version, and policy gates before apply
   lutine version                                 Print version
 

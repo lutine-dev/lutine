@@ -69,16 +69,48 @@ workflows:
       steps:
         # Pre-apply integrity check: verifies the exact saved plan matches the approved
         # changes_hash / keyed plan_digest, running OpenTofu version, passing policy receipts,
-        # and checks for competing unmerged PRs touching the same project.
+        # and hard-blocks when another unmerged PR holds confirmed live changes on this project.
+        # On refusal, records an explicit `refused` event in the Control Tower ledger.
         - run: |
             set -euo pipefail
             project="${PROJECT_NAME:-${REPO_REL_DIR}/${WORKSPACE}}"
             cli_version="$(tofu version -json | sed -n 's/.*"terraform_version":[[:space:]]*"\([^"]*\)".*/\1/p')"
-            tofu show -json "$PLANFILE" | lutine verify \
+            tofu show -json "$PLANFILE" > /tmp/plan.json
+            if ! lutine verify \
               --server "${LUTINE_SERVER_URL}" \
               --project "${project}" \
               --repo "${BASE_REPO_OWNER}/${BASE_REPO_NAME}" \
               --pr "${PULL_NUM}" \
               --commit "${HEAD_COMMIT}" \
-              --cli-version "${cli_version}"
-        - apply
+              --cli-version "${cli_version}" \
+              /tmp/plan.json; then
+              lutine report-apply \
+                --server "${LUTINE_SERVER_URL}" \
+                --project "${project}" \
+                --repo "${BASE_REPO_OWNER}/${BASE_REPO_NAME}" \
+                --pr "${PULL_NUM}" \
+                --commit "${HEAD_COMMIT}" \
+                --actor "${USER_NAME}" \
+                --runner atlantis \
+                --plan /tmp/plan.json \
+                --status refused \
+                --summary "Pre-apply verification blocked apply" || true
+              rm -f /tmp/plan.json
+              exit 1
+            fi
+            # Stream apply progress to the Control Tower ledger, scrub diagnostics locally,
+            # echo concise human-readable progress to Atlantis, and preserve the exact exit code.
+            set +e
+            lutine report-apply \
+              --server "${LUTINE_SERVER_URL}" \
+              --project "${project}" \
+              --repo "${BASE_REPO_OWNER}/${BASE_REPO_NAME}" \
+              --pr "${PULL_NUM}" \
+              --commit "${HEAD_COMMIT}" \
+              --actor "${USER_NAME}" \
+              --runner atlantis \
+              --plan /tmp/plan.json \
+              -- tofu apply -input=false -no-color -json "$PLANFILE"
+            rc=$?
+            rm -f /tmp/plan.json
+            exit "${rc}"

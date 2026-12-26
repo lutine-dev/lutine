@@ -704,15 +704,20 @@ type PolicyCheckStatus struct {
 
 // ProjectConflict describes a competing unmerged PR touching the same project.
 type ProjectConflict struct {
-	Repo       string `json:"repo"`
-	PRNumber   int    `json:"pr_number"`
-	Project    string `json:"project"`
-	State      string `json:"state"`
-	Merged     bool   `json:"merged"`
-	Author     string `json:"author,omitempty"`
-	CommitSHA  string `json:"commit_sha,omitempty"`
-	Approved   bool   `json:"approved,omitempty"`
-	HasChanges bool   `json:"has_changes,omitempty"`
+	Repo              string   `json:"repo"`
+	PRNumber          int      `json:"pr_number"`
+	Project           string   `json:"project"`
+	State             string   `json:"state"`
+	Merged            bool     `json:"merged"`
+	Author            string   `json:"author,omitempty"`
+	CommitSHA         string   `json:"commit_sha,omitempty"`
+	Approved          bool     `json:"approved,omitempty"`
+	HasChanges        bool     `json:"has_changes,omitempty"`
+	ApplyStatus       string   `json:"apply_status,omitempty"`
+	LiveChanges       bool     `json:"live_changes,omitempty"`
+	LiveResourceCount int      `json:"live_resource_count,omitempty"`
+	LiveResources     []string `json:"live_resources,omitempty"`
+	ApplyActor        string   `json:"apply_actor,omitempty"`
 }
 
 // VerifyPlanResult holds the structured verdict from POST /api/v1/verify.
@@ -807,6 +812,153 @@ func VerifyPlan(ctx context.Context, opts VerifyPlanOptions) (*VerifyPlanResult,
 	res := &VerifyPlanResult{}
 	if err := json.Unmarshal(bytes.TrimSpace(respBody), res); err != nil {
 		return nil, fmt.Errorf("decode verify response: %w", err)
+	}
+	return res, nil
+}
+
+// AppliedResource describes one resource address completed or errored during apply.
+type AppliedResource struct {
+	Address        string  `json:"address"`
+	Action         string  `json:"action,omitempty"`
+	ResourceType   string  `json:"resource_type,omitempty"`
+	ElapsedSeconds float64 `json:"elapsed_seconds,omitempty"`
+}
+
+// ApplyDiagnostic describes one scrubbed OpenTofu/Terraform diagnostic emitted during apply.
+type ApplyDiagnostic struct {
+	Severity string `json:"severity,omitempty"`
+	Summary  string `json:"summary"`
+	Detail   string `json:"detail,omitempty"`
+	Address  string `json:"address,omitempty"`
+}
+
+// ReportApplyOptions configures posting one event to POST {ServerURL}/api/v1/apply-events.
+type ReportApplyOptions struct {
+	ServerURL          string
+	BearerToken        string
+	AuthType           string // "oidc" or "token"
+	Repo               string
+	PRNumber           int
+	Project            string
+	AttemptID          string
+	Status             string // started | succeeded | failed_partial | failed_clean | refused | interrupted
+	CommitSHA          string
+	PlanDigest         string
+	ChangesHash        string
+	TerraformVersion   string
+	Actor              string
+	Runner             string
+	NoChanges          bool
+	CompletedResources []AppliedResource
+	ErroredResources   []AppliedResource
+	Diagnostics        []ApplyDiagnostic
+	Summary            string
+	ExitCode           *int
+	StartedAt          *time.Time
+	FinishedAt         *time.Time
+	HTTPClient         *http.Client
+}
+
+// ReportApplyResult holds the server response from POST /api/v1/apply-events.
+type ReportApplyResult struct {
+	Seq        int64  `json:"seq"`
+	Repo       string `json:"repo"`
+	PRNumber   int    `json:"pr_number"`
+	Project    string `json:"project"`
+	AttemptID  string `json:"attempt_id"`
+	Status     string `json:"status"`
+	RecordedAt string `json:"recorded_at,omitempty"`
+}
+
+// ReportApply posts one append-only apply ledger event to POST {ServerURL}/api/v1/apply-events.
+func ReportApply(ctx context.Context, opts ReportApplyOptions) (*ReportApplyResult, error) {
+	serverURL := strings.TrimRight(strings.TrimSpace(opts.ServerURL), "/")
+	if serverURL == "" {
+		return nil, errors.New("server URL is required")
+	}
+	body := struct {
+		Repo               string            `json:"repo,omitempty"`
+		PRNumber           int               `json:"pr_number"`
+		Project            string            `json:"project"`
+		AttemptID          string            `json:"attempt_id,omitempty"`
+		Status             string            `json:"status"`
+		CommitSHA          string            `json:"commit_sha,omitempty"`
+		PlanDigest         string            `json:"plan_digest,omitempty"`
+		ChangesHash        string            `json:"changes_hash,omitempty"`
+		TerraformVersion   string            `json:"terraform_version,omitempty"`
+		Actor              string            `json:"actor,omitempty"`
+		Runner             string            `json:"runner,omitempty"`
+		NoChanges          bool              `json:"no_changes,omitempty"`
+		CompletedResources []AppliedResource `json:"completed_resources,omitempty"`
+		ErroredResources   []AppliedResource `json:"errored_resources,omitempty"`
+		Diagnostics        []ApplyDiagnostic `json:"diagnostics,omitempty"`
+		Summary            string            `json:"summary,omitempty"`
+		ExitCode           *int              `json:"exit_code,omitempty"`
+		StartedAt          *time.Time        `json:"started_at,omitempty"`
+		FinishedAt         *time.Time        `json:"finished_at,omitempty"`
+	}{
+		Repo:               opts.Repo,
+		PRNumber:           opts.PRNumber,
+		Project:            opts.Project,
+		AttemptID:          opts.AttemptID,
+		Status:             opts.Status,
+		CommitSHA:          opts.CommitSHA,
+		PlanDigest:         opts.PlanDigest,
+		ChangesHash:        opts.ChangesHash,
+		TerraformVersion:   opts.TerraformVersion,
+		Actor:              opts.Actor,
+		Runner:             opts.Runner,
+		NoChanges:          opts.NoChanges,
+		CompletedResources: opts.CompletedResources,
+		ErroredResources:   opts.ErroredResources,
+		Diagnostics:        opts.Diagnostics,
+		Summary:            opts.Summary,
+		ExitCode:           opts.ExitCode,
+		StartedAt:          opts.StartedAt,
+		FinishedAt:         opts.FinishedAt,
+	}
+	payload, err := json.Marshal(body)
+	if err != nil {
+		return nil, fmt.Errorf("marshal apply event: %w", err)
+	}
+
+	endpoint := serverURL + "/api/v1/apply-events"
+	client := opts.HTTPClient
+	if client == nil {
+		client = &http.Client{Timeout: defaultHTTPTimeout}
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(payload))
+	if err != nil {
+		return nil, fmt.Errorf("build apply event request: %w", err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set("User-Agent", userAgent)
+	if strings.TrimSpace(opts.BearerToken) != "" {
+		req.Header.Set("Authorization", "Bearer "+opts.BearerToken)
+	}
+	if strings.TrimSpace(opts.AuthType) != "" {
+		req.Header.Set("X-Lutine-Auth-Type", opts.AuthType)
+	}
+
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("POST %s: %w", endpoint, err)
+	}
+	defer resp.Body.Close()
+	respBody, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return nil, fmt.Errorf("read apply event response: %w", err)
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, fmt.Errorf("report apply event to %s failed with status %d: %s",
+			endpoint, resp.StatusCode, truncateErrorBody(respBody))
+	}
+	res := &ReportApplyResult{}
+	if trimmed := bytes.TrimSpace(respBody); len(trimmed) > 0 {
+		if err := json.Unmarshal(trimmed, res); err != nil {
+			return nil, fmt.Errorf("decode apply event response: %w", err)
+		}
 	}
 	return res, nil
 }
