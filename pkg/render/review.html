@@ -43,7 +43,12 @@
   .badge.muted { color: var(--muted); }
   .findings { padding: 14px 16px; margin-bottom: 20px; }
   .finding { padding: 6px 0; border-top: 1px solid var(--border); font-size: 14px; overflow-wrap: anywhere; }
+  .finding-btn { background: none; border: none; padding: 0; color: inherit; text-align: left; font: inherit; text-decoration: underline; text-decoration-color: var(--border); text-underline-offset: 2px; cursor: pointer; }
+  .finding-btn:hover, .finding-btn[aria-pressed="true"] { color: var(--accent); text-decoration-color: var(--accent); }
+  .finding-btn:focus-visible, button:focus-visible, input:focus-visible, select:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
   .findings h2 { margin: 0 0 8px; }
+  .filter-status { width: 100%; font-size: 13px; color: var(--muted); }
+  .unknown-val { color: var(--muted); font-style: italic; }
   .controls { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
   input, select, button { background: var(--panel); color: var(--text); border: 1px solid var(--border); border-radius: 6px; padding: 8px 10px; font: inherit; font-size: 14px; }
   input { flex: 1 1 240px; min-width: 0; }
@@ -97,11 +102,13 @@
   <section class="findings" id="findings" hidden></section>
   <div class="controls" id="controls">
     <input id="search" type="search" aria-label="Search changes" placeholder="Search resources, projects, regions, or diff text..." />
-    <select id="risk-filter" aria-label="Filter by risk"><option value="">All risks</option></select>
+    <select id="risk-filter" aria-label="Filter by resource risk"><option value="">All resource risks</option></select>
     <select id="action-filter" aria-label="Filter by action"><option value="">All actions</option></select>
     <select id="project-filter" aria-label="Filter by project"><option value="">All projects</option></select>
+    <button id="clear-filters" type="button" hidden>Clear filters</button>
     <button id="expand-all" type="button">Expand all</button>
     <button id="collapse-all" type="button">Collapse all</button>
+    <div class="filter-status" id="filter-status" role="status" tabindex="-1"></div>
   </div>
   <main id="changes"></main>
   <section id="projects-section" hidden></section>
@@ -181,11 +188,13 @@ function diffValues(d) {
   return d.unified_diff ? [d.path, d.unified_diff] : [d.path, d.before, d.after];
 }
 
-function groupItem(g) {
+function groupItem(g, autoExpand) {
   const members = g.members || [];
   const diffs = g.attr_diffs || [];
   const targets = members.map(m => ({
     name: m.project + ':' + m.address,
+    address: m.address,
+    project: m.project,
     where: [m.region, m.environment].filter(Boolean).join(' · '),
     reason: (m.action_reason || '').replaceAll('_', ' '),
   }));
@@ -211,12 +220,52 @@ function groupItem(g) {
   body.append(...diffs.flatMap(d => attrDiff(d, make('code', '', d.path))));
   el.append(body);
 
-  el.open = ['critical', 'high'].includes(g.risk) || ['delete', 'replace', 'unsupported'].includes(g.action);
+  el.open = Boolean(autoExpand) || ['critical', 'high'].includes(g.risk) || ['delete', 'replace', 'unsupported'].includes(g.action);
   return {
     el, risk: g.risk, action: g.action, projects: members.map(m => m.project),
+    targets: targets.map(t => t.name),
+    addresses: targets.map(t => t.address),
     text: searchText([g.resource_type, actionLabel(g), ...(g.risk_reasons || []), ...(g.replace_paths || []),
       ...targets.flatMap(t => [t.name, t.where, t.reason]), ...diffs.flatMap(diffValues)]),
   };
+}
+
+function groupMatchesFinding(g, f) {
+  const fTargets = f.targets || [];
+  if (!fTargets.length) return false;
+  const members = g.members || [];
+  const memberKeys = new Set();
+  const memberAddrs = new Set();
+  const memberProjects = new Set();
+  for (const m of members) {
+    memberKeys.add(m.project + ':' + m.address);
+    memberAddrs.add(m.address);
+    memberProjects.add(m.project);
+  }
+  for (const raw of fTargets) {
+    const t = String(raw || '').trim();
+    if (!t) continue;
+    if (memberKeys.has(t) || memberAddrs.has(t) || memberProjects.has(t)) return true;
+    const base = t.split(' (')[0];
+    if (memberKeys.has(base) || memberAddrs.has(base) || memberProjects.has(base)) return true;
+  }
+  return false;
+}
+
+function itemMatchesFinding(item, f) {
+  const fTargets = f.targets || [];
+  if (!fTargets.length) return false;
+  const itemKeys = new Set(item.targets || []);
+  const itemAddrs = new Set(item.addresses || []);
+  const itemProjects = new Set(item.projects || []);
+  for (const raw of fTargets) {
+    const t = String(raw || '').trim();
+    if (!t) continue;
+    if (itemKeys.has(t) || itemAddrs.has(t) || itemProjects.has(t)) return true;
+    const base = t.split(' (')[0];
+    if (itemKeys.has(base) || itemAddrs.has(base) || itemProjects.has(base)) return true;
+  }
+  return false;
 }
 
 function outputItem(oc) {
@@ -250,23 +299,38 @@ function addOptions(id, values) {
   }
 }
 
+let activeFinding = null;
+const findingButtons = [];
+
 function applyFilters() {
   const query = byId('search').value.trim().toLowerCase();
   const risk = byId('risk-filter').value;
   const action = byId('action-filter').value;
   const project = byId('project-filter').value;
+  let totalShown = 0;
   for (const s of sections) {
     let shown = 0;
     for (const item of s.items) {
       const match = (!risk || item.risk === risk) && (!action || item.action === action) &&
-        (!project || item.projects.includes(project)) && (!query || item.text.includes(query));
+        (!project || item.projects.includes(project)) && (!query || item.text.includes(query)) &&
+        (!activeFinding || itemMatchesFinding(item, activeFinding));
       item.el.hidden = !match;
-      if (match) shown++;
+      if (match) {
+        shown++;
+        if ((query || activeFinding) && item.el.tagName === 'DETAILS') item.el.open = true;
+      }
     }
     const total = s.items.length;
     s.heading.textContent = s.title + ' (' + (shown === total ? total : shown + ' of ' + total) + ')';
     s.none.hidden = shown > 0;
+    totalShown += shown;
   }
+  const hasFilter = Boolean(query || risk || action || project || activeFinding);
+  byId('clear-filters').hidden = !hasFilter;
+  byId('filter-status').textContent = hasFilter
+    ? 'Showing ' + totalShown + ' of ' + items.length + (activeFinding ? ' for “' + activeFinding.message + '”' : '')
+    : '';
+  for (const fb of findingButtons) fb.btn.setAttribute('aria-pressed', fb.finding === activeFinding ? 'true' : 'false');
 }
 
 function setOpen(open) {
@@ -276,21 +340,31 @@ function setOpen(open) {
 function projectsTable(projects) {
   const counts = [['Add', 'add'], ['Change', 'change'], ['Replace', 'replace'], ['Destroy', 'destroy'],
     ['Drift', 'drift'], ['Outputs', 'outputs_changed'], ['Deferred', 'deferred_changes']];
-  const head = make('tr', '', ...['Project', 'Region', 'Environment'].map(t => make('th', '', t)),
+  const head = make('tr', '', ...['Project', 'Inferred Region', 'Inferred Environment'].map(t => make('th', '', t)),
     ...counts.map(([label]) => make('th', 'num', label)));
   const rows = projects.map(p => make('tr', '',
     make('td', '', make('code', '', p.name), ' ', p.incomplete ? badge('incomplete', 'medium') : null),
-    make('td', '', p.region || '–'), make('td', '', p.environment || '–'),
+    make('td', '', p.region ? p.region : make('span', 'unknown-val', 'unknown')),
+    make('td', '', p.environment ? p.environment : make('span', 'unknown-val', 'unknown')),
     ...counts.map(([, key]) => make('td', 'num', p[key] || 0))));
-  return make('div', 'table-scroll', make('table', '', make('thead', '', head), make('tbody', '', ...rows)));
+  const wrap = make('div', '',
+    make('div', 'table-scroll', make('table', '', make('thead', '', head), make('tbody', '', ...rows))));
+  if (projects.some(p => !p.region || !p.environment)) {
+    wrap.append(make('p', 'note',
+      'Projects with an unknown region or environment may not match multi-region production rollout rules. Pass ',
+      make('code', '', '--region'), ' / ', make('code', '', '--env'), ' or configure ',
+      make('code', '', 'regions.overrides'), ' / ', make('code', '', 'environments'), ' in ', make('code', '', '.lutine.yaml'), '.'));
+  }
+  return wrap;
 }
 
 const s = BUNDLE.summary || {};
 const ctx = BUNDLE.context || {};
 const findings = BUNDLE.risk_findings || [];
 const projects = BUNDLE.projects || [];
-const groups = (BUNDLE.diff_groups || []).map(groupItem);
-const drift = (BUNDLE.drift_groups || []).map(groupItem);
+const highFindings = findings.filter(f => f.severity === 'critical' || f.severity === 'high');
+const groups = (BUNDLE.diff_groups || []).map(g => groupItem(g, highFindings.some(f => groupMatchesFinding(g, f))));
+const drift = (BUNDLE.drift_groups || []).map(g => groupItem(g, highFindings.some(f => groupMatchesFinding(g, f))));
 const outputs = (BUNDLE.output_changes || []).map(outputItem);
 const items = [...groups, ...drift, ...outputs];
 
@@ -319,8 +393,29 @@ for (const [label, value] of [
 
 if (findings.length) {
   byId('findings').hidden = false;
-  byId('findings').append(make('h2', '', 'Risk Findings'), ...findings.map(f =>
-    make('div', 'finding', riskBadge(f.severity), ' ', make('code', '', f.rule_id), ' — ', f.message)));
+  byId('findings').append(make('h2', '', 'Risk Findings'), ...findings.map(f => {
+    const hasMatch = items.some(item => itemMatchesFinding(item, f));
+    if (!hasMatch) {
+      return make('div', 'finding', riskBadge(f.severity), ' ', make('code', '', f.rule_id), ' — ', f.message);
+    }
+    const btn = make('button', 'finding-btn', f.message);
+    btn.type = 'button';
+    btn.setAttribute('aria-pressed', 'false');
+    btn.addEventListener('click', () => {
+      activeFinding = activeFinding === f ? null : f;
+      byId('search').value = '';
+      byId('risk-filter').value = '';
+      byId('action-filter').value = '';
+      byId('project-filter').value = '';
+      applyFilters();
+      if (activeFinding) {
+        byId('changes').scrollIntoView();
+        byId('filter-status').focus({ preventScroll: true });
+      }
+    });
+    findingButtons.push({ finding: f, btn });
+    return make('div', 'finding', riskBadge(f.severity), ' ', make('code', '', f.rule_id), ' — ', btn);
+  }));
 }
 
 const sections = [changeSection('Resource Changes', groups,
@@ -340,6 +435,15 @@ addOptions('action-filter', ACTIONS.filter(a => items.some(i => i.action === a))
 addOptions('project-filter', [...new Set([...projects.map(p => p.name), ...items.flatMap(i => i.projects)])].filter(Boolean).sort());
 byId('controls').hidden = items.length === 0;
 for (const id of ['search', 'risk-filter', 'action-filter', 'project-filter']) byId(id).addEventListener('input', applyFilters);
+byId('clear-filters').addEventListener('click', () => {
+  byId('search').value = '';
+  byId('risk-filter').value = '';
+  byId('action-filter').value = '';
+  byId('project-filter').value = '';
+  activeFinding = null;
+  applyFilters();
+  byId('filter-status').focus();
+});
 byId('expand-all').addEventListener('click', () => setOpen(true));
 byId('collapse-all').addEventListener('click', () => setOpen(false));
 applyFilters();
