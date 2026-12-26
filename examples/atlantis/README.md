@@ -12,7 +12,7 @@ Add two `COPY` lines to your custom Atlantis `Dockerfile`, with [lutine.tmpl](lu
 FROM ghcr.io/runatlantis/atlantis:v0.31.0@sha256:f9e0b6ff14b1313b169e4ca128a578fc719745f61114e468afab0d4cbcda575e
 
 # Copy the static lutine binary into PATH
-COPY --from=ghcr.io/lutine-dev/lutine:0.1.7@sha256:abec7393cc0c1a1f9cdef552b49f89f82dbc0df0b5e93dbce3d15c4ebe47a4be /lutine /usr/local/bin/lutine
+COPY --from=ghcr.io/lutine-dev/lutine:0.1.8@sha256:69ff0bd8485b937cdfc52ef852624c258b2aee52597b6011f182ccef785b305e /lutine /usr/local/bin/lutine
 
 # Show the review instead of the raw plan in PR comments (step 3)
 COPY lutine.tmpl /etc/atlantis/templates/lutine.tmpl
@@ -74,6 +74,7 @@ When a PR changes 10–50 Atlantis projects at once, standalone Atlantis comment
 1. Create a repository-scoped ingest token on your Lutine server (`lutine-server token create --repo owner/name --name atlantis`) and set `LUTINE_SERVER_URL` and `LUTINE_TOKEN` in the Atlantis pod environment.
 2. Optionally set `LUTINE_PLAN_DIGEST_KEY` (at least 16 bytes) so each uploaded `scrubbed-plan.v1` artifact carries a keyed `hmac-sha256:` plan digest.
 3. Mount [repos-server.yaml](repos-server.yaml) as `--repo-config=/etc/atlantis/repos.yaml`.
+4. Install `lutine.tmpl` as in [step 3](#3-show-only-the-review-in-plan-comments). Atlantis still posts its own comment with the apply commands, and the last plan step of the workflow puts a link to the review there in place of each plan. Without the template or that step, the comment contains the raw plan. [What still shows raw plan text](#what-still-shows-raw-plan-text) applies here too.
 
 Each Atlantis project scrubs its own plan locally inside the pod and calls `lutine push --aggregate --project "${PROJECT_NAME:-${REPO_REL_DIR}/${WORKSPACE}}"`. The server stores each project row immediately, debounces parallel plan bursts, merges all sibling projects into one deduplicated review, flags commit-SHA skew (after targeted re-plans) and OpenTofu/Terraform version mismatches, and posts a single GitHub comment and Check Run.
 
