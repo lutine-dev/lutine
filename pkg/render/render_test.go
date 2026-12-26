@@ -1020,3 +1020,53 @@ func TestHTMLTemplateIsOfflineAndBuildsNoMarkupFromValues(t *testing.T) {
 		}
 	}
 }
+
+func TestRenderMarkdownSmallPlanOmitsZeroCompressionAndFlagsDriftAndUnknownRegions(t *testing.T) {
+	b := &bundle.Bundle{
+		SchemaVersion: bundle.SchemaVersion,
+		PlanHash:      "sha256:abcdef0123456789",
+		Summary: bundle.Summary{
+			ProjectsTotal: 2,
+			Drift:         1,
+			MaxRisk:       risk.Low,
+			RawBytes:      290,
+			CompactBytes:  988,
+		},
+		Projects: []bundle.ProjectSummary{
+			{Name: "prod-eastus", Environment: "production", Drift: 1},
+			{Name: "prod-westeurope", Environment: "production"},
+		},
+		DriftGroups: []bundle.DiffGroup{
+			{
+				ResourceType: "aws_db_instance",
+				Action:       "delete",
+				Risk:         risk.Critical,
+				Members:      []bundle.Member{{Project: "prod-eastus", Address: "aws_db_instance.primary"}},
+			},
+		},
+	}
+	md := RenderMarkdown(b, MarkdownOptions{})
+	if strings.Contains(md, "0% smaller") || strings.Contains(md, "Compressed ") {
+		t.Errorf("should omit meaningless compression stats when compact >= raw:\n%s", md)
+	}
+	if !strings.Contains(md, "Detected drift reaches `CRITICAL` risk") {
+		t.Errorf("expected explicit high/critical drift distinction when proposed changes are empty:\n%s", md)
+	}
+	if !strings.Contains(md, "Region unknown for 2/2 project(s)") {
+		t.Errorf("expected unknown region note for multi-project plan without regions:\n%s", md)
+	}
+}
+
+func TestRenderHTMLAutoExpandsHighFindingsAndLabelsResourceRisk(t *testing.T) {
+	for _, want := range []string{
+		"All resource risks",
+		"groupMatchesFinding",
+		"highFindings.some",
+		"Inferred Region",
+		"Inferred Environment",
+	} {
+		if !strings.Contains(htmlTemplate, want) {
+			t.Errorf("expected review.html to contain %q", want)
+		}
+	}
+}

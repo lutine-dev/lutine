@@ -11,9 +11,11 @@
 # Required environment variables on the Atlantis container:
 #   LUTINE_SERVER_URL      e.g. https://lutine.internal.example.com (or an in-cluster Service URL)
 #   LUTINE_TOKEN           repository-scoped ingest token (`lutine-server token create --repo owner/name`)
+#   LUTINE_PLAN_DIGEST_KEY >=16-byte secret key for keyed HMAC-SHA256 plan_digest binding across
+#                          push, report-policy, verify, and report-apply (required when the server
+#                          enforces `lutine-server settings set --scope owner/name --require-digest=true`)
 # Optional:
 #   LUTINE_PUBLIC_URL          browser-reachable base URL for PR links when LUTINE_SERVER_URL is cluster-internal
-#   LUTINE_PLAN_DIGEST_KEY     >=16-byte secret key for keyed HMAC-SHA256 plan_digest binding
 #   LUTINE_ALLOW_INSECURE_HTTP set to 1 only if LUTINE_SERVER_URL uses plain http:// inside a private cluster
 #   LUTINE_PUSH_FAIL_OPEN      set to 1 to warn instead of failing `plan` when Lutine Server is unreachable
 #

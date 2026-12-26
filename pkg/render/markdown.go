@@ -178,19 +178,29 @@ func renderMetadata(b *bundle.Bundle) string {
 	if b.PlanHash != "" {
 		parts = append(parts, fmt.Sprintf("Plan hash: `%s`", shortHash(b.PlanHash)))
 	}
-	if b.Summary.RawBytes > 0 {
-		pct := 0.0
-		if b.Summary.RawBytes > b.Summary.CompactBytes {
-			pct = float64(b.Summary.RawBytes-b.Summary.CompactBytes) / float64(b.Summary.RawBytes) * 100
+	if b.Summary.RawBytes > 0 && b.Summary.CompactBytes > 0 && b.Summary.RawBytes > b.Summary.CompactBytes {
+		pct := float64(b.Summary.RawBytes-b.Summary.CompactBytes) / float64(b.Summary.RawBytes) * 100
+		if pct >= 1 {
+			parts = append(parts, fmt.Sprintf("Compressed %s → %s (%.0f%% smaller)",
+				formatBytes(b.Summary.RawBytes), formatBytes(b.Summary.CompactBytes), pct))
 		}
-		parts = append(parts, fmt.Sprintf("Compressed %s → %s (%.0f%% smaller)",
-			formatBytes(b.Summary.RawBytes), formatBytes(b.Summary.CompactBytes), pct))
 	}
 	if n := driftCount(b); n > 0 {
 		parts = append(parts, fmt.Sprintf("Drift: %d", n))
 	}
 	if n := outputsCount(b); n > 0 {
 		parts = append(parts, fmt.Sprintf("Outputs: %d", n))
+	}
+	if len(b.Projects) > 1 {
+		unknownRegions := 0
+		for _, p := range b.Projects {
+			if p.Region == "" {
+				unknownRegions++
+			}
+		}
+		if unknownRegions > 0 {
+			parts = append(parts, fmt.Sprintf("Region unknown for %d/%d project(s) (set `--region` or `regions.overrides`)", unknownRegions, len(b.Projects)))
+		}
 	}
 	if b.Summary.Incomplete {
 		switch {
@@ -210,16 +220,32 @@ func renderMetadata(b *bundle.Bundle) string {
 	return strings.Join(parts, " · ") + "\n\n"
 }
 
+func maxDriftRisk(b *bundle.Bundle) string {
+	maxR := ""
+	for _, g := range b.DriftGroups {
+		if maxR == "" || risk.Rank(g.Risk) > risk.Rank(maxR) {
+			maxR = g.Risk
+		}
+	}
+	return maxR
+}
+
 // changesIntro says so when there are no planned resource changes.
 func changesIntro(b *bundle.Bundle) string {
 	drift, outputs := len(b.DriftGroups) > 0, len(b.OutputChanges) > 0
+	driftNote := ""
+	if drift {
+		if dr := maxDriftRisk(b); dr != "" && risk.Rank(dr) >= risk.Rank(risk.High) {
+			driftNote = fmt.Sprintf(" (**Detected drift reaches `%s` risk** — observed outside this plan; `--fail-on` evaluates proposed changes only.)", strings.ToUpper(dr))
+		}
+	}
 	switch {
 	case len(b.DiffGroups) > 0:
 		return ""
 	case drift && outputs:
-		return "_No planned resource changes; resource drift and output changes detected below._\n\n"
+		return "_No planned resource changes; resource drift and output changes detected below._" + driftNote + "\n\n"
 	case drift:
-		return "_No planned resource changes; resource drift detected below._\n\n"
+		return "_No planned resource changes; resource drift detected below._" + driftNote + "\n\n"
 	case outputs:
 		return "_No planned resource changes; output changes detected below._\n\n"
 	case b.Summary.Incomplete:

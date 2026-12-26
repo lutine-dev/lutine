@@ -227,7 +227,8 @@ go run ./cmd/lutine render --bundle bundle.v1.json --format html --out preview.h
 
 ## Integrations & Configuration
 
-- **Custom Rules**: Copy [examples/.lutine.yaml](examples/.lutine.yaml) to `.lutine.yaml` (auto-discovered or passed via `--config`) to customize environment/region matchers and resource risk overrides.
+- **Custom Rules & Region Mapping**: Copy [examples/.lutine.yaml](examples/.lutine.yaml) to `.lutine.yaml` (auto-discovered or passed via `--config`) to customize environment/region matchers and resource risk overrides. If your project names use Azure regions (such as `eastus` / `westeurope`) or custom naming, pass `--region` / `--env` or configure `regions.overrides` and `environments` in `.lutine.yaml` so multi-region production rollout checks fire accurately.
+- **Risk Gates (`--fail-on` vs. Server Check Runs)**: `--fail-on <level>` evaluates only the plan(s) passed to that single CLI invocation. With `lutine push --aggregate`, each upload only scores one project, so two locally `medium` projects can combine into a `critical` multi-region PR review on the server. On GitHub, the server's `Lutine plan review` Check Run finishes `neutral` (non-blocking) for `high`, `critical`, or incomplete reviews; use `Lutine plan approval` and `lutine verify` to gate merges and applies.
 - **GitHub Actions**: Use the composite [action.yml](action.yml) or see [examples/github-actions/terraform-plan-review.yml](examples/github-actions/terraform-plan-review.yml).
 - **Atlantis (Zero Fork)**: See [examples/atlantis/README.md](examples/atlantis/README.md), which installs [repos.yaml](examples/atlantis/repos.yaml) and a [comment template](examples/atlantis/lutine.tmpl). This flow renders one project per run, so cross-project grouping and the multi-region rule cannot fire in it.
 
